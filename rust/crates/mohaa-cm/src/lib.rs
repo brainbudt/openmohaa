@@ -6,6 +6,7 @@ mod bsp;
 mod capsule;
 mod facets;
 pub use facets::FacetMesh;
+mod patch;
 mod portals;
 mod terrain;
 mod trace;
@@ -128,7 +129,7 @@ pub struct CollisionMap {
     nodes: Vec<Node>,
     leaves: Vec<Leaf>,
     leaf_brushes: Vec<usize>,
-    patches: Vec<Option<(usize, FacetMesh)>>,
+    patches: Vec<Option<(usize, patch::PatchCollide)>>,
     leaf_surfaces: Vec<usize>,
     terrain: Vec<terrain::Terrain>,
     leaf_terrain: Vec<usize>,

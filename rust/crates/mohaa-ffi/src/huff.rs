@@ -1,6 +1,8 @@
 use mohaa_huff::{self as huff, HuffError};
 
-use crate::{Result, Status, borrow_mut, byte_sink, bytes_mut, check_span, ffi, input, output};
+use crate::{
+    Result, Status, borrow_mut, byte_sink, bytes_mut, check_span, ffi, ffi_value, input, output,
+};
 
 fn offset(value: i32, capacity: usize) -> Result<usize> {
     let at = usize::try_from(value).map_err(|_| Status::InvalidArg)?;
@@ -141,58 +143,71 @@ pub unsafe extern "C" fn mohaa_msg_try_write_span(
     signed_chars: i32,
     histogram: *mut i32,
 ) -> i32 {
-    let at = unsafe { *cursor };
-    if len == 0 || offset(at, capacity).is_err() || overlaps(packet, capacity, src, len) {
-        return 0;
-    }
-    // Legacy signed string writes have per-byte range diagnostics on high bytes.
-    if signed_chars != 0
-        && unsafe { std::slice::from_raw_parts(src, len) }
-            .iter()
-            .any(|&b| b >= 128)
-    {
-        return 0;
-    }
-    if oob != 0 {
-        let used = unsafe { *size };
-        let Some((end, bit)) = huff::oob_end(capacity, used, at, len) else {
+    ffi_value(0, || {
+        if len == 0
+            || packet.is_null()
+            || size.is_null()
+            || cursor.is_null()
+            || src.is_null()
+            || check_span(packet, capacity).is_err()
+            || check_span(src, len).is_err()
+        {
             return 0;
-        };
-        unsafe {
-            src.copy_to_nonoverlapping(packet.add(used), len);
-            *size = end;
-            *cursor = bit;
         }
-    } else {
-        if at % 8 != 0 {
-            // Only the already-started byte is initialized by the caller.
-            let Ok(partial) = (unsafe { bytes_mut(packet.add(at as usize / 8), 1) }) else {
+        let at = unsafe { *cursor };
+        if offset(at, capacity).is_err() || overlaps(packet, capacity, src, len) {
+            return 0;
+        }
+        // Legacy signed string writes have per-byte range diagnostics on high bytes.
+        if signed_chars != 0
+            && unsafe { std::slice::from_raw_parts(src, len) }
+                .iter()
+                .any(|&b| b >= 128)
+        {
+            return 0;
+        }
+        if oob != 0 {
+            let used = unsafe { *size };
+            let Some((end, bit)) = huff::oob_end(capacity, used, at, len) else {
                 return 0;
             };
-            partial[0] &= (1 << (at % 8)) - 1;
-        }
-        let mut end = at;
-        let status = unsafe { mohaa_huff_encode_bytes_at(packet, capacity, &mut end, src, len) };
-        // Exact fit sets overflow on the final scalar write, retaining its
-        // predecessor's cursize. Replay those rare boundary cases in the caller.
-        if !matches!(status, Status::Ok) || end as usize == capacity * 8 {
-            return 0;
-        }
-        unsafe {
-            if end % 8 == 0 {
-                packet.add(end as usize / 8).write(0);
+            unsafe {
+                src.copy_to_nonoverlapping(packet.add(used), len);
+                *size = end;
+                *cursor = bit;
             }
-            *size = end as usize / 8 + 1;
-            *cursor = end;
-            if !histogram.is_null() {
-                for &symbol in std::slice::from_raw_parts(src, len) {
-                    let count = &mut *histogram.add(usize::from(symbol));
-                    *count = count.wrapping_add(1);
+        } else {
+            if at % 8 != 0 {
+                // Only the already-started byte is initialized by the caller.
+                let Ok(partial) = (unsafe { bytes_mut(packet.add(at as usize / 8), 1) }) else {
+                    return 0;
+                };
+                partial[0] &= (1 << (at % 8)) - 1;
+            }
+            let mut end = at;
+            let status =
+                unsafe { mohaa_huff_encode_bytes_at(packet, capacity, &mut end, src, len) };
+            // Exact fit sets overflow on the final scalar write, retaining its
+            // predecessor's cursize. Replay those rare boundary cases in the caller.
+            if !matches!(status, Status::Ok) || end as usize == capacity * 8 {
+                return 0;
+            }
+            unsafe {
+                if end % 8 == 0 {
+                    packet.add(end as usize / 8).write(0);
+                }
+                *size = end as usize / 8 + 1;
+                *cursor = end;
+                if !histogram.is_null() {
+                    for &symbol in std::slice::from_raw_parts(src, len) {
+                        let count = &mut *histogram.add(usize::from(symbol));
+                        *count = count.wrapping_add(1);
+                    }
                 }
             }
         }
-    }
-    1
+        1
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -205,29 +220,44 @@ pub unsafe extern "C" fn mohaa_msg_try_read_span(
     dst: *mut u8,
     len: usize,
 ) -> i32 {
-    let (count, at) = unsafe { (*readcount as usize, *cursor) };
-    if len == 0 || count > size || offset(at, size).is_err() || overlaps(packet, size, dst, len) {
-        return 0;
-    }
-    if oob != 0 {
-        let Some((end, bit)) = huff::oob_end(size, count, at, len) else {
+    ffi_value(0, || {
+        if len == 0
+            || packet.is_null()
+            || readcount.is_null()
+            || cursor.is_null()
+            || dst.is_null()
+            || check_span(packet, size).is_err()
+            || check_span(dst, len).is_err()
+        {
+            return 0;
+        }
+        let Ok(count) = usize::try_from(unsafe { *readcount }) else {
             return 0;
         };
-        unsafe {
-            packet.add(count).copy_to_nonoverlapping(dst, len);
-            *readcount = end as i32;
-            *cursor = bit;
-        }
-    } else {
-        let mut end = at;
-        let status = unsafe { mohaa_huff_decode_bytes_at(packet, size, &mut end, dst, len) };
-        if !matches!(status, Status::Ok) || end as usize == size * 8 {
+        let at = unsafe { *cursor };
+        if count > size || offset(at, size).is_err() || overlaps(packet, size, dst, len) {
             return 0;
         }
-        unsafe {
-            *cursor = end;
-            *readcount = end / 8 + 1;
+        if oob != 0 {
+            let Some((end, bit)) = huff::oob_end(size, count, at, len) else {
+                return 0;
+            };
+            unsafe {
+                packet.add(count).copy_to_nonoverlapping(dst, len);
+                *readcount = end as i32;
+                *cursor = bit;
+            }
+        } else {
+            let mut end = at;
+            let status = unsafe { mohaa_huff_decode_bytes_at(packet, size, &mut end, dst, len) };
+            if !matches!(status, Status::Ok) || end as usize == size * 8 {
+                return 0;
+            }
+            unsafe {
+                *cursor = end;
+                *readcount = end / 8 + 1;
+            }
         }
-    }
-    1
+        1
+    })
 }

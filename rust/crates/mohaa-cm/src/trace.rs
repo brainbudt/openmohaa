@@ -44,6 +44,7 @@ struct Sweep {
     end: Vec3,
     size: [Vec3; 2],
     offsets: [Vec3; 8],
+    bounds: [Vec3; 2],
     capsule: Option<Capsule>,
     is_point: bool,
 }
@@ -63,22 +64,50 @@ impl Sweep {
             std::array::from_fn(|i| maxs[i] - center[i]),
         ];
         let offsets = std::array::from_fn(|bits| std::array::from_fn(|i| size[(bits >> i) & 1][i]));
+        let start = std::array::from_fn(|i| start[i] + center[i]);
+        let end = std::array::from_fn(|i| end[i] + center[i]);
+        let capsule_shape = oriented.or_else(|| {
+            capsule.then(|| {
+                let radius = size[1][0].min(size[1][2]);
+                Capsule {
+                    radius,
+                    offset: [0.0, 0.0, size[1][2] - radius],
+                }
+            })
+        });
+        let bounds = Self::compute_bounds(start, end, size, capsule_shape);
         Self {
-            start: std::array::from_fn(|i| start[i] + center[i]),
-            end: std::array::from_fn(|i| end[i] + center[i]),
+            start,
+            end,
             size,
             offsets,
-            capsule: oriented.or_else(|| {
-                capsule.then(|| {
-                    let radius = size[1][0].min(size[1][2]);
-                    Capsule {
-                        radius,
-                        offset: [0.0, 0.0, size[1][2] - radius],
-                    }
-                })
-            }),
+            bounds,
+            capsule: capsule_shape,
             is_point: size[0] == [0.0; 3],
         }
+    }
+
+    fn compute_bounds(
+        start: Vec3,
+        end: Vec3,
+        size: [Vec3; 2],
+        capsule: Option<Capsule>,
+    ) -> [Vec3; 2] {
+        let mut lo = size[0];
+        let mut hi = size[1];
+        if let Some(c) = capsule
+            && (c.offset[0] != 0.0 || c.offset[1] != 0.0)
+        {
+            for i in 0..3 {
+                let r = c.offset[i].abs() + c.radius;
+                lo[i] = lo[i].min(-r);
+                hi[i] = hi[i].max(r);
+            }
+        }
+        [
+            std::array::from_fn(|i| start[i].min(end[i]) + lo[i]),
+            std::array::from_fn(|i| start[i].max(end[i]) + hi[i]),
+        ]
     }
 
     fn outer_extent(&self, axis: usize) -> f32 {
@@ -248,19 +277,19 @@ impl SweepBounds {
     }
 }
 
-// A collision overwrites an entry and may cause a repeat plane test, which is
-// idempotent. This keeps common traces allocation-free for brush tracking.
-struct RecentBrushes([u32; 256]);
+// A collision overwrites an entry and may cause a repeat test, which is
+// idempotent. This keeps common traces allocation-free for deduplication.
+struct RecentIds<const N: usize>([u32; N]);
 
-impl RecentBrushes {
+impl<const N: usize> RecentIds<N> {
     fn new() -> Self {
-        Self([u32::MAX; 256])
+        Self([u32::MAX; N])
     }
 
-    fn insert(&mut self, brush: usize) -> bool {
-        let slot = &mut self.0[brush & 255];
+    fn insert(&mut self, id: usize) -> bool {
+        let slot = &mut self.0[id & (N - 1)];
         let previous = *slot;
-        *slot = brush as u32;
+        *slot = id as u32;
         previous != *slot
     }
 }
@@ -474,12 +503,15 @@ impl CollisionMap {
             sweep.size[1] = shape.offset.map(|n| n.abs() + shape.radius);
             sweep.size[0] = sweep.size[1].map(|n| -n);
             sweep.is_point = sweep.size[1] == [0.0; 3];
+            sweep.bounds = Sweep::compute_bounds(sweep.start, sweep.end, sweep.size, sweep.capsule);
         }
         let mut query = TraceQuery {
             map: self,
             sweep,
             brushmask,
-            visited: RecentBrushes::new(),
+            visited: RecentIds::new(),
+            visited_patches: RecentIds::new(),
+            visited_terrain: RecentIds::new(),
             result,
         };
         if start == end {
@@ -499,7 +531,9 @@ struct TraceQuery<'a> {
     map: &'a CollisionMap,
     sweep: Sweep,
     brushmask: i32,
-    visited: RecentBrushes,
+    visited: RecentIds<256>,
+    visited_patches: RecentIds<64>,
+    visited_terrain: RecentIds<64>,
     result: TraceResult,
 }
 
@@ -511,7 +545,7 @@ impl TraceQuery<'_> {
                 self.map.models[model].brushes.clone(),
                 &bounds,
             ) {
-                self.clip_patches(self.map.models[model].surfaces.clone());
+                self.sweep_patches::<SIGHT>(self.map.models[model].surfaces.clone());
             }
             return;
         }
@@ -537,7 +571,7 @@ impl TraceQuery<'_> {
                 let leaf = &self.map.leaves[(!segment.node) as usize];
                 let indices = &self.map.leaf_brushes[leaf.leaf_brushes.clone()];
                 if self.sweep_brushes::<ACCELERATED, SIGHT>(indices.iter().copied(), &bounds)
-                    || self.clip_leaf_geometry(leaf)
+                    || self.sweep_leaf_geometry::<SIGHT>(leaf)
                 {
                     return;
                 }
@@ -549,39 +583,44 @@ impl TraceQuery<'_> {
         }
     }
 
-    fn clip_patches(&mut self, indices: impl Iterator<Item = usize>) -> bool {
+    fn sweep_patches<const SIGHT: bool>(&mut self, indices: impl Iterator<Item = usize>) -> bool {
         for index in indices {
-            if let Some((shader, mesh)) = &self.map.patches[index]
+            if !self.visited_patches.insert(index) {
+                continue;
+            }
+            if let Some((shader, patch)) = &self.map.patches[index]
                 && self.map.shaders[*shader].contents & self.brushmask != 0
-                && self.clip_mesh(*shader, mesh)
             {
-                return true;
+                let old_frac = self.result.fraction;
+                patch.trace(
+                    self.sweep.start,
+                    self.sweep.end,
+                    &self.sweep.offsets,
+                    self.sweep.bounds,
+                    self.sweep.is_point,
+                    &mut self.result,
+                );
+                if SIGHT {
+                    if self.result.allsolid || self.result.startsolid || self.result.fraction < 1.0
+                    {
+                        return true;
+                    }
+                } else if self.result.fraction < old_frac {
+                    let mat = &self.map.shaders[*shader];
+                    self.result.surface_flags = mat.surface_flags;
+                    self.result.shader_num = *shader as i32;
+                    self.result.contents = mat.contents;
+                    if self.result.fraction == 0.0 {
+                        return true;
+                    }
+                }
             }
         }
         false
     }
 
-    fn clip_mesh(&mut self, shader: usize, mesh: &crate::FacetMesh) -> bool {
-        let hit = match self.sweep.capsule {
-            Some(capsule) => mesh.capsule_trace(self.sweep.start, self.sweep.end, capsule),
-            None => mesh.trace(self.sweep.start, self.sweep.end, self.sweep.size[1]),
-        };
-        if hit.fraction < self.result.fraction {
-            self.result.fraction = hit.fraction;
-            self.result.plane = hit.plane;
-            if self.sweep.start != self.sweep.end {
-                self.result.contents = self.map.shaders[shader].contents;
-                self.result.shader_num = shader as i32;
-                self.result.surface_flags = self.map.shaders[shader].surface_flags;
-            }
-            self.result.startsolid |= hit.startsolid;
-            self.result.allsolid |= hit.allsolid;
-        }
-        self.result.fraction == 0.
-    }
-
-    fn clip_leaf_geometry(&mut self, leaf: &crate::Leaf) -> bool {
-        if self.clip_patches(
+    fn sweep_leaf_geometry<const SIGHT: bool>(&mut self, leaf: &crate::Leaf) -> bool {
+        if self.sweep_patches::<SIGHT>(
             self.map.leaf_surfaces[leaf.surfaces.clone()]
                 .iter()
                 .copied(),
@@ -589,11 +628,81 @@ impl TraceQuery<'_> {
             return true;
         }
         for &index in &self.map.leaf_terrain[leaf.terrain.clone()] {
+            if !self.visited_terrain.insert(index) {
+                continue;
+            }
             let terrain = &self.map.terrain[index];
-            if let Some(mesh) =
-                terrain.mesh_for(self.sweep.start, self.sweep.end, self.sweep.size[1])
-                && self.clip_mesh(terrain.shader, mesh)
+            let old_frac = self.result.fraction;
+            terrain.trace(
+                self.sweep.start,
+                self.sweep.end,
+                &self.sweep.offsets,
+                self.sweep.bounds,
+                self.sweep.is_point,
+                self.sweep.capsule,
+                &mut self.result,
+            );
+            if SIGHT {
+                if self.result.allsolid || self.result.startsolid || self.result.fraction < 1.0 {
+                    return true;
+                }
+            } else {
+                if self.result.fraction < old_frac {
+                    let mat = &self.map.shaders[terrain.shader];
+                    self.result.surface_flags = mat.surface_flags;
+                    self.result.shader_num = terrain.shader as i32;
+                    self.result.contents = mat.contents;
+                }
+                if self.result.fraction == 0.0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn position_patches(&mut self, indices: impl Iterator<Item = usize>) -> bool {
+        for index in indices {
+            if !self.visited_patches.insert(index) {
+                continue;
+            }
+            if let Some((shader, patch)) = &self.map.patches[index]
+                && self.map.shaders[*shader].contents & self.brushmask != 0
+                && patch.position_test(self.sweep.start, &self.sweep.offsets, self.sweep.bounds)
             {
+                self.result.fraction = 0.0;
+                self.result.startsolid = true;
+                self.result.allsolid = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn position_leaf_geometry(&mut self, leaf: &crate::Leaf) -> bool {
+        if self.position_patches(
+            self.map.leaf_surfaces[leaf.surfaces.clone()]
+                .iter()
+                .copied(),
+        ) {
+            return true;
+        }
+        for &index in &self.map.leaf_terrain[leaf.terrain.clone()] {
+            if !self.visited_terrain.insert(index) {
+                continue;
+            }
+            let terrain = &self.map.terrain[index];
+            if terrain.position_test(
+                self.sweep.start,
+                &self.sweep.offsets,
+                self.sweep.bounds,
+                self.sweep.is_point,
+                self.sweep.capsule,
+                &mut self.result,
+            ) {
+                self.result.fraction = 0.0;
+                self.result.startsolid = true;
+                self.result.allsolid = true;
                 return true;
             }
         }
@@ -739,7 +848,7 @@ impl TraceQuery<'_> {
                 min,
                 max,
             ) {
-                self.clip_patches(self.map.models[model].surfaces.clone());
+                self.position_patches(self.map.models[model].surfaces.clone());
             }
             return;
         }
@@ -771,7 +880,7 @@ impl TraceQuery<'_> {
             let leaf = &self.map.leaves[(!current) as usize];
             let indices = &self.map.leaf_brushes[leaf.leaf_brushes.clone()];
             if self.position_brushes::<ACCELERATED>(indices.iter().copied(), min, max)
-                || self.clip_leaf_geometry(leaf)
+                || self.position_leaf_geometry(leaf)
             {
                 return;
             }

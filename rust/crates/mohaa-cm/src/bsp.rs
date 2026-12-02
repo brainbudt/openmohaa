@@ -225,7 +225,7 @@ impl CollisionMap {
                 .filter(|r| r.len() <= 1024)
                 .ok_or(BspError::Record("patch vertices", i))?;
             let points: Vec<_> = verts.map(|v| vector(vertices, v * 44)).collect();
-            let mesh = crate::FacetMesh::patch(
+            let mesh = crate::patch::PatchCollide::generate(
                 integer(row, 96) as usize,
                 integer(row, 100) as usize,
                 &points,

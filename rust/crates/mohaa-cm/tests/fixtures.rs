@@ -523,3 +523,124 @@ fn capsule_caps_and_rounded_edges_on_facets() {
     let overlap = mesh.capsule_trace(p, p, ball);
     assert!(overlap.allsolid && overlap.startsolid);
 }
+
+#[test]
+fn terrain_z_bounds_reject_and_bottom_sphere_capsule_match_c() {
+    let (mut bytes, ranges) = fixture(19);
+    let mut terrain = vec![0; 388];
+    terrain[36] = 2;
+    terrain[38..40].copy_from_slice(&100i16.to_le_bytes());
+    // Flat height=10 -> surface at z = 100 + 2*10 = 120, patch Z bounds = [100, 120].
+    terrain[304..385].fill(10);
+    append_lump(&mut bytes, 22, &terrain);
+    append_lump(&mut bytes, 23, &[0, 0]);
+    bytes[ranges[8].start + 52..ranges[8].start + 56].copy_from_slice(&ints(&[1]));
+    let map = CollisionMap::from_bsp_bytes(&bytes).unwrap();
+    let zero = [0.; 3];
+
+    // Below patch Z bounds (z <= 100): rejected even though within 32 units of z = 120.
+    let below = map.box_trace([150., 30., 95.], [150., 30., 90.], zero, zero, 0, 1, false);
+    assert_eq!(below.fraction, 1.0);
+    assert!(!below.startsolid && !below.allsolid);
+
+    // Inside [100, 120] and within 32 units below surface plane -> startsolid.
+    let inside = map.box_trace(
+        [150., 30., 110.],
+        [150., 30., 105.],
+        zero,
+        zero,
+        0,
+        1,
+        false,
+    );
+    assert!(inside.startsolid && inside.allsolid);
+    assert_eq!(inside.fraction, 0.0);
+
+    // Terrain traces on world model (model 0) run regardless of brushmask, matching C.
+    let zero_mask = map.box_trace(
+        [150., 30., 140.],
+        [150., 30., 100.],
+        zero,
+        zero,
+        0,
+        0,
+        false,
+    );
+    assert_eq!(zero_mask.endpos[2], 120.125);
+    assert!(!map.sight_trace([150., 30., 140.], [150., 30., 100.], zero, zero, 0, 0));
+
+    // Upright capsule (mins=[-15,-15,0], maxs=[15,15,72]) uses bottom sphere (r=15) at z+15.
+    let cap = map.box_trace(
+        [150., 30., 140.],
+        [150., 30., 100.],
+        [-15., -15., 0.],
+        [15., 15., 72.],
+        0,
+        1,
+        true,
+    );
+    assert!((cap.endpos[2] - 120.125).abs() < 1e-3);
+    assert_eq!(cap.plane.normal, [0., 0., 1.]);
+}
+
+#[test]
+fn patch_capsule_uses_box_bounds_and_handles_pinched_grid() {
+    let (mut bytes, ranges) = fixture(19);
+    // Two patches: one flat quad (0) and one pinched/collapsed-edge grid (1).
+    let mut surfaces = Vec::new();
+    for i in 0..2 {
+        let mut s = [0i32; 27];
+        s[2] = 2; // MST_PATCH
+        s[3] = i * 9;
+        s[4] = 9;
+        s[24] = 3;
+        s[25] = 3;
+        surfaces.extend(ints(&s));
+    }
+    append_lump(&mut bytes, 3, &surfaces);
+    let mut verts = Vec::new();
+    // Patch 0: flat patch at z=0, x in [50,70], y in [0,20]
+    for y in 0..3 {
+        for x in 0..3 {
+            verts.extend(floats(&[50. + 10. * x as f32, 10. * y as f32, 0.]));
+            verts.extend([0; 32]);
+        }
+    }
+    // Patch 1: pinched top row (all x=100, y=0) at z=50
+    for y in 0..3 {
+        for x in 0..3 {
+            let p = if y == 0 {
+                [100., 0., 50.]
+            } else {
+                [100. + 10. * x as f32, 10. * y as f32, 50.]
+            };
+            verts.extend(floats(&p));
+            verts.extend([0; 32]);
+        }
+    }
+    append_lump(&mut bytes, 4, &verts);
+    append_lump(&mut bytes, 7, &ints(&[0, 1]));
+    bytes[ranges[8].start + 36..ranges[8].start + 40].copy_from_slice(&ints(&[2]));
+    let map = CollisionMap::from_bsp_bytes(&bytes).unwrap();
+
+    // C's cm_patch.c traces patches with box offsets even when cylinder=true.
+    let mins = [-15., -15., 0.];
+    let maxs = [15., 15., 72.];
+    let from = [65., 5., 10.];
+    let to = [65., 5., -10.];
+    let box_hit = map.box_trace(from, to, mins, maxs, 0, 1, false);
+    let cap_hit = map.box_trace(from, to, mins, maxs, 0, 1, true);
+    assert_eq!(cap_hit, box_hit);
+
+    // Pinched patch still collides on its valid lower triangle and doesn't panic.
+    let pinched_hit = map.box_trace(
+        [110., 15., 60.],
+        [110., 15., 40.],
+        [0.; 3],
+        [0.; 3],
+        0,
+        1,
+        false,
+    );
+    assert!((pinched_hit.endpos[2] - 50.125).abs() < 1e-3);
+}

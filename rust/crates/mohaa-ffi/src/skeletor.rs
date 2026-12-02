@@ -1,4 +1,4 @@
-use crate::{Result, Status, check_span, ffi, input};
+use crate::{Result, Status, check_span, ffi, ffi_value, ffi_void, input};
 use mohaa_skeletor::{
     cache::CACHES,
     keyframes::payload_offset,
@@ -25,7 +25,7 @@ unsafe fn optional<'a, T>(p: *const T, n: usize) -> Result<Option<&'a [T]>> {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mohaa_skeletor_clear_caches() {
-    CACHES.clear();
+    ffi_void(|| CACHES.clear());
 }
 
 #[unsafe(no_mangle)]
@@ -212,17 +212,19 @@ pub unsafe extern "C" fn mohaa_skeletor_decode_frame(
     components: i32,
     desired: i32,
 ) -> *mut f32 {
-    if count <= 0 || !matches!(components, 1 | 3 | 4) || !frames.cast::<f32>().is_aligned() {
-        return ptr::null_mut();
-    }
-    let Some(len) = (count as usize).checked_mul(4 + 4 * components as usize) else {
-        return ptr::null_mut();
-    };
-    let Ok(bytes) = (unsafe { input(frames, len) }) else {
-        return ptr::null_mut();
-    };
-    payload_offset(bytes, components as usize, desired)
-        .map_or(ptr::null_mut(), |p| unsafe { frames.add(p).cast() })
+    ffi_value(ptr::null_mut(), || {
+        if count <= 0 || !matches!(components, 1 | 3 | 4) || !frames.cast::<f32>().is_aligned() {
+            return ptr::null_mut();
+        }
+        let Some(len) = (count as usize).checked_mul(4 + 4 * components as usize) else {
+            return ptr::null_mut();
+        };
+        let Ok(bytes) = (unsafe { input(frames, len) }) else {
+            return ptr::null_mut();
+        };
+        payload_offset(bytes, components as usize, desired)
+            .map_or(ptr::null_mut(), |p| unsafe { frames.add(p).cast() })
+    })
 }
 
 #[cfg(test)]

@@ -9,8 +9,8 @@ use std::{
 use mohaa_pak::{MohaaPak, MohaaReader, StorageMethod};
 
 use crate::{
-    Result, Status, borrow, borrow_mut, byte_slots, check_span, drop_handle, ffi, input, output,
-    write_handle,
+    Result, Status, borrow, borrow_mut, byte_slots, check_span, drop_handle, ffi, ffi_void, input,
+    output, write_handle,
 };
 
 static BSP_CACHE: mohaa_pak::BspCache = mohaa_pak::BspCache::new();
@@ -308,5 +308,5 @@ pub unsafe extern "C" fn mohaa_pak_bsp_cache_store(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mohaa_pak_bsp_cache_clear() {
-    BSP_CACHE.clear();
+    ffi_void(|| BSP_CACHE.clear());
 }

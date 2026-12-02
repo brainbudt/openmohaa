@@ -44,6 +44,16 @@ fn ffi(f: impl FnOnce() -> Result<()>) -> Status {
     }
 }
 
+#[inline]
+pub(crate) fn ffi_value<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    panic::catch_unwind(panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+#[inline]
+pub(crate) fn ffi_void(f: impl FnOnce()) {
+    let _ = panic::catch_unwind(panic::AssertUnwindSafe(f));
+}
+
 fn check_span<T>(data: *const T, len: usize) -> Result<()> {
     if len == 0 {
         return Ok(());
@@ -129,4 +139,158 @@ unsafe fn drop_handle<T>(data: *mut T) -> Result<()> {
     // Each handle is dropped once, after its last use.
     drop(unsafe { Box::from_raw(data) });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_value_and_ffi_void_catch_panics() {
+        assert_eq!(ffi_value(-1, || 42), 42);
+        assert_eq!(ffi_value(-1, || -> i32 { panic!("boom") }), -1);
+        ffi_void(|| panic!("ignored"));
+    }
+
+    #[test]
+    fn null_handles_return_safe_fallbacks() {
+        unsafe {
+            assert_eq!(sim::mohaa_sim_index_get(ptr::null(), 1), 0);
+            assert_eq!(sim::mohaa_sim_index_intern(ptr::null_mut(), 1, 2), 0);
+            sim::mohaa_sim_index_set(ptr::null_mut(), 1, 2);
+            sim::mohaa_sim_index_remove_slot(ptr::null_mut(), 1, 2, 1);
+            sim::mohaa_sim_frontier_put(ptr::null_mut(), 1, 1.0);
+            assert_eq!(sim::mohaa_sim_frontier_pop(ptr::null_mut()), 0);
+            sim::mohaa_sim_frontier_remove(ptr::null_mut(), 1);
+            sim::mohaa_sim_frontier_clear(ptr::null_mut());
+            sim::mohaa_sim_emitters_register(ptr::null_mut(), 1, 2);
+            sim::mohaa_sim_emitters_clear(ptr::null_mut());
+            assert_eq!(sim::mohaa_sim_emitters_next(ptr::null(), 1, 0), 0);
+            assert_eq!(sim::mohaa_sim_effects_post(ptr::null_mut(), 1, 10, 1), 0);
+            assert_eq!(sim::mohaa_sim_effects_pop(ptr::null_mut(), 1, 10), 0);
+            assert_eq!(sim::mohaa_sim_effects_due(ptr::null(), 1, 10), 0);
+            assert_eq!(sim::mohaa_sim_visible(ptr::null(), 4, ptr::null(), 2, 0), 0);
+            sim::mohaa_sim_trace_bounds(
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                1.0,
+                0,
+                0,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+
+            assert_eq!(
+                render::mohaa_render_mesh(1, 0, ptr::null_mut(), ptr::null_mut()),
+                0
+            );
+            assert_eq!(
+                render::mohaa_render_sphere_out(ptr::null(), ptr::null(), 1.0),
+                0
+            );
+            assert_eq!(
+                render::mohaa_render_box_out(ptr::null(), ptr::null(), ptr::null(), ptr::null()),
+                0
+            );
+            extern "C" fn dummy_bone(
+                _: *mut std::ffi::c_void,
+                _: i32,
+                _: *mut mohaa_render::cull::Bone,
+            ) {
+            }
+            assert_eq!(
+                render::mohaa_render_pose_out(
+                    1,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    1.0,
+                    ptr::null(),
+                    0,
+                    ptr::null_mut(),
+                    dummy_bone,
+                ),
+                0
+            );
+            assert!(render::mohaa_render_visible(ptr::null_mut()).is_null());
+            assert_eq!(render::mohaa_render_pose_get(1, ptr::null_mut()), 0);
+            render::mohaa_render_light_split(ptr::null(), 1, 0, ptr::null(), 0.0, ptr::null_mut());
+            render::mohaa_render_leaf_faces(0, ptr::null(), 4);
+            assert!(render::mohaa_render_faces(ptr::null_mut(), 0).is_null());
+            assert_eq!(
+                render::mohaa_render_terrain(
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    0,
+                    ptr::null_mut(),
+                ),
+                0
+            );
+            assert_eq!(
+                render::mohaa_render_shader_assemble(
+                    ptr::null(),
+                    ptr::null(),
+                    1,
+                    ptr::null_mut(),
+                    16,
+                ),
+                0
+            );
+            render::mohaa_render_atlas_uv(ptr::null_mut(), 0, 1, 1, 0);
+            assert_eq!(
+                render::mohaa_render_ring_reserve(ptr::null_mut(), 64, 16, 4, ptr::null_mut()),
+                -1
+            );
+
+            assert_eq!(
+                cm::mohaa_cm_plane_offset(
+                    ptr::null(),
+                    0,
+                    ptr::null(),
+                    ptr::null(),
+                    ptr::null(),
+                    0.0,
+                    ptr::null(),
+                ),
+                2048.0
+            );
+            assert_eq!(
+                cm::mohaa_cm_patch_bounds_reject(ptr::null(), ptr::null()),
+                0
+            );
+            assert_eq!(
+                huff::mohaa_msg_try_write_span(
+                    ptr::null_mut(),
+                    16,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null(),
+                    4,
+                    0,
+                    ptr::null_mut(),
+                ),
+                0
+            );
+            assert_eq!(
+                huff::mohaa_msg_try_read_span(
+                    ptr::null(),
+                    16,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                    4,
+                ),
+                0
+            );
+        }
+    }
 }

@@ -1279,6 +1279,35 @@ static void CM_SetTraceBounds(traceWork_t *tw) {
 	}
 }
 
+#ifdef USE_RUST_CORE
+static qboolean CM_CanUseRustTrace(clipHandle_t model, const cmodel_t *cmod, qboolean cylinder,
+                                   const sphere_t *oriented, qboolean sight) {
+	if (!cm_rustMap || !cm.numNodes || model < 0 || model >= cm.numSubModels ||
+	    model == BOX_MODEL_HANDLE || model == CAPSULE_MODEL_HANDLE) {
+		return qfalse;
+	}
+	if (sight) {
+		if (cylinder) {
+			return qfalse;
+		}
+	} else if (cylinder && oriented) {
+		return qfalse;
+	}
+	if (model == 0) {
+#ifndef BSPC
+		if ((cm_noCurves && cm_noCurves->integer) ||
+		    (cm_playerCurveClip && !cm_playerCurveClip->integer) ||
+		    (cylinder && cm_ter_usesphere && !cm_ter_usesphere->integer) ||
+		    (cm_FCMdebug && cm_FCMdebug->integer)) {
+			return qfalse;
+		}
+#endif
+		return qtrue;
+	}
+	return cmod->rustBrushTrace;
+}
+#endif
+
 static void CM_BoxTraceLocal( trace_t *results, const vec3_t start, const vec3_t end,
 						  const vec3_t mins, const vec3_t maxs,
 						  clipHandle_t model, int brushmask, int cylinder, const sphere_t *oriented ) {
@@ -1302,8 +1331,7 @@ static void CM_BoxTraceLocal( trace_t *results, const vec3_t start, const vec3_t
 	tw.contents = brushmask;
 
 #ifdef USE_RUST_CORE
-	if (cm_rustMap && model > 0 && model < cm.numSubModels && model != BOX_MODEL_HANDLE &&
-	    model != CAPSULE_MODEL_HANDLE && cmod->rustBrushTrace && (!cylinder || !oriented)) {
+	if (CM_CanUseRustTrace(model, cmod, !!cylinder, oriented, qfalse)) {
 		mohaa_cm_trace_t hit;
 		if (mohaa_cm_box_trace(cm_rustMap, start, end, mins, maxs, model, brushmask, !!cylinder, &hit) == MOHAA_OK) {
 			tw.trace.fraction = hit.fraction;
@@ -2017,8 +2045,7 @@ static qboolean CM_BoxSightTraceLocal( const vec3_t start, const vec3_t end, con
 	}
 
 #ifdef USE_RUST_CORE
-	if (cm_rustMap && model > 0 && model < cm.numSubModels && model != BOX_MODEL_HANDLE &&
-	    model != CAPSULE_MODEL_HANDLE && cmod->rustBrushTrace && !cylinder) {
+	if (CM_CanUseRustTrace(model, cmod, cylinder, oriented, qtrue)) {
 		int32_t visible;
 		if (mohaa_cm_sight_trace(cm_rustMap, start, end, mins, maxs, model, brushmask, &visible) == MOHAA_OK)
 			return visible != 0;

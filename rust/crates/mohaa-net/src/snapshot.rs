@@ -336,7 +336,13 @@ pub unsafe extern "C" fn mohaa_net_changed_field_mask(
     new: *const u8,
     version: i32,
 ) -> FieldMask {
-    unsafe { native_field_mask(old, new, Protocol::from_version(version)) }
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if old.is_null() || new.is_null() {
+            return FieldMask::default();
+        }
+        unsafe { native_field_mask(old, new, Protocol::from_version(version)) }
+    }))
+    .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -383,6 +389,21 @@ mod native_tests {
                 assert_eq!(mask(&new), expected);
                 new[at..at + len].copy_from_slice(&old[at..at + len]);
             }
+        }
+    }
+
+    #[test]
+    fn changed_field_mask_ffi_rejects_null_pointers() {
+        let zero = [0u8; 612];
+        unsafe {
+            assert_eq!(
+                mohaa_net_changed_field_mask(std::ptr::null(), zero.as_ptr(), 15),
+                FieldMask::default()
+            );
+            assert_eq!(
+                mohaa_net_changed_field_mask(zero.as_ptr(), std::ptr::null(), 15),
+                FieldMask::default()
+            );
         }
     }
 }

@@ -5,7 +5,7 @@ use mohaa_net::{
 };
 use std::{mem::MaybeUninit, slice};
 
-use crate::{Status, borrow_mut, check_span, ffi, output};
+use crate::{Status, borrow_mut, check_span, ffi, ffi_value, output};
 
 #[unsafe(no_mangle)]
 pub extern "C" fn mohaa_net_entity_field_matches(
@@ -16,14 +16,16 @@ pub extern "C" fn mohaa_net_entity_field_matches(
     bits: i32,
     kind: i32,
 ) -> i32 {
-    field_matches(
-        Protocol::from_version(version),
-        index,
-        offset,
-        width,
-        bits,
-        kind,
-    ) as i32
+    ffi_value(0, || {
+        field_matches(
+            Protocol::from_version(version),
+            index,
+            offset,
+            width,
+            bits,
+            kind,
+        ) as i32
+    })
 }
 
 #[unsafe(no_mangle)]

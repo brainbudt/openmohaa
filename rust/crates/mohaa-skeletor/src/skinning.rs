@@ -69,10 +69,30 @@ fn add_weight(xyz: &mut Vec3, p: Vec3, b: &Bone, w: f32) {
         xyz[j] += (r[j] + b.offset[j]) * w;
     }
 }
+#[cfg(any(test, not(target_arch = "aarch64")))]
+#[inline]
+fn prepared_vertex_scalar(
+    first_point: Vec3,
+    normal: Vec3,
+    first: &Weight,
+    rest: &[Weight],
+    pose: Pose<'_>,
+) -> (Vec3, Vec3) {
+    let bone = &pose.bones[first.bone as usize];
+    let mut xyz = [0.; 3];
+    add_weight(&mut xyz, first_point, bone, first.factor);
+    for w in rest {
+        add_weight(&mut xyz, w.offset, &pose.bones[w.bone as usize], w.factor);
+    }
+    (xyz.map(|v| v * pose.scale), rotate(normal, bone))
+}
+
 // Bone rows contain four initialized lanes. The fourth lane is padding and is never emitted.
+// Separate mul + add (not FMA) and left-to-right weight accumulation preserve bit-exact
+// IEEE-754 parity with `skin_raw` (enforced by `tests/cache.rs` and `tests/assets.rs`).
 #[cfg(target_arch = "aarch64")]
 #[inline]
-fn prepared_vertex(
+fn prepared_vertex_neon(
     first_point: Vec3,
     normal: Vec3,
     first: &Weight,
@@ -110,7 +130,182 @@ fn prepared_vertex(
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod x86_simd {
+    use super::{Bone, Pose, Vec3, Weight};
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn rotate_sse2(p: Vec3, b: &Bone) -> __m128 {
+        // SAFETY: Caller guarantees SSE2; Bone rows have four initialized f32 lanes and
+        // `_mm_loadu_ps` accepts arbitrary alignment.
+        unsafe {
+            let x = _mm_mul_ps(_mm_loadu_ps(b.matrix[0].as_ptr()), _mm_set1_ps(p[0]));
+            let y = _mm_mul_ps(_mm_loadu_ps(b.matrix[1].as_ptr()), _mm_set1_ps(p[1]));
+            let z = _mm_mul_ps(_mm_loadu_ps(b.matrix[2].as_ptr()), _mm_set1_ps(p[2]));
+            _mm_add_ps(_mm_add_ps(x, y), z)
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    unsafe fn weighted_sse2(p: Vec3, w: &Weight, bones: &[Bone]) -> __m128 {
+        let bone = &bones[w.bone as usize];
+        // SAFETY: Caller guarantees SSE2 and bounds-checked bone indices.
+        unsafe {
+            let r = rotate_sse2(p, bone);
+            let off = _mm_loadu_ps(bone.offset.as_ptr());
+            _mm_mul_ps(_mm_add_ps(r, off), _mm_set1_ps(w.factor))
+        }
+    }
+
+    /// SSE2 128-bit vertex skinning kernel (baseline on x86_64, runtime-checked on x86).
+    /// Preserves bit-exact IEEE-754 evaluation order with `prepared_vertex_scalar`.
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub(super) unsafe fn prepared_vertex_sse2(
+        first_point: Vec3,
+        normal: Vec3,
+        first: &Weight,
+        rest: &[Weight],
+        pose: Pose<'_>,
+    ) -> (Vec3, Vec3) {
+        // SAFETY: Caller guarantees SSE2 and bounds-checked bone indices in `pose.bones`.
+        unsafe {
+            let mut sum = _mm_add_ps(
+                _mm_setzero_ps(),
+                weighted_sse2(first_point, first, pose.bones),
+            );
+            for w in rest {
+                sum = _mm_add_ps(sum, weighted_sse2(w.offset, w, pose.bones));
+            }
+            let mut xyz = [0.0_f32; 4];
+            let mut n = [0.0_f32; 4];
+            _mm_storeu_ps(xyz.as_mut_ptr(), _mm_mul_ps(sum, _mm_set1_ps(pose.scale)));
+            _mm_storeu_ps(
+                n.as_mut_ptr(),
+                rotate_sse2(normal, &pose.bones[first.bone as usize]),
+            );
+            ([xyz[0], xyz[1], xyz[2]], [n[0], n[1], n[2]])
+        }
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn pack_m256(lo: __m128, hi: __m128) -> __m256 {
+        _mm256_insertf128_ps(_mm256_castps128_ps256(lo), hi, 1)
+    }
+
+    /// AVX2 256-bit vertex skinning kernel.
+    ///
+    /// Computes `rotate(first_point, first_bone)` and `rotate(normal, first_bone)` simultaneously
+    /// in a single 256-bit YMM register, and processes pairs of extra weights in 256-bit YMM
+    /// registers before accumulating left-to-right. Deliberately uses separate `vmulps` + `vaddps`
+    /// (not FMA) so results stay bit-exact with `skin_raw`, SSE2, NEON, and scalar.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn prepared_vertex_avx2(
+        first_point: Vec3,
+        normal: Vec3,
+        first: &Weight,
+        rest: &[Weight],
+        pose: Pose<'_>,
+    ) -> (Vec3, Vec3) {
+        // SAFETY: Caller guarantees AVX2 and bounds-checked bone indices in `pose.bones`.
+        // Bone rows have four initialized f32 lanes and `_mm_loadu_ps` accepts unaligned rows.
+        unsafe {
+            let first_bone = &pose.bones[first.bone as usize];
+            let fm0 = _mm_loadu_ps(first_bone.matrix[0].as_ptr());
+            let fm1 = _mm_loadu_ps(first_bone.matrix[1].as_ptr());
+            let fm2 = _mm_loadu_ps(first_bone.matrix[2].as_ptr());
+
+            let m0 = pack_m256(fm0, fm0);
+            let m1 = pack_m256(fm1, fm1);
+            let m2 = pack_m256(fm2, fm2);
+            let px = pack_m256(_mm_set1_ps(first_point[0]), _mm_set1_ps(normal[0]));
+            let py = pack_m256(_mm_set1_ps(first_point[1]), _mm_set1_ps(normal[1]));
+            let pz = pack_m256(_mm_set1_ps(first_point[2]), _mm_set1_ps(normal[2]));
+
+            let rot_both = _mm256_add_ps(
+                _mm256_add_ps(_mm256_mul_ps(m0, px), _mm256_mul_ps(m1, py)),
+                _mm256_mul_ps(m2, pz),
+            );
+            let first_rot = _mm256_castps256_ps128(rot_both);
+            let n_vec = _mm256_extractf128_ps(rot_both, 1);
+
+            let first_off = _mm_loadu_ps(first_bone.offset.as_ptr());
+            let first_contrib =
+                _mm_mul_ps(_mm_add_ps(first_rot, first_off), _mm_set1_ps(first.factor));
+            let mut sum = _mm_add_ps(_mm_setzero_ps(), first_contrib);
+
+            let (pairs, remainder) = rest.as_chunks::<2>();
+            for [w0, w1] in pairs {
+                let b0 = &pose.bones[w0.bone as usize];
+                let b1 = &pose.bones[w1.bone as usize];
+
+                let pm0 = pack_m256(
+                    _mm_loadu_ps(b0.matrix[0].as_ptr()),
+                    _mm_loadu_ps(b1.matrix[0].as_ptr()),
+                );
+                let pm1 = pack_m256(
+                    _mm_loadu_ps(b0.matrix[1].as_ptr()),
+                    _mm_loadu_ps(b1.matrix[1].as_ptr()),
+                );
+                let pm2 = pack_m256(
+                    _mm_loadu_ps(b0.matrix[2].as_ptr()),
+                    _mm_loadu_ps(b1.matrix[2].as_ptr()),
+                );
+                let poff = pack_m256(
+                    _mm_loadu_ps(b0.offset.as_ptr()),
+                    _mm_loadu_ps(b1.offset.as_ptr()),
+                );
+                let ppx = pack_m256(_mm_set1_ps(w0.offset[0]), _mm_set1_ps(w1.offset[0]));
+                let ppy = pack_m256(_mm_set1_ps(w0.offset[1]), _mm_set1_ps(w1.offset[1]));
+                let ppz = pack_m256(_mm_set1_ps(w0.offset[2]), _mm_set1_ps(w1.offset[2]));
+                let pfac = pack_m256(_mm_set1_ps(w0.factor), _mm_set1_ps(w1.factor));
+
+                let prot = _mm256_add_ps(
+                    _mm256_add_ps(_mm256_mul_ps(pm0, ppx), _mm256_mul_ps(pm1, ppy)),
+                    _mm256_mul_ps(pm2, ppz),
+                );
+                let pcontrib = _mm256_mul_ps(_mm256_add_ps(prot, poff), pfac);
+                sum = _mm_add_ps(sum, _mm256_castps256_ps128(pcontrib));
+                sum = _mm_add_ps(sum, _mm256_extractf128_ps(pcontrib, 1));
+            }
+            for w in remainder {
+                let bone = &pose.bones[w.bone as usize];
+                let x = _mm_mul_ps(
+                    _mm_loadu_ps(bone.matrix[0].as_ptr()),
+                    _mm_set1_ps(w.offset[0]),
+                );
+                let y = _mm_mul_ps(
+                    _mm_loadu_ps(bone.matrix[1].as_ptr()),
+                    _mm_set1_ps(w.offset[1]),
+                );
+                let z = _mm_mul_ps(
+                    _mm_loadu_ps(bone.matrix[2].as_ptr()),
+                    _mm_set1_ps(w.offset[2]),
+                );
+                let r = _mm_add_ps(_mm_add_ps(x, y), z);
+                let off = _mm_loadu_ps(bone.offset.as_ptr());
+                let contrib = _mm_mul_ps(_mm_add_ps(r, off), _mm_set1_ps(w.factor));
+                sum = _mm_add_ps(sum, contrib);
+            }
+
+            let mut xyz = [0.0_f32; 4];
+            let mut n = [0.0_f32; 4];
+            _mm_storeu_ps(xyz.as_mut_ptr(), _mm_mul_ps(sum, _mm_set1_ps(pose.scale)));
+            _mm_storeu_ps(n.as_mut_ptr(), n_vec);
+            ([xyz[0], xyz[1], xyz[2]], [n[0], n[1], n[2]])
+        }
+    }
+}
+
+#[cfg(any(test, not(any(target_arch = "x86", target_arch = "x86_64"))))]
 #[inline]
 fn prepared_vertex(
     first_point: Vec3,
@@ -119,13 +314,26 @@ fn prepared_vertex(
     rest: &[Weight],
     pose: Pose<'_>,
 ) -> (Vec3, Vec3) {
-    let bone = &pose.bones[first.bone as usize];
-    let mut xyz = [0.; 3];
-    add_weight(&mut xyz, first_point, bone, first.factor);
-    for w in rest {
-        add_weight(&mut xyz, w.offset, &pose.bones[w.bone as usize], w.factor);
+    #[cfg(target_arch = "aarch64")]
+    {
+        prepared_vertex_neon(first_point, normal, first, rest, pose)
     }
-    (xyz.map(|v| v * pose.scale), rotate(normal, bone))
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 availability checked at runtime above.
+            unsafe { x86_simd::prepared_vertex_avx2(first_point, normal, first, rest, pose) }
+        } else if std::arch::is_x86_feature_detected!("sse2") {
+            // SAFETY: SSE2 availability checked at runtime above.
+            unsafe { x86_simd::prepared_vertex_sse2(first_point, normal, first, rest, pose) }
+        } else {
+            prepared_vertex_scalar(first_point, normal, first, rest, pose)
+        }
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")))]
+    {
+        prepared_vertex_scalar(first_point, normal, first, rest, pose)
+    }
 }
 
 #[inline]
@@ -323,7 +531,7 @@ impl PreparedSurface {
         &self,
         render_count: usize,
         pose: Pose<'_>,
-        mut emit: impl FnMut(usize, Vec3, Vec3, [f32; 2]),
+        emit: impl FnMut(usize, Vec3, Vec3, [f32; 2]),
     ) -> Result<()> {
         let verts = self
             .vertices
@@ -343,6 +551,59 @@ impl PreparedSurface {
         {
             return Err(Error("missing morph"));
         }
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 availability verified above; bone and morph bounds validated above.
+                unsafe { self.skin_loop_avx2(verts, pose, emit) };
+            } else if std::arch::is_x86_feature_detected!("sse2") {
+                // SAFETY: SSE2 availability verified above; bone and morph bounds validated above.
+                unsafe { self.skin_loop_sse2(verts, pose, emit) };
+            } else {
+                self.skin_loop_scalar(verts, pose, emit);
+            }
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            let mut emit = emit;
+            for (i, v) in verts.iter().enumerate() {
+                let start = v.weight_start as usize;
+                let Some((first, rest)) =
+                    self.weights[start..start + v.weight_count as usize].split_first()
+                else {
+                    emit(i, [0.; 3], v.normal, v.uv);
+                    continue;
+                };
+                let point = self.morphed_first_point(v, first, pose.morphs);
+                let (xyz, normal) = prepared_vertex(point, v.normal, first, rest, pose);
+                emit(i, xyz, normal, v.uv);
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn morphed_first_point(&self, v: &Vertex, first: &Weight, cache: Option<&[i32]>) -> Vec3 {
+        let mut point = first.offset;
+        if let Some(cache) = cache {
+            let mut total = [0.; 3];
+            let start = v.morph_start as usize;
+            for &m in &self.morphs[start..start + v.morph_count as usize] {
+                morph_sum(&mut total, m, cache[m.index as usize]);
+            }
+            point = std::array::from_fn(|j| total[j] + point[j]);
+        }
+        point
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn skin_loop_avx2(
+        &self,
+        verts: &[Vertex],
+        pose: Pose<'_>,
+        mut emit: impl FnMut(usize, Vec3, Vec3, [f32; 2]),
+    ) {
         for (i, v) in verts.iter().enumerate() {
             let start = v.weight_start as usize;
             let Some((first, rest)) =
@@ -351,19 +612,57 @@ impl PreparedSurface {
                 emit(i, [0.; 3], v.normal, v.uv);
                 continue;
             };
-            let mut point = first.offset;
-            if let Some(cache) = pose.morphs {
-                let mut total = [0.; 3];
-                let start = v.morph_start as usize;
-                for &m in &self.morphs[start..start + v.morph_count as usize] {
-                    morph_sum(&mut total, m, cache[m.index as usize]);
-                }
-                point = std::array::from_fn(|j| total[j] + point[j]);
-            }
-            let (xyz, normal) = prepared_vertex(point, v.normal, first, rest, pose);
+            let point = self.morphed_first_point(v, first, pose.morphs);
+            // SAFETY: Caller guarantees AVX2 and validated bone indices.
+            let (xyz, normal) =
+                unsafe { x86_simd::prepared_vertex_avx2(point, v.normal, first, rest, pose) };
             emit(i, xyz, normal, v.uv);
         }
-        Ok(())
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "sse2")]
+    unsafe fn skin_loop_sse2(
+        &self,
+        verts: &[Vertex],
+        pose: Pose<'_>,
+        mut emit: impl FnMut(usize, Vec3, Vec3, [f32; 2]),
+    ) {
+        for (i, v) in verts.iter().enumerate() {
+            let start = v.weight_start as usize;
+            let Some((first, rest)) =
+                self.weights[start..start + v.weight_count as usize].split_first()
+            else {
+                emit(i, [0.; 3], v.normal, v.uv);
+                continue;
+            };
+            let point = self.morphed_first_point(v, first, pose.morphs);
+            // SAFETY: Caller guarantees SSE2 and validated bone indices.
+            let (xyz, normal) =
+                unsafe { x86_simd::prepared_vertex_sse2(point, v.normal, first, rest, pose) };
+            emit(i, xyz, normal, v.uv);
+        }
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    fn skin_loop_scalar(
+        &self,
+        verts: &[Vertex],
+        pose: Pose<'_>,
+        mut emit: impl FnMut(usize, Vec3, Vec3, [f32; 2]),
+    ) {
+        for (i, v) in verts.iter().enumerate() {
+            let start = v.weight_start as usize;
+            let Some((first, rest)) =
+                self.weights[start..start + v.weight_count as usize].split_first()
+            else {
+                emit(i, [0.; 3], v.normal, v.uv);
+                continue;
+            };
+            let point = self.morphed_first_point(v, first, pose.morphs);
+            let (xyz, normal) = prepared_vertex_scalar(point, v.normal, first, rest, pose);
+            emit(i, xyz, normal, v.uv);
+        }
     }
 }
 
@@ -399,6 +698,251 @@ mod tests {
             .skin(1, pose, |i, p, n, t| rows.push((i, p, n, t)))
             .unwrap();
         assert_eq!(rows, expected);
+    }
+
+    fn test_bones() -> Vec<Bone> {
+        (0..6)
+            .map(|i| {
+                let t = i as f32 + 0.23;
+                Bone {
+                    offset: [t, -t * 0.325, 2.5, f32::NAN],
+                    matrix: [
+                        [t.sin(), -t.cos(), t / 3., f32::NAN],
+                        [t.cos(), t.sin(), -t / 7., f32::NAN],
+                        [-t.sin(), t / 4., 1., f32::NAN],
+                    ],
+                }
+            })
+            .collect()
+    }
+
+    fn test_weights() -> Vec<Weight> {
+        (0..6)
+            .map(|i| Weight {
+                bone: i,
+                factor: (i + 1) as f32 / 21.,
+                offset: [0.22, -9.42, i as f32],
+            })
+            .collect()
+    }
+
+    fn encode_raw_vertex(
+        normal: Vec3,
+        uv: [f32; 2],
+        morphs: &[Morph],
+        weights: &[Weight],
+    ) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for f in normal.into_iter().chain(uv) {
+            bytes.extend(f.to_le_bytes());
+        }
+        bytes.extend((weights.len() as i32).to_le_bytes());
+        bytes.extend((morphs.len() as i32).to_le_bytes());
+        for m in morphs {
+            bytes.extend(m.index.to_le_bytes());
+            for f in m.offset {
+                bytes.extend(f.to_le_bytes());
+            }
+        }
+        for w in weights {
+            bytes.extend(w.bone.to_le_bytes());
+            bytes.extend(w.factor.to_le_bytes());
+            for f in w.offset {
+                bytes.extend(f.to_le_bytes());
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn simd_matches_scalar_across_weights_scales_and_edge_cases() {
+        let bones = test_bones();
+        let weights = test_weights();
+        let points = [[-2., 3.23, 4.75], [0.0, -0.0, 0.0], [1e-6, -1e4, 0.125]];
+        let normals = [
+            [0.3, -0.8, 0.64],
+            [0.0, 0.0, 1.0],
+            [-0.5, 0.5, -std::f32::consts::FRAC_1_SQRT_2],
+        ];
+        let scales = [1.0_f32, -0.52, 0.0, 3.75];
+
+        for &point in &points {
+            for &normal in &normals {
+                for &scale in &scales {
+                    let pose = Pose {
+                        bones: &bones,
+                        morphs: None,
+                        scale,
+                    };
+                    for count in 1..=weights.len() {
+                        let expected = prepared_vertex_scalar(
+                            point,
+                            normal,
+                            &weights[0],
+                            &weights[1..count],
+                            pose,
+                        );
+                        let got =
+                            prepared_vertex(point, normal, &weights[0], &weights[1..count], pose);
+                        assert_eq!(got, expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_surface_matches_skin_raw_with_morphs_multi_weights_and_non_unit_scale() {
+        let bones = test_bones();
+        let weights = test_weights();
+        let morphs_v0 = [Morph {
+            index: 0,
+            offset: [0.5, -1.25, 0.75],
+        }];
+        let morphs_v1 = [
+            Morph {
+                index: 1,
+                offset: [-0.25, 2.0, 0.125],
+            },
+            Morph {
+                index: 2,
+                offset: [1.5, 0.0, -0.5],
+            },
+        ];
+        let mut bytes = Vec::new();
+        // Zero-weight vertex
+        bytes.extend(encode_raw_vertex([0.0, 1.0, 0.0], [0.1, 0.9], &[], &[]));
+        // Single-weight + morph
+        bytes.extend(encode_raw_vertex(
+            [0.3, -0.8, 0.64],
+            [0.25, 0.75],
+            &morphs_v0,
+            &weights[..1],
+        ));
+        // Two-weight (even rest = 1) + multiple morphs
+        bytes.extend(encode_raw_vertex(
+            [-0.6, 0.2, 0.77],
+            [0.5, 0.5],
+            &morphs_v1,
+            &weights[..2],
+        ));
+        // Three-weight (pair in rest = 2)
+        bytes.extend(encode_raw_vertex(
+            [0.1, 0.2, -0.97],
+            [0.8, 0.2],
+            &morphs_v0,
+            &weights[..3],
+        ));
+        // Four-weight (pair + remainder in rest = 3)
+        bytes.extend(encode_raw_vertex(
+            [-0.4, -0.7, 0.59],
+            [0.0, 1.0],
+            &morphs_v1,
+            &weights[..4],
+        ));
+        // Six-weight (2 pairs + remainder in rest = 5)
+        bytes.extend(encode_raw_vertex(
+            [0.7, -0.1, 0.7],
+            [0.9, 0.1],
+            &morphs_v1,
+            &weights[..6],
+        ));
+
+        let surface = PreparedSurface::new(&bytes, 6, None).unwrap();
+        let morph_cache = [3_i32, 0, -4];
+        for morphs in [None, Some(&morph_cache[..])] {
+            for scale in [1.0_f32, -0.52, 0.0, 2.375] {
+                let pose = Pose {
+                    bones: &bones,
+                    morphs,
+                    scale,
+                };
+                let mut raw_out = Vec::new();
+                skin_raw(&bytes, 6, None, pose, |i, p, n, uv| {
+                    raw_out.push((i, p, n, uv))
+                })
+                .unwrap();
+                let mut prep_out = Vec::new();
+                surface
+                    .skin(6, pose, |i, p, n, uv| prep_out.push((i, p, n, uv)))
+                    .unwrap();
+                assert_eq!(prep_out, raw_out);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, any(target_arch = "x86", target_arch = "x86_64")))]
+mod x86_tests {
+    use super::*;
+
+    fn sample_bones() -> Vec<Bone> {
+        (0..6)
+            .map(|i| {
+                let t = i as f32 + 0.23;
+                Bone {
+                    offset: [t, -t * 0.325, 2.5, f32::NAN],
+                    matrix: [
+                        [t.sin(), -t.cos(), t / 3., f32::NAN],
+                        [t.cos(), t.sin(), -t / 7., f32::NAN],
+                        [-t.sin(), t / 4., 1., f32::NAN],
+                    ],
+                }
+            })
+            .collect()
+    }
+
+    fn sample_weights() -> Vec<Weight> {
+        (0..6)
+            .map(|i| Weight {
+                bone: i,
+                factor: (i + 1) as f32 / 21.,
+                offset: [0.22, -9.42, i as f32],
+            })
+            .collect()
+    }
+
+    #[test]
+    fn x86_sse2_and_avx2_match_scalar_on_weighted_points_and_padded_rows() {
+        let bones = sample_bones();
+        let weights = sample_weights();
+        let point = [-2., 3.23, 4.75];
+        let normal = [0.3, -0.8, 0.64];
+        for scale in [1.0_f32, -0.52, 0.0] {
+            let pose = Pose {
+                bones: &bones,
+                morphs: None,
+                scale,
+            };
+            for count in 1..=weights.len() {
+                let expected =
+                    prepared_vertex_scalar(point, normal, &weights[0], &weights[1..count], pose);
+                if std::arch::is_x86_feature_detected!("sse2") {
+                    let sse2 = unsafe {
+                        x86_simd::prepared_vertex_sse2(
+                            point,
+                            normal,
+                            &weights[0],
+                            &weights[1..count],
+                            pose,
+                        )
+                    };
+                    assert_eq!(sse2, expected);
+                }
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let avx2 = unsafe {
+                        x86_simd::prepared_vertex_avx2(
+                            point,
+                            normal,
+                            &weights[0],
+                            &weights[1..count],
+                            pose,
+                        )
+                    };
+                    assert_eq!(avx2, expected);
+                }
+            }
+        }
     }
 }
 

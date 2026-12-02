@@ -25,14 +25,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include <stdint.h>
 #include "client.h"
 #include "snd_codec.h"
-
-static unsigned WAV_U16(const byte *p) {
-    return p[0] | ((unsigned)p[1] << 8);
-}
-
-static unsigned WAV_U32(const byte *p) {
-    return WAV_U16(p) | (WAV_U16(p + 2) << 16);
-}
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_audio.h"
+#endif
 
 /*
 =================
@@ -55,6 +50,50 @@ static void S_ByteSwapRawSamples( int samples, int width, int s_channels, const 
 	for ( i = 0 ; i < samples ; i++ ) {
 		((short *)data)[i] = LittleShort( ((short *)data)[i] );
 	}
+}
+
+#ifdef USE_RUST_CORE
+/*
+=================
+S_ReadRIFFHeader
+=================
+*/
+static qboolean S_ReadRIFFHeader(fileHandle_t file, int length, snd_info_t *info)
+{
+    mohaa_wav_scanner scan;
+    byte buf[60];
+    uint32_t read_len = 0, skip_len = 0;
+
+    if (mohaa_audio_wav_scanner_init(&scan, length, &read_len, &skip_len) != 0)
+        return qfalse;
+
+    while (read_len > 0) {
+        if (skip_len > 0 && FS_Seek(file, (long)skip_len, FS_SEEK_CUR) < 0)
+            return qfalse;
+        if (read_len > sizeof(buf) || FS_Read(buf, read_len, file) != read_len)
+            return qfalse;
+        if (mohaa_audio_wav_scanner_step(&scan, buf, read_len, &read_len, &skip_len) != 0)
+            return qfalse;
+    }
+    if (skip_len != 0)
+        return qfalse;
+
+    info->rate = scan.info.rate;
+    info->channels = scan.info.channels;
+    info->width = scan.info.bits / 8.0f;
+    info->dataalign = scan.info.dataalign;
+    info->dataofs = 0;
+    info->size = scan.info.size;
+    info->samples = scan.info.samples;
+    return qtrue;
+}
+#else
+static unsigned WAV_U16(const byte *p) {
+    return p[0] | ((unsigned)p[1] << 8);
+}
+
+static unsigned WAV_U32(const byte *p) {
+    return WAV_U16(p) | (WAV_U16(p + 2) << 16);
 }
 
 /*
@@ -126,6 +165,7 @@ static qboolean S_ReadRIFFHeader(fileHandle_t file, int length, snd_info_t *info
     }
     return qfalse;
 }
+#endif
 
 // WAV codec
 snd_codec_t wav_codec =

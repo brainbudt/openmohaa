@@ -2,7 +2,7 @@ use std::ptr;
 
 use mohaa_cm::{CollisionMap, FenceMask, TraceResult, Vec3};
 
-use crate::{Result, Status, borrow, drop_handle, ffi, input, output, write_handle};
+use crate::{Result, Status, borrow, drop_handle, ffi, ffi_value, input, output, write_handle};
 
 #[repr(C)]
 pub struct CmPlane {
@@ -209,20 +209,22 @@ pub unsafe extern "C" fn mohaa_cm_plane_offset(
     radius: f32,
     capsule_offset: *const Vec3,
 ) -> f32 {
-    let capsule = unsafe { capsule_offset.as_ref() }.map(|offset| (radius, *offset));
-    let Some(map) = (unsafe { map.as_ref() }) else {
-        return 2048.0;
-    };
-    if node >= map.nodes().len() {
-        return 2048.0;
-    }
-    map.traversal_offset(
-        node,
-        unsafe { *extents },
-        capsule,
-        unsafe { *start },
-        unsafe { *end },
-    )
+    ffi_value(2048.0, || {
+        let Some(map) = (unsafe { map.as_ref() }) else {
+            return 2048.0;
+        };
+        if node >= map.nodes().len() || start.is_null() || end.is_null() || extents.is_null() {
+            return 2048.0;
+        }
+        let capsule = unsafe { capsule_offset.as_ref() }.map(|offset| (radius, *offset));
+        map.traversal_offset(
+            node,
+            unsafe { *extents },
+            capsule,
+            unsafe { *start },
+            unsafe { *end },
+        )
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -230,7 +232,12 @@ pub unsafe extern "C" fn mohaa_cm_patch_bounds_reject(
     sweep: *const [Vec3; 2],
     patch: *const [Vec3; 2],
 ) -> i32 {
-    i32::from(mohaa_cm::patch_bounds_reject(unsafe { *sweep }, unsafe {
-        *patch
-    }))
+    ffi_value(0, || {
+        if sweep.is_null() || patch.is_null() {
+            return 0;
+        }
+        i32::from(mohaa_cm::patch_bounds_reject(unsafe { *sweep }, unsafe {
+            *patch
+        }))
+    })
 }
