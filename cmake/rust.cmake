@@ -124,11 +124,28 @@ add_custom_target(mohaa_rust_ffi
     VERBATIM)
 
 add_library(mohaa_ffi STATIC IMPORTED)
+set(RUST_NATIVE_LINK_LIBRARIES "")
+set(RUST_NATIVE_LINK_OPTIONS "")
+foreach(item IN LISTS RUST_NATIVE_LIBRARIES)
+    if(WIN32 AND item MATCHES "^/")
+        list(APPEND RUST_NATIVE_LINK_OPTIONS "LINKER:${item}")
+    else()
+        list(APPEND RUST_NATIVE_LINK_LIBRARIES "${item}")
+    endif()
+endforeach()
 set_target_properties(mohaa_ffi PROPERTIES
     IMPORTED_LOCATION "${RUST_ARCHIVE}"
     INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/rust/include"
     INTERFACE_COMPILE_DEFINITIONS USE_RUST_CORE=1
-    INTERFACE_LINK_LIBRARIES "${RUST_NATIVE_LIBRARIES}")
+    INTERFACE_LINK_LIBRARIES "${RUST_NATIVE_LINK_LIBRARIES}"
+    INTERFACE_LINK_OPTIONS "${RUST_NATIVE_LINK_OPTIONS}")
 add_dependencies(mohaa_ffi mohaa_rust_ffi)
 list(APPEND COMMON_LIBRARIES mohaa_ffi)
 list(APPEND RENDERER_LIBRARIES mohaa_ffi)
+
+# Rust staticlib archives include prebuilt std objects with rustc's LLVM bitcode.
+# On Linux, Clang LTO passes archives through the system LLVM linker plugin, which
+# fails when the system LLVM version is older than rustc's LLVM.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION FALSE)
+endif()
