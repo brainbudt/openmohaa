@@ -61,7 +61,21 @@ cvar_t *s_openaldriver;
 cvar_t *s_alAvailableDevices;
 
 #ifdef ALC_EXT_EFX_NAME
-#    include "AL/efx-presets.h"
+#    if defined(USE_INTERNAL_OPENAL_HEADERS)
+#        include "AL/efx-presets.h"
+#    elif defined(__has_include)
+#        if __has_include(<AL/efx-presets.h>)
+#            include <AL/efx-presets.h>
+#        elif __has_include(<efx-presets.h>)
+#            include <efx-presets.h>
+#        else
+#            error "Missing OpenAL EFX presets header (efx-presets.h)"
+#        endif
+#    elif defined(_MSC_VER) || defined(__APPLE__)
+#        include <efx-presets.h>
+#    else
+#        include <AL/efx-presets.h>
+#    endif
 static constexpr EFXEAXREVERBPROPERTIES reverbPresets[] = {
     EFX_REVERB_PRESET_GENERIC, EFX_REVERB_PRESET_PADDEDCELL, EFX_REVERB_PRESET_ROOM,
     EFX_REVERB_PRESET_BATHROOM, EFX_REVERB_PRESET_LIVINGROOM, EFX_REVERB_PRESET_STONEROOM,
