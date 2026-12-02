@@ -93,34 +93,9 @@ jobs:
         cargo clippy --all-targets --locked -- -D warnings
         cargo test --locked
 
-  renderer-macos:
-    name: "wgpu Renderer (macOS)"
-    runs-on: macos-15
-
-    steps:
-    - uses: actions/checkout@v4
-
-    - name: Install Rust toolchain
-      uses: dtolnay/rust-toolchain@stable
-      with:
-        components: rustfmt, clippy
-
-    - name: Cache Rust dependencies
-      uses: Swatinem/rust-cache@v2
-      with:
-        workspaces: rust/renderer-wgpu
-
-    - name: Check, test & build renderer-wgpu
-      working-directory: rust/renderer-wgpu
-      run: |
-        cargo fmt --check
-        cargo clippy --all-targets --locked -- -D warnings
-        cargo test --locked
-        cargo build --release --locked
-
   macos-app:
     name: "macOS arm64 App + renderer_wgpu"
-    runs-on: macos-15
+    runs-on: macos-latest
 
     steps:
     - uses: actions/checkout@v4
@@ -128,11 +103,12 @@ jobs:
         path: 'source'
 
     - name: Install build tools
-      run: brew install flex bison
+      run: brew install flex bison ninja
 
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
       with:
+        components: rustfmt, clippy
         targets: aarch64-apple-darwin
 
     - name: Cache Rust dependencies
@@ -141,6 +117,14 @@ jobs:
         workspaces: |
           source/rust -> build/rust-target
           source/rust/renderer-wgpu
+
+    - name: Check, test & build renderer_wgpu
+      working-directory: source/rust/renderer-wgpu
+      run: |
+        cargo fmt --check
+        cargo clippy --all-targets --locked -- -D warnings
+        cargo test --locked
+        cargo build --release --locked
 
     - name: Configure CMake
       run: |
@@ -158,10 +142,6 @@ jobs:
 
     - name: Run CTest
       run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
-
-    - name: Build renderer_wgpu
-      working-directory: source/rust/renderer-wgpu
-      run: cargo build --release --locked
 
     - name: Bundle and verify renderer_wgpu
       run: |

@@ -33,7 +33,7 @@ jobs:
         ]
 
     name: "Building for platform macos-${{matrix.architecture.name}}"
-    runs-on: "macos-15"
+    runs-on: "macos-latest"
     env:
         openal-soft-branch: '1.24.3'
         wolfssl-version: 'v5.7.6-stable'
@@ -52,7 +52,7 @@ jobs:
 
     - name: Install required packages
       run: |
-        brew install flex bison llvm
+        brew install flex bison llvm ninja
     # Those packages are already installed  
     #brew install git ninja cmake perl
 
