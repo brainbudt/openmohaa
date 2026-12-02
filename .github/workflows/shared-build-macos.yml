@@ -33,7 +33,7 @@ jobs:
         ]
 
     name: "Building for platform macos-${{matrix.architecture.name}}"
-    runs-on: "macos-latest"
+    runs-on: "macos-15-intel"
     env:
         openal-soft-branch: '1.24.3'
         wolfssl-version: 'v5.7.6-stable'

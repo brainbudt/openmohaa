@@ -94,8 +94,8 @@ jobs:
         cargo test --locked
 
   macos-app:
-    name: "macOS arm64 App + renderer_wgpu"
-    runs-on: macos-latest
+    name: "macOS Universal App + renderer_wgpu"
+    runs-on: macos-15-intel
 
     steps:
     - uses: actions/checkout@v4
@@ -109,7 +109,7 @@ jobs:
       uses: dtolnay/rust-toolchain@stable
       with:
         components: rustfmt, clippy
-        targets: aarch64-apple-darwin
+        targets: aarch64-apple-darwin, x86_64-apple-darwin
 
     - name: Cache Rust dependencies
       uses: Swatinem/rust-cache@v2
@@ -120,16 +120,19 @@ jobs:
 
     - name: Check, test & build renderer_wgpu
       working-directory: source/rust/renderer-wgpu
+      env:
+        MACOSX_DEPLOYMENT_TARGET: "11.0"
       run: |
         cargo fmt --check
         cargo clippy --all-targets --locked -- -D warnings
         cargo test --locked
-        cargo build --release --locked
+        cargo build --release --locked --target aarch64-apple-darwin
+        cargo build --release --locked --target x86_64-apple-darwin
 
     - name: Configure CMake
       run: |
         cmake -S source -B build -G "Ninja Multi-Config" \
-          -DCMAKE_OSX_ARCHITECTURES=arm64 \
+          -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
           -DUSE_RUST_CORE=ON \
           -DUSE_RENDERER_DLOPEN=ON \
           -DBUILD_MACOS_APP=ON \
@@ -145,15 +148,17 @@ jobs:
 
     - name: Bundle and verify renderer_wgpu
       run: |
-        cp source/rust/renderer-wgpu/target/release/librenderer_wgpu.dylib \
-          build/Release/openmohaa.app/Contents/MacOS/renderer_wgpu.dylib
+        lipo -create \
+          source/rust/renderer-wgpu/target/aarch64-apple-darwin/release/librenderer_wgpu.dylib \
+          source/rust/renderer-wgpu/target/x86_64-apple-darwin/release/librenderer_wgpu.dylib \
+          -output build/Release/openmohaa.app/Contents/MacOS/renderer_wgpu.dylib
         file build/Release/openmohaa.app/Contents/MacOS/openmohaa \
           build/Release/openmohaa.app/Contents/MacOS/renderer_wgpu.dylib
         otool -L build/Release/openmohaa.app/Contents/MacOS/renderer_wgpu.dylib
 
-    - name: Upload macOS arm64 app artifact
+    - name: Upload macOS universal app artifact
       uses: actions/upload-artifact@v4
       with:
-        name: openmohaa-macos-arm64-wgpu
+        name: openmohaa-macos-universal-wgpu
         if-no-files-found: error
         path: build/Release/openmohaa.app
