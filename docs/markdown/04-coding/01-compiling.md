@@ -9,7 +9,7 @@ The following tools are required for all platforms:
 - [SDL2](https://github.com/libsdl-org/SDL/tree/SDL2)
 - [OpenAL SDK](https://github.com/kcat/openal-soft)
 
-The default build also requires a stable Rust toolchain with Cargo and Rust 2024 edition support. Install it with [rustup](https://rustup.rs/) and make sure `rustc` and `cargo` are on your PATH when configuring CMake. To build the C/C++ core alone, configure with `-DUSE_RUST_CORE=OFF`.
+The default build also requires a stable **Rust 1.93+** toolchain (MSRV, Rust 2024 edition) with Cargo. Install it with [rustup](https://rustup.rs/) and make sure `rustc` and `cargo` are on your PATH when configuring CMake. To build the C/C++ core alone, configure with `-DUSE_RUST_CORE=OFF`.
 
 Install the Rust standard library for the target before configuring a cross-build. For example, use `rustup target add i686-unknown-linux-gnu` for 32-bit x86 Linux or `rustup target add i686-pc-windows-msvc` for Win32 with MSVC. A universal macOS build requires `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. For a custom toolchain, set `-DMOHAA_RUST_TARGET=<triple>` to the target matching the C compiler and ABI.
 
@@ -82,22 +82,51 @@ afterwards you can can append `-DCURL_ROOT=path\to\curl\install` to specify the 
 ## Tweaking the build
 
 - `-DBUILD_CLIENT=0` Build without the client program. This will only build the dedicated server binaries alongside the game & cgame modules.
+- `-DUSE_RUST_CORE=OFF` Build the C/C++ core without the Rust `mohaa-ffi` acceleration crates.
+- `-DBUILD_RENDERER_WGPU=ON` Build and install/bundle the native `renderer_wgpu` plugin alongside the client (requires `-DUSE_RENDERER_DLOPEN=ON`, which is enabled by default).
 - `-DCMAKE_LIB_SUFFIX=suffix` Default suffix to use for the default `lib` directory. For example `-DCMAKE_LIB_SUFFIX=64`.
 
 For other options, check `CMakeLists.txt` file at the root of the project.
 
 ## Building the `wgpu` Renderer (`renderer_wgpu`)
 
-The optional `wgpu` renderer plugin (`rust/renderer-wgpu`) targets Metal on macOS, Vulkan on Linux, and DirectX 12 on Windows. Configure OpenMoHAA with `-DUSE_RENDERER_DLOPEN=ON` and build the plugin with Cargo:
+The native `wgpu` renderer plugin (`rust/renderer-wgpu`) targets **Metal** on macOS, **Vulkan** on Linux, and **DirectX 12** on Windows. It requires **Rust 1.93+** (MSRV, edition 2024) and dynamic renderer loading (`-DUSE_RENDERER_DLOPEN=ON`).
+
+### Integrated CMake Build (Recommended)
+
+Configure OpenMoHAA with `-DBUILD_RENDERER_WGPU=ON` (and `-DUSE_RENDERER_DLOPEN=ON`, enabled by default). CMake invokes Cargo via `cmake/renderer_wgpu.cmake`, builds universal binaries on macOS when multiple `CMAKE_OSX_ARCHITECTURES` are set, and places `renderer_wgpu` next to `openmohaa` (or inside `openmohaa.app/Contents/MacOS/` on macOS):
+
+```sh
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DUSE_RUST_CORE=ON \
+  -DUSE_RENDERER_DLOPEN=ON \
+  -DBUILD_RENDERER_WGPU=ON
+cmake --build build
+```
+
+#### Custom SDL2 and Windows ARM64
+
+By default, `rust/renderer-wgpu/build.rs` locates SDL2 via `pkg-config` (`sdl2`) on Linux and uses the vendored SDL2 headers/libraries (`code/thirdparty/SDL2-*` and `code/thirdparty/libs/`) on macOS and Windows x86/x64.
+
+When using a custom SDL2 installation or building for **Windows ARM64**, set these environment variables so `build.rs` finds the target SDL2 headers and import library:
+- `SDL2_INCLUDE_DIR`: Directory containing `SDL.h`
+- `SDL2_LIB_DIR`: Directory containing the target `SDL2` library (e.g. `SDL2.lib`)
+
+### Standalone Cargo Development Workflow
+
+When iterating directly on `rust/renderer-wgpu` without re-running CMake, you can build, test, and lint the plugin crate directly with Cargo:
 
 ```sh
 cd rust/renderer-wgpu
 cargo build --release --locked
+cargo test --lib --locked
+cargo clippy --all-targets --locked -- -D warnings
 ```
 
-Then copy the built library next to the `openmohaa` executable (or inside `openmohaa.app/Contents/MacOS/` on macOS):
+To test a standalone Cargo build with an existing `openmohaa` client binary, copy the built library next to `openmohaa` (or inside `openmohaa.app/Contents/MacOS/` on macOS):
 - **macOS:** `target/release/librenderer_wgpu.dylib` → `renderer_wgpu.dylib`
 - **Linux:** `target/release/librenderer_wgpu.so` → `renderer_wgpu.so`
 - **Windows:** `target/release/renderer_wgpu.dll` → `renderer_wgpu.dll`
 
-Launch with `+set cl_renderer wgpu` (and optionally `+set r_wgpu_msaa 4`, `+set r_wgpu_anisotropy 16`, `+set r_wgpu_sharpen 0.35`, `+set r_wgpu_bloom 0.25`, or `+set r_wgpu_rt 1` for experimental hybrid raytracing).
+When built with `USE_RENDERER_DLOPEN=ON`, `openmohaa` defaults to `cl_renderer wgpu` on all platforms (automatically falling back to `opengl1` for the session if `renderer_wgpu` is absent or fails to load). Pass `+set cl_renderer opengl1` to force OpenGL 1; see [wgpu Renderer Configuration](../03-configuration/01-configuration.md#wgpu-renderer-configuration) for quality and experimental raytracing cvars.

@@ -1,8 +1,8 @@
 # OpenMoHAA
 
-[![Build](https://github.com/openmoh/openmohaa/actions/workflows/branches-build.yml/badge.svg?branch=main)](https://github.com/openmoh/openmohaa/actions/workflows/branches-build.yml) [![Release](https://img.shields.io/github/v/release/openmoh/openmohaa)](https://github.com/openmoh/openmohaa/releases) [![Downloads](https://img.shields.io/github/downloads/openmoh/openmohaa/total)](https://github.com/openmoh/openmohaa/releases)
+[![Build](https://github.com/brainbudt/openmohaa/actions/workflows/branches-build.yml/badge.svg?branch=main)](https://github.com/brainbudt/openmohaa/actions/workflows/branches-build.yml) [![Release](https://img.shields.io/github/v/release/brainbudt/openmohaa)](https://github.com/brainbudt/openmohaa/releases) [![Downloads](https://img.shields.io/github/downloads/brainbudt/openmohaa/total)](https://github.com/brainbudt/openmohaa/releases)
 
-![License](https://img.shields.io/github/license/openmoh/openmohaa) ![Commits](https://img.shields.io/github/commit-activity/t/openmoh/openmohaa)
+![License](https://img.shields.io/github/license/brainbudt/openmohaa) ![Commits](https://img.shields.io/github/commit-activity/t/brainbudt/openmohaa)
 
 ![Discord](https://img.shields.io/discord/596049712579215361?logo=discord&logoColor=white&color=5865F2)
 
@@ -39,10 +39,10 @@ This public fork builds on upstream [OpenMoHAA](https://github.com/openmoh/openm
 
 ### Key Improvements
 
-- **Native `wgpu` Renderer (`cl_renderer wgpu`):** Runs natively on **Metal** (macOS / Apple Silicon), **Vulkan** (Linux), and **DirectX 12** (Windows) via `renderer_wgpu` dynamic plugin loading.
+- **Native `wgpu` Renderer (`cl_renderer wgpu`):** Runs natively on **Metal** (macOS / Apple Silicon), **Vulkan** (Linux), and **DirectX 12** (Windows) via `renderer_wgpu` dynamic plugin loading. Integrated directly into CMake (`-DBUILD_RENDERER_WGPU=ON` with `-DUSE_RENDERER_DLOPEN=ON`) and release builds; `cl_renderer` defaults to `wgpu` on all platforms and automatically falls back to `opengl1` for the session if `renderer_wgpu` is unavailable.
   - **Modern Native Image Quality:** 4× MSAA (`r_wgpu_msaa`, default `4`), 16× anisotropic filtering (`r_wgpu_anisotropy`, default `16`), alpha-weighted mipmaps, FidelityFX CAS sharpening (`r_wgpu_sharpen`, default `0.35`), quarter-res HDR bloom (`r_wgpu_bloom`, default `0.25`), and live GPU brightness (`r_gamma`).
   - **Full Expansion & UI Parity:** Accurate `.jpg`/`.tga`/`.dds` asset precedence and shader resolution for Allied Assault, Spearhead, and Breakthrough menus, HUD, cinematics, and seamless in-game `vid_restart` / Video Options changes. Visually verified against OpenGL 1 (`misc/tests/compare_renderers.py`).
-  - **Optional Experimental Hybrid Raytracing (`r_wgpu_rt`, default `0`):** GPU BVH raytraced sun shadows, AO, reflections, and GI can be enabled via `+set r_wgpu_rt 1`.
+  - **Optional Experimental Hybrid Raytracing (`r_wgpu_rt`, default `0`):** GPU BVH raytraced sun shadows, AO, reflections, and GI can be enabled via `+set r_wgpu_rt 1` (see [wgpu Renderer Configuration](docs/markdown/03-configuration/01-configuration.md#wgpu-renderer-configuration)).
 - **Rust-Accelerated Core Subsystems (`USE_RUST_CORE=ON`):** Modular Rust workspace (`rust/crates/mohaa-*`) accelerating PAK archive I/O, LZ77, Huffman, collision/trace (`cm`), skeletor bone pose & skinning (with NEON SIMD), networking snapshots, audio decoding/mixing, simulation, and rendering helpers via `mohaa-ffi`.
 - **Audio, Singleplayer & Stability Fixes Beyond Upstream:**
   - **Audio & Cinematics:** Wired OpenAL EFX reverb (`qalSource3i`), smooth music fades, accurate WAV loop points & validation (1,205 WAVs + 6 IMA ADPCM verified), macOS OpenAL fallback, and RoQ playback/embedded PCM fixes.
@@ -56,7 +56,8 @@ This public fork builds on upstream [OpenMoHAA](https://github.com/openmoh/openm
 
 ```sh
 # Allied Assault (0 = Allied Assault, 1 = Spearhead, 2 = Breakthrough)
-openmohaa +set fs_basepath /path/to/gamedata +set com_target_game 0 +set cl_renderer wgpu
+# cl_renderer defaults to wgpu on all platforms (with automatic session fallback to opengl1)
+openmohaa +set fs_basepath /path/to/gamedata +set com_target_game 0
 ```
 
 ## Getting started
@@ -73,13 +74,13 @@ openmohaa +set fs_basepath /path/to/gamedata +set com_target_game 0 +set cl_rend
 > 
 > If that sounds like your kind of mission, gear up, frag some bots, and help level up OpenMoHAA!
 
-If you encounter a bug or a problem, you can do one of the following:
-- Submit an [issue](https://github.com/openmoh/openmohaa/issues) on GitHub (use the template).
-- Join the [OpenMoHAA Discord](https://discord.gg/NYtH58R) for a quick help.
+If you encounter a bug or a problem in this fork (including anything related to the `wgpu` renderer or Rust core subsystems), please report it here rather than upstream:
+- Submit an [issue on this fork](https://github.com/brainbudt/openmohaa/issues) on GitHub (use the template).
+- For upstream OpenMoHAA community help, join the [OpenMoHAA Discord](https://discord.gg/NYtH58R) or visit upstream [openmoh/openmohaa](https://github.com/openmoh/openmohaa).
 
 ## Additional documentation
 
-- 📖 [Documentation](https://openmoh.github.io/openmohaa)
+- 📖 [Upstream Documentation](https://openmoh.github.io/openmohaa)
 - ⚙️ [Game settings & configuration](docs/markdown/03-configuration/01-configuration.md)
 - 📝 [Code & Scripting reference](docs/markdown/04-coding/02-coding.md)
 - 📜 [Contributing guidelines](CONTRIBUTING.md)
@@ -90,7 +91,7 @@ If you encounter a bug or a problem, you can do one of the following:
 
 ### Single-player
 
-The entire single-player campaign should work (Allied Assault, Spearhead and Breakthrough). If you encounter any bug, please create a new [GitHub issue](https://github.com/openmoh/openmohaa/issues) describing them.
+The entire single-player campaign should work (Allied Assault, Spearhead and Breakthrough). If you encounter any bug, please create a new [GitHub issue](https://github.com/brainbudt/openmohaa/issues) describing it.
 
 ### Multiplayer
 
@@ -138,9 +139,11 @@ The following third party tools and libraries are used by the project
 
 ## Resources
 
-- 🔗 [GitHub Repository](https://github.com/openmoh/openmohaa/)
+- 🔗 [GitHub Repository (this fork)](https://github.com/brainbudt/openmohaa)
+- 📦 [Releases (this fork)](https://github.com/brainbudt/openmohaa/releases)
+- ⬆️ [Upstream OpenMoHAA](https://github.com/openmoh/openmohaa)
 - 🌐 [MOH-DB](https://www.moh-db.com/)
 - 🕹️ [333networks](https://333networks.com/)
 - 📂 [ModDB](https://www.moddb.com/games/medal-of-honor-allied-assault)
 - 📂 [GameBanana](https://gamebanana.com/games/720)
-- 💬 [Join us on Discord](https://discord.gg/NYtH58R)
+- 💬 [Join upstream OpenMoHAA on Discord](https://discord.gg/NYtH58R)

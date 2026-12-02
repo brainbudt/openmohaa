@@ -18,7 +18,7 @@ If you already have MOH:AA from a CD, make sure to [Install official patches](#i
 ### Windows users
 
 1. Download and install [Microsoft Visual C++ Redistributable x64](https://aka.ms/vs/17/release/vc_redist.x64.exe).
-2. Grab the latest `openmohaa-*-windows-x64.zip` from the [releases page](https://github.com/openmoh/openmohaa/releases).
+2. Grab the latest `openmohaa-*-windows-x64.zip` from the [releases page](https://github.com/brainbudt/openmohaa/releases) *(this fork's builds include the native `wgpu` renderer and Rust core; upstream builds are available at [openmoh/openmohaa](https://github.com/openmoh/openmohaa/releases))*.
    - If you use Surface Pro laptop, it may have an ARM CPU. So you need to choose `openmohaa-*-windows-arm64.zip` instead.
 
 ℹ️ `-pdb` archives are intended for maintainers and contributors, they contain debug information specific to this build and is used for debugging purposes, you don't need them.
@@ -66,14 +66,23 @@ Alternatively, you can also use [WINE](https://www.winehq.org/) to install the g
 
 #### Downloading OpenMoHAA
 
-1. Go to the [latest release page](https://github.com/openmoh/openmohaa/releases/latest)
+1. Go to the [latest release page](https://github.com/brainbudt/openmohaa/releases/latest) *(upstream OpenMoHAA releases are published at [openmoh/openmohaa](https://github.com/openmoh/openmohaa/releases))*.
 2. Choose the correct version for your platform:
 
 |OS       |Kind of hardware (CPU, platform...)        |Archive
 |---------|-------------------------------------------|-----------------------
-|macOS    |Apple Silicon or Intel                     |`*-macos-multiarch.arm64-x86_64.zip`
+|macOS    |Apple Silicon or Intel                     |`*-macos-multiarch.arm64-x86_64.zip` (universal `.app` bundle with bundled `renderer_wgpu.dylib`)
 |Linux    |AMD/Intel                                  |`*-linux-amd64` **(most Linux PCs - choose this if unsure)**
 |Linux    |Raspberry Pi 4 or 5                        |`*-linux-arm64`
+
+#### Native `wgpu` Renderer Support
+
+Release archives include the native `renderer_wgpu` dynamic plugin alongside `renderer_opengl1`, and `cl_renderer` defaults to `wgpu` on all platforms (automatically falling back to `opengl1` for the session if `renderer_wgpu` cannot be loaded):
+- **macOS:** Uses **Metal** via the universal (`arm64` + `x86_64`) `openmohaa.app` bundle (which bundles `renderer_wgpu.dylib` inside `openmohaa.app/Contents/MacOS/`).
+- **Linux:** Uses **Vulkan** (requires a Vulkan-capable GPU and driver).
+- **Windows:** Uses **DirectX 12**.
+
+See [Choosing a renderer](../02-running/01-running.md#choosing-a-renderer) and [wgpu Renderer Configuration](../03-configuration/01-configuration.md#wgpu-renderer-configuration) for launch flags and quality settings.
 
 #### Installing OpenMoHAA
 

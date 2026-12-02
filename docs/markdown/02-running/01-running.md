@@ -30,6 +30,33 @@ On Windows, a shortcut can be created to the `openmohaa` executable, with the co
 
 The argument `+set com_target_demo 1` must be appended to command-line to play the game or host a server using demo assets. Allied Assault, Spearhead and Breakthrough demos are supported.
 
+## Choosing a renderer
+
+When built with dynamic renderer loading (`USE_RENDERER_DLOPEN=ON`), you can select the active renderer with the `cl_renderer` cvar:
+
+- `wgpu` — Native `renderer_wgpu` backend using **Metal** (macOS), **Vulkan** (Linux), or **DirectX 12** (Windows) with MSAA, anisotropic filtering, CAS sharpening, HDR bloom, and optional experimental hybrid raytracing.
+- `opengl1` — Classic OpenGL 1 renderer (`renderer_opengl1`).
+
+`cl_renderer` defaults to `wgpu` on all platforms and automatically falls back to `opengl1` for the session if `renderer_wgpu` cannot be loaded. Pass `+set cl_renderer opengl1` (or select `opengl1` in **Video Options → Renderer / WGPU**) to use OpenGL 1 instead.
+
+### Quick-start examples
+
+```sh
+# Medal of Honor: Allied Assault (base game)
+openmohaa +set fs_basepath /path/to/gamedata +set com_target_game 0 +set cl_renderer wgpu
+
+# Medal of Honor: Allied Assault: Spearhead
+openmohaa +set fs_basepath /path/to/gamedata +set com_target_game 1 +set cl_renderer wgpu
+
+# Medal of Honor: Allied Assault: Breakthrough
+openmohaa +set fs_basepath /path/to/gamedata +set com_target_game 2 +set cl_renderer wgpu
+
+# Force classic OpenGL 1 (e.g. for troubleshooting or comparison)
+openmohaa +set fs_basepath /path/to/gamedata +set com_target_game 0 +set cl_renderer opengl1
+```
+
+For image quality, gamma, and experimental raytracing cvars, see [wgpu Renderer Configuration](../03-configuration/01-configuration.md#wgpu-renderer-configuration).
+
 ## User data location
 
 The location of user-writable data, like the console logfile, saves and configuration files can be found in different locations depending on the platform:
