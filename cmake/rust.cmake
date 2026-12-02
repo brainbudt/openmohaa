@@ -142,10 +142,3 @@ set_target_properties(mohaa_ffi PROPERTIES
 add_dependencies(mohaa_ffi mohaa_rust_ffi)
 list(APPEND COMMON_LIBRARIES mohaa_ffi)
 list(APPEND RENDERER_LIBRARIES mohaa_ffi)
-
-# Rust staticlib archives include prebuilt std objects with rustc's LLVM bitcode.
-# On Linux, Clang LTO passes archives through the system LLVM linker plugin, which
-# fails when the system LLVM version is older than rustc's LLVM.
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "Clang")
-    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION FALSE)
-endif()
