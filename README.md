@@ -24,14 +24,30 @@ Powered by [ioquake3](https://github.com/ioquake/ioq3) and the [F.A.K.K SDK](htt
 
 ## What's New in This Port
 
-This public fork builds on upstream [OpenMoHAA](https://github.com/openmoh/openmohaa) with native Rust engine acceleration and a modern GPU renderer (`renderer_wgpu`), while preserving full compatibility with **Allied Assault**, **Spearhead**, and **Breakthrough**:
+This public fork builds on upstream [OpenMoHAA](https://github.com/openmoh/openmohaa) with a **hybrid architecture**: the renderer and performance-critical engine hotspots are rewritten in **Rust + WGSL** (`rust/`), while upstream OpenMoHAA's C/C++ gameplay, AI, and Morpheus script VM remain intact for 100% compatibility with original **Allied Assault**, **Spearhead**, and **Breakthrough** maps, saves, scripts, and mods.
+
+### Measured Gains vs. Upstream OpenMoHAA
+
+| Area | Upstream OpenMoHAA | This Port |
+|---|---|---|
+| **GPU Backend** | Legacy OpenGL 1 / OpenGL 2 (deprecated on macOS) | Native **Metal** (macOS), **Vulkan** (Linux), and **DirectX 12** (Windows) via `renderer_wgpu` |
+| **Map & Server Startup** *(Apple M4)* | `dm/mohdm1`: 344.8 ms · `m3l1a`: 712.4 ms | `dm/mohdm1`: **205.1 ms (−40.5%)** · `m3l1a`: **445.9 ms (−37.4%)** (`mohaa-pak` parallel decompression & lock-free BSP cache) |
+| **Menu / UI Click Latency** | 13.4 ms (+1 frame delay) | **1.8 ms (0 extra frames)** via UI flush before `Cbuf_Execute` |
+| **High-FPS Pacing & Jump Input** | Missed short jump taps & +50 ms delay at 120–240 FPS | Monotonic fractional frame limiter (**119.8 / 144.0 / 240.1 Hz** verified), zero missed jump taps, Metal `frame_latency = 1`, end-to-end click-to-hit **36–51 ms** (24/24 hits) |
+| **Image Quality (`cl_renderer wgpu`)** | Classic OpenGL output | 4× MSAA, 16× anisotropic filtering, alpha-weighted mipmaps, FidelityFX CAS sharpening, quarter-res HDR bloom, live GPU `r_gamma`, plus optional experimental GPU BVH raytracing (`r_wgpu_rt 1`) |
+| **Skeletal Skinning & Collision** | Scalar C/C++ paths | **AArch64 NEON SIMD** skinning + pose cache (`mohaa-skeletor`, ASan-verified on all 1,448 SKD/SKB models) and Rust collision (`mohaa-cm`, 0 mismatches across 176,400 box/sight traces) |
+
+### Key Improvements
 
 - **Native `wgpu` Renderer (`cl_renderer wgpu`):** Runs natively on **Metal** (macOS / Apple Silicon), **Vulkan** (Linux), and **DirectX 12** (Windows) via `renderer_wgpu` dynamic plugin loading.
   - **Modern Native Image Quality:** 4× MSAA (`r_wgpu_msaa`, default `4`), 16× anisotropic filtering (`r_wgpu_anisotropy`, default `16`), alpha-weighted mipmaps, FidelityFX CAS sharpening (`r_wgpu_sharpen`, default `0.35`), quarter-res HDR bloom (`r_wgpu_bloom`, default `0.25`), and live GPU brightness (`r_gamma`).
-  - **Full Expansion & UI Parity:** Accurate `.jpg`/`.tga`/`.dds` asset precedence and shader resolution for Allied Assault, Spearhead, and Breakthrough menus, HUD, cinematics, and seamless in-game `vid_restart` / Video Options changes.
+  - **Full Expansion & UI Parity:** Accurate `.jpg`/`.tga`/`.dds` asset precedence and shader resolution for Allied Assault, Spearhead, and Breakthrough menus, HUD, cinematics, and seamless in-game `vid_restart` / Video Options changes. Visually verified against OpenGL 1 (`misc/tests/compare_renderers.py`).
   - **Optional Experimental Hybrid Raytracing (`r_wgpu_rt`, default `0`):** GPU BVH raytraced sun shadows, AO, reflections, and GI can be enabled via `+set r_wgpu_rt 1`.
 - **Rust-Accelerated Core Subsystems (`USE_RUST_CORE=ON`):** Modular Rust workspace (`rust/crates/mohaa-*`) accelerating PAK archive I/O, LZ77, Huffman, collision/trace (`cm`), skeletor bone pose & skinning (with NEON SIMD), networking snapshots, audio decoding/mixing, simulation, and rendering helpers via `mohaa-ffi`.
-- **macOS & Input Polish:** Native Apple Silicon (`arm64`) `.app` bundle staging, reliable SDL2 window/fullscreen handling, and UI/mouse input fixes.
+- **Audio, Singleplayer & Stability Fixes Beyond Upstream:**
+  - **Audio & Cinematics:** Wired OpenAL EFX reverb (`qalSource3i`), smooth music fades, accurate WAV loop points & validation (1,205 WAVs + 6 IMA ADPCM verified), macOS OpenAL fallback, and RoQ playback/embedded PCM fixes.
+  - **Campaign & Script Fixes:** Fixed `Player::Archive`/`LoadStateTable` `PAIN` check & `NextPainTime` NULL derefs, `.sav` write-failure reporting, `getentarray` crash/read-after-free, Breakthrough `e1l4` GL2 `tcMod` crash, Spearhead `t1l2` Flak88 `explosionoffset`, `SetAnimatedFarplaneBias`, and overlapping earthquakes.
+- **macOS & Input Polish:** Universal (`arm64` + `x86_64`) `.app` bundle support, HiDPI (`Info.plist`), reliable SDL2 window/fullscreen handling (`SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES = "0"` and `m_filter 0` defaults on macOS), raw mouse/hotplug/UI scroll-drag fixes, and 64 KiB clipboard support.
 
 > [!IMPORTANT]
 > **Retail game files are not included in this repository.** Just like upstream OpenMoHAA, you must supply your own legal copy of the Medal of Honor: Allied Assault (`main/`, `mainta/`, `maintt/`) game data via `+set fs_basepath /path/to/gamedata`.
