@@ -3,7 +3,7 @@ name: "Unit Tests"
 on:
   push:
     branches:
-      - '**'
+      - 'main'
   pull_request:
 
 concurrency:
@@ -20,11 +20,10 @@ jobs:
     environment: "testing"
 
     steps:
-    - uses: awalsh128/cache-apt-pkgs-action@latest
-      name: Install required packages
-      with:
-        packages: flex bison ninja-build cmake clang libsdl2-dev libopenal-dev
-        version: "${{ runner.os }}-${{ runner.arch }}-unittest-v1"
+    - name: Install required packages
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends flex bison ninja-build cmake clang libsdl2-dev libopenal-dev
 
     - uses: actions/checkout@v4
       with:
@@ -70,11 +69,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: awalsh128/cache-apt-pkgs-action@latest
-      name: Install required packages
-      with:
-        packages: pkg-config clang libclang-dev libsdl2-dev
-        version: "${{ runner.os }}-${{ runner.arch }}-renderer-wgpu-v1"
+    - name: Install required packages
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends pkg-config clang libclang-dev libsdl2-dev
 
     - uses: actions/checkout@v4
 

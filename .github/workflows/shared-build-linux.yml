@@ -53,23 +53,20 @@ jobs:
     # Packages
     ###
 
-    - uses: awalsh128/cache-apt-pkgs-action@latest
-      name: Install required packages
-      with:
-        packages: flex bison ninja-build cmake clang libpulse-dev portaudio19-dev libasound2-dev libjack-dev libpipewire-0.3-dev qtbase5-dev libdbus-1-dev
-        version: "${{ runner.os }}-${{ runner.arch }}-v1"
+    - name: Install required packages
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends flex bison ninja-build cmake clang libpulse-dev portaudio19-dev libasound2-dev libjack-dev libpipewire-0.3-dev qtbase5-dev libdbus-1-dev
 
     - name: Settings
       working-directory: ${{github.workspace}}
       run: |
         echo "HOST_TRIPLE=$(gcc -dumpmachine)" >> $GITHUB_ENV
 
-    - uses: awalsh128/cache-apt-pkgs-action@latest
-      name: Install required cross-platform packages (${{ matrix.architecture.package }})
+    - name: Install required cross-platform packages (${{ matrix.architecture.package }})
       if: env.HOST_TRIPLE != matrix.architecture.triple
-      with:
-        packages: gcc-12-${{ matrix.architecture.package }} g++-12-${{ matrix.architecture.package }}
-        version: "${{ runner.os }}-${{ runner.arch }}-v1"
+      run: |
+        sudo apt-get install -y --no-install-recommends gcc-12-${{ matrix.architecture.package }} g++-12-${{ matrix.architecture.package }}
 
     - name: Settings
       working-directory: ${{github.workspace}}
