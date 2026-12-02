@@ -48,7 +48,7 @@ static bool round_trip(const Buffer& expected)
     }
 
     // Keep a guard after the advertised capacity to detect writes on error.
-    constexpr unsigned char guard = 0xa5;
+    static constexpr unsigned char guard = 0xa5;
     Buffer scratch(std::max(encoded.size(), input.size()) + 16, guard);
 #ifdef USE_RUST_CORE
     // The legacy encoder still requires a worst-case-sized destination.
