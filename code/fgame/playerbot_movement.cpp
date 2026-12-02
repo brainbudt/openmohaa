@@ -313,10 +313,7 @@ void BotMovement::CheckJump(usercmd_t& botcmd)
     trace_t trace;
 
     if (controlledEntity->GetLadder()) {
-        if (g_navigation_legacy->integer) {
-            botcmd.upmove = botcmd.upmove ? 0 : 127;
-        } else if (!m_pPath->GetNodeCount()) {
-            // If the bot is not moving, cancel it
+        if (IPather::UseLegacyNavigation() || !m_pPath->GetNodeCount()) {
             botcmd.upmove = botcmd.upmove ? 0 : 127;
         }
         return;

@@ -153,11 +153,15 @@ Z_TagMalloc
 */
 #ifdef ZONE_DEBUG
 void *Z_TagMallocDebug( int size, int tag, const char *label, const char *file, int line ) {
-	int		allocSize;
 #else
 void *Z_TagMalloc( int size, int tag ) {
 #endif
 	memblock_t *block;
+	size_t blockSize;
+	size_t overhead = sizeof(memblock_t);
+#ifndef _DEBUG
+	overhead += sizeof(int);  // trailing memory trash tester
+#endif
 
 	if( size <= 0 )
 	{
@@ -166,23 +170,23 @@ void *Z_TagMalloc( int size, int tag ) {
 		return NULL;
 	}
 
-	if( tag == TAG_FREE ) {
-		Com_Error( ERR_FATAL, "Z_TagMalloc: tried to use a 0 tag" );
+	if (tag <= TAG_FREE || tag >= TAG_NUM_TOTAL_TAGS) {
+		Com_Error(ERR_FATAL, "Z_TagMalloc: invalid tag %d", tag);
+		return NULL;
 	}
 
-#ifdef ZONE_DEBUG
-	allocSize = size;
-#endif
-
-	size += sizeof( memblock_t );				// account for size of block header
-#ifndef _DEBUG
-	size += sizeof( int );						// space for memory trash tester
-#endif
-	size = PAD( size, sizeof( intptr_t ) );		// align to 32/64 bit boundary
-
-	block = ( memblock_t * )malloc( size );
+	if ((size_t)size > SIZE_MAX - overhead - (sizeof(intptr_t) - 1)) {
+		Com_Error(ERR_FATAL, "Z_TagMalloc: allocation size overflow (%d bytes)", size);
+		return NULL;
+	}
+	blockSize = PAD((size_t)size + overhead, sizeof(intptr_t));
+	block = (memblock_t *)malloc(blockSize);
+	if (!block) {
+		Com_Error(ERR_FATAL, "Z_TagMalloc: failed to allocate %zu bytes", blockSize);
+		return NULL;
+	}
 	block->id = ZONEID;
-	block->size = size;
+	block->size = blockSize;
 	block->next = &mem_blocks[ tag ];
 	block->prev = mem_blocks[ tag ].prev;
 	block->prev->next = block;
@@ -192,7 +196,7 @@ void *Z_TagMalloc( int size, int tag ) {
 	block->d.label = label;
 	block->d.file = file;
 	block->d.line = line;
-	block->d.allocSize = allocSize;
+	block->d.allocSize = size;
 #endif
 
 #ifndef _DEBUG
@@ -351,13 +355,14 @@ void Z_Meminfo_f( void )
 		totalBytes += numBytes;
 	}
 
-	Com_Printf( "\n%.2f Kbytes in %zu blocks in all memory pools\n", ( float )totalBytes / 1024.0f, totalBlocks );
-	Com_Printf( "\n%.2f megabytes in 'new' system memory\n", 1.024f );
+	const double bytesPerMiB = 1024.0 * 1024.0;
+	Com_Printf("\n%.2f MiB in %zu blocks in all memory pools\n", totalBytes / bytesPerMiB, totalBlocks);
 
 #ifndef DEDICATED
 	if (re.CountTextureMemory) {
-		Com_Printf( "\n%.2f megabytes in texture memory\n", ( float )re.CountTextureMemory() / 1024.0f );
-		Com_Printf( "\n%.1f megabytes in total allocations\n", ( float )re.CountTextureMemory() + totalBytes - 1 / 1024.0f );
+		double textureBytes = re.CountTextureMemory();
+		Com_Printf("%.2f MiB in texture memory\n", textureBytes / bytesPerMiB);
+		Com_Printf("%.2f MiB in total allocations\n", (totalBytes + textureBytes) / bytesPerMiB);
 	}
 #endif
 }

@@ -28,296 +28,300 @@ typedef unsigned int const_str;
 
 #ifdef GAME_DLL
 
-enum {
-    STRING_NULL  = 0,
-    STRING_EMPTY = 1,
-    STRING_TOUCH,
-    STRING_BLOCK,
-    STRING_TRIGGER,
-    STRING_USE,
-    STRING_DAMAGE,
-    STRING_LOCATION,
-    STRING_SAY,
-    STRING_FAIL,
-    STRING_BUMP,
-    STRING_DEFAULT,
-    STRING_ALL,
-    STRING_MOVE_ACTION,
-    STRING_RESUME,
-    STRING_OPEN,
-    STRING_CLOSE,
-    STRING_PICKUP,
-    STRING_REACH,
-    STRING_START,
-    STRING_TELEPORT,
-    STRING_MOVE,
-    STRING_MOVE_END,
-    STRING_MOVETO,
-    STRING_WALKTO,
-    STRING_RUNTO,
-    STRING_CROUCHTO,
-    STRING_CRAWLTO,
-    STRING_STOP,
-    STRING_RESET,
-    STRING_PRESPAWN,
-    STRING_SPAWN,
-    STRING_PLAYERSPAWN,
-    STRING_SKIP,
-    STRING_ROUNDSTART,
-    STRING_VISIBLE,
-    STRING_NOT_VISIBLE,
-    STRING_DONE,
-    STRING_ANIMDONE,
-    STRING_UPPERANIMDONE,
-    STRING_SAYDONE,
-    STRING_FLAGGEDANIMDONE,
-    STRING_IDLE,
-    STRING_WALK,
-    STRING_SHUFFLE,
-    STRING_ANIM_CROUCH_SCR,
-    STRING_FORGOT,
-    STRING_JOG_HUNCH,
-    STRING_JOG_HUNCH_RIFLE,
-    STRING_KILLED,
-    STRING_ALARM,
-    STRING_SCRIPTCLASS,
-    STRING_FACT_SCRIPT_FACTORY,
-    STRING_DEATH,
-    STRING_DEATH_FALL_TO_KNEES,
-    STRING_ENEMY,
-    STRING_DEAD,
-    STRING_MOOD,
-    STRING_PATROL,
-    STRING_RUNNER,
-    STRING_FOLLOW,
-    STRING_ACTION,
-    STRING_MOVE_BEGIN,
-    STRING_ACTION_BEGIN,
-    STRING_ACTION_END,
-    STRING_SUCCESS,
-    STRING_ENTRY,
-    STRING_EXIT,
-    STRING_PATH,
-    STRING_NODE,
-    STRING_ASK_COUNT,
-    STRING_ATTACKER,
-    STRING_USECOVER,
-    STRING_WAITCOVER,
-    STRING_VOID,
-    STRING_END,
-    STRING_ATTACK,
-    STRING_NEAR,
-    STRING_PAPERS,
-    STRING_CHECK_PAPERS,
-    STRING_TIMEOUT,
-    STRING_HOSTILE,
-    STRING_LEADER,
-    STRING_GAMEMAP,
-    STRING_BORED,
-    STRING_NERVOUS,
-    STRING_CURIOUS,
-    STRING_ALERT,
-    STRING_GREET,
-    STRING_DEFEND,
-    STRING_ANIM,
-    STRING_ANIM_SCRIPTED,
-    STRING_ANIM_CURIOUS,
-    STRING_ANIMLOOP,
-    STRING_UNDEFINED,
-    STRING_NOTSET,
-    STRING_INCREMENT,
-    STRING_DECREMENT,
-    STRING_TOGGLE,
-    STRING_NORMAL,
-    STRING_SUSPENSE,
-    STRING_MYSTERY,
-    STRING_SURPRISE,
-    STRING_ANIM_CROUCH_RUN_SCR,
-    STRING_ANIM_AIM_SCR,
-    STRING_ANIM_SHOOT_SCR,
-    STRING_ANIM_MG42_SHOOT_SCR,
-    STRING_ANIM_MG42_IDLE_SCR,
-    STRING_ANIM_MG42_RELOAD_SCR,
-    STRING_DRIVE,
-    STRING_GLOBAL_WEAPON_SCR,
-    STRING_GLOBAL_MOVETO_SCR,
-    STRING_GLOBAL_ANIM_SCR,
-    STRING_GLOBAL_ANIM_SCRIPTED_SCR,
-    STRING_GLOBAL_ANIM_NOCLIP_SCR,
-    STRING_GLOBAL_ANIM_ATTACHED_SCR,
-    STRING_GLOBAL_WALKTO_SCR,
-    STRING_GLOBAL_RUNTO_SCR,
-    STRING_AIMAT,
-    STRING_GLOBAL_DISABLE_AI_SCR,
-    STRING_GLOBAL_CROUCHTO_SCR,
-    STRING_GLOBAL_CRAWLTO_SCR,
-    STRING_GLOBAL_KILLED_SCR,
-    STRING_GLOBAL_PAIN_SCR,
-    STRING_PAIN,
-    STRING_TRACK,
-    STRING_HASENEMY,
-    STRING_ANIM_COWER_SCR,
-    STRING_ANIM_STAND_SCR,
-    STRING_ANIM_IDLE_SCR,
-    STRING_ANIM_SURPRISE_SCR,
-    STRING_ANIM_STANDSHOCK_SCR,
-    STRING_ANIM_STANDIDENTIFY_SCR,
-    STRING_ANIM_STANDFLINCH_SCR,
-    STRING_ANIM_DOG_IDLE_SCR,
-    STRING_ANIM_DOG_ATTACK_SCR,
-    STRING_ANIM_DOG_CURIOUS_SCR,
-    STRING_ANIM_DOG_CHASE_SCR,
-    STRING_CANNON,
-    STRING_GRENADE,
-    STRING_BADPLACE,
-    STRING_HEAVY,
-    STRING_ITEM,
-    STRING_ITEMS,
-    STRING_ITEM1,
-    STRING_ITEM2,
-    STRING_ITEM3,
-    STRING_ITEM4,
-    STRING_STAND,
-    STRING_MG,
-    STRING_PISTOL,
-    STRING_RIFLE,
-    STRING_SMG,
-    STRING_TURNTO,
-    STRING_STANDING,
-    STRING_CROUCHING,
-    STRING_PRONE,
-    STRING_OFFGROUND,
-    STRING_WALKING,
-    STRING_RUNNING,
-    STRING_FALLING,
-    STRING_ANIM_NOTHING,
-    STRING_ANIM_DIRECT,
-    STRING_ANIM_PATH,
-    STRING_ANIM_WAYPOINT,
-    STRING_ANIM_DIRECT_NOGRAVITY,
-    STRING_EMOTION_NONE,
-    STRING_EMOTION_NEUTRAL,
-    STRING_EMOTION_WORRY,
-    STRING_EMOTION_PANIC,
-    STRING_EMOTION_FEAR,
-    STRING_EMOTION_DISGUST,
-    STRING_EMOTION_ANGER,
-    STRING_EMOTION_AIMING,
-    STRING_EMOTION_DETERMINED,
-    STRING_EMOTION_DEAD,
-    STRING_EMOTION_CURIOUS,
-    STRING_ANIM_EMOTION_SCR,
-    STRING_FORCEANIM,
-    STRING_FORCEANIM_SCRIPTED,
-    STRING_TURRET,
-    STRING_COVER,
-    STRING_ANIM_PAIN_SCR,
-    STRING_ANIM_KILLED_SCR,
-    STRING_ANIM_ATTACK_SCR,
-    STRING_ANIM_SNIPER_SCR,
-    STRING_ANIM_SUPPRESS_SCR,
-    STRING_KNEES,
-    STRING_CRAWL,
-    STRING_FLOOR,
-    STRING_ANIM_PATROL_SCR,
-    STRING_ANIM_RUN_SCR,
-    STRING_CROUCH,
-    STRING_CROUCHWALK,
-    STRING_CROUCHRUN,
-    STRING_ANIM_CROUCH_WALK_SCR,
-    STRING_ANIM_WALK_SCR,
-    STRING_ANIM_PRONE_SCR,
-    STRING_ANIM_RUNAWAYFIRING_SCR,
-    STRING_ANIM_RUN_SHOOT_SCR,
-    STRING_ANIM_RUNTO_ALARM_SCR,
-    STRING_ANIM_RUNTO_CASUAL_SCR,
-    STRING_ANIM_RUNTO_COVER_SCR,
-    STRING_ANIM_RUNTO_DANGER_SCR,
-    STRING_ANIM_RUNTO_DIVE_SCR,
-    STRING_ANIM_RUNTO_FLEE_SCR,
-    STRING_ANIM_RUNTO_INOPEN_SCR,
-    STRING_ANIM_DISGUISE_SALUTE_SCR,
-    STRING_ANIM_DISGUISE_WAIT_SCR,
-    STRING_ANIM_DISGUISE_PAPERS_SCR,
-    STRING_ANIM_DISGUISE_ENEMY_SCR,
-    STRING_ANIM_DISGUISE_HALT_SCR,
-    STRING_ANIM_DISGUISE_ACCEPT_SCR,
-    STRING_ANIM_DISGUISE_DENY_SCR,
-    STRING_ANIM_CORNERLEFT_SCR,
-    STRING_ANIM_CORNERRIGHT_SCR,
-    STRING_ANIM_OVERATTACK_SCR,
-    STRING_ANIM_LOWWALL_SCR,
-    STRING_ANIM_HIGHWALL_SCR,
-    STRING_ANIM_CONTINUE_LAST_ANIM_SCR,
-    STRING_FLAGGED,
-    STRING_ANIM_FULLBODY_SCR,
-    STRING_DISGUISE_SALUTE,
-    STRING_DISGUISE_SENTRY,
-    STRING_DISGUISE_OFFICER,
-    STRING_DISGUISE_ROVER,
-    STRING_DISGUISE_NONE,
-    STRING_MACHINEGUNNER,
-    STRING_DISGUISE,
-    STRING_DOG_IDLE,
-    STRING_DOG_ATTACK,
-    STRING_DOG_CURIOUS,
-    STRING_DOG_GRENADE,
-    STRING_ANIM_GRENADERETURN_SCR,
-    STRING_ANIM_GRENADEKICK_SCR,
-    STRING_ANIM_GRENADETHROW_SCR,
-    STRING_ANIM_GRENADETOSS_SCR,
-    STRING_ANIM_GRENADEMARTYR_SCR,
-    STRING_MOVEDONE,
-    STRING_AIM,
-    STRING_ONTARGET,
-    STRING_UNARMED,
-    STRING_BALCONY_IDLE,
-    STRING_BALCONY_CURIOUS,
-    STRING_BALCONY_ATTACK,
-    STRING_BALCONY_DISGUISE,
-    STRING_BALCONY_GRENADE,
-    STRING_BALCONY_PAIN,
-    STRING_BALCONY_KILLED,
-    STRING_WEAPONLESS,
-    STRING_DEATH_BALCONY_INTRO,
-    STRING_DEATH_BALCONY_LOOP,
-    STRING_DEATH_BALCONY_OUTTRO,
-    STRING_SOUNDDONE,
-    STRING_NOCLIP,
-    STRING_GERMAN,
-    STRING_AMERICAN,
-    STRING_SPECTATOR,
-    STRING_FREEFORALL,
-    STRING_ALLIES,
-    STRING_AXIS,
-    STRING_DRAW,
-    STRING_KILLS,
-    STRING_ALLIESWIN,
-    STRING_AXISWIN,
-    STRING_ANIM_SAY_CURIOUS_SIGHT_SCR,
-    STRING_ANIM_SAY_CURIOUS_SOUND_SCR,
-    STRING_ANIM_SAY_GRENADE_SIGHTED_SCR,
-    STRING_ANIM_SAY_KILL_SCR,
-    STRING_ANIM_SAY_MANDOWN_SCR,
-    STRING_ANIM_SAY_SIGHTED_SCR,
-    STRING_VEHICLEANIMDONE,
-    STRING_POSTTHINK,
-    STRING_TURNDONE,
-    STRING_ANIM_NO_KILLED_SCR,
-    STRING_MG42,
-    STRING_MP40,
-    // Added in 2.0
-    STRING_AUTO,
-    STRING_BOTH,
-    // Added in 2.30
-    STRING_RUNANDSHOOT,
-    // Added in OPM
-    STRING_RESPAWN,
-    STRING_VIEWMODELANIM_DONE,
+#define MOHAA_BUILTIN_STRINGS(X) \
+    X(STRING_EMPTY, "") \
+    X(STRING_TOUCH, "touch") \
+    X(STRING_BLOCK, "block") \
+    X(STRING_TRIGGER, "trigger") \
+    X(STRING_USE, "use") \
+    X(STRING_DAMAGE, "damage") \
+    X(STRING_LOCATION, "location") \
+    X(STRING_SAY, "say") \
+    X(STRING_FAIL, "fail") \
+    X(STRING_BUMP, "bump") \
+    X(STRING_DEFAULT, "default") \
+    X(STRING_ALL, "all") \
+    X(STRING_MOVE_ACTION, "move_action") \
+    X(STRING_RESUME, "resume") \
+    X(STRING_OPEN, "open") \
+    X(STRING_CLOSE, "close") \
+    X(STRING_PICKUP, "pickup") \
+    X(STRING_REACH, "reach") \
+    X(STRING_START, "start") \
+    X(STRING_TELEPORT, "teleport") \
+    X(STRING_MOVE, "move") \
+    X(STRING_MOVE_END, "move_end") \
+    X(STRING_MOVETO, "moveto") \
+    X(STRING_WALKTO, "walkto") \
+    X(STRING_RUNTO, "runto") \
+    X(STRING_CROUCHTO, "crouchto") \
+    X(STRING_CRAWLTO, "crawlto") \
+    X(STRING_STOP, "stop") \
+    X(STRING_RESET, "reset") \
+    X(STRING_PRESPAWN, "prespawn") \
+    X(STRING_SPAWN, "spawn") \
+    X(STRING_PLAYERSPAWN, "playerspawn") \
+    X(STRING_SKIP, "skip") \
+    X(STRING_ROUNDSTART, "roundstart") \
+    X(STRING_VISIBLE, "visible") \
+    X(STRING_NOT_VISIBLE, "not_visible") \
+    X(STRING_DONE, "done") \
+    X(STRING_ANIMDONE, "animdone") \
+    X(STRING_UPPERANIMDONE, "upperanimdone") \
+    X(STRING_SAYDONE, "saydone") \
+    X(STRING_FLAGGEDANIMDONE, "flaggedanimdone") \
+    X(STRING_IDLE, "idle") \
+    X(STRING_WALK, "walk") \
+    X(STRING_SHUFFLE, "shuffle") \
+    X(STRING_ANIM_CROUCH_SCR, "anim/crouch.scr") \
+    X(STRING_FORGOT, "forgot") \
+    X(STRING_JOG_HUNCH, "jog_hunch") \
+    X(STRING_JOG_HUNCH_RIFLE, "jog_hunch_rifle") \
+    X(STRING_KILLED, "killed") \
+    X(STRING_ALARM, "alarm") \
+    X(STRING_SCRIPTCLASS, "scriptclass") \
+    X(STRING_FACT_SCRIPT_FACTORY, "ai/utils/fact_script_factory.scr") \
+    X(STRING_DEATH, "death") \
+    X(STRING_DEATH_FALL_TO_KNEES, "death_fall_to_knees") \
+    X(STRING_ENEMY, "enemy") \
+    X(STRING_DEAD, "dead") \
+    X(STRING_MOOD, "mood") \
+    X(STRING_PATROL, "patrol") \
+    X(STRING_RUNNER, "runner") \
+    X(STRING_FOLLOW, "follow") \
+    X(STRING_ACTION, "action") \
+    X(STRING_MOVE_BEGIN, "move_begin") \
+    X(STRING_ACTION_BEGIN, "action_begin") \
+    X(STRING_ACTION_END, "action_end") \
+    X(STRING_SUCCESS, "success") \
+    X(STRING_ENTRY, "entry") \
+    X(STRING_EXIT, "exit") \
+    X(STRING_PATH, "path") \
+    X(STRING_NODE, "node") \
+    X(STRING_ASK_COUNT, "ask_count") \
+    X(STRING_ATTACKER, "attacker") \
+    X(STRING_USECOVER, "usecover") \
+    X(STRING_WAITCOVER, "waitcover") \
+    X(STRING_VOID, "void") \
+    X(STRING_END, "end") \
+    X(STRING_ATTACK, "attack") \
+    X(STRING_NEAR, "near") \
+    X(STRING_PAPERS, "papers") \
+    X(STRING_CHECK_PAPERS, "check_papers") \
+    X(STRING_TIMEOUT, "timeout") \
+    X(STRING_HOSTILE, "hostile") \
+    X(STRING_LEADER, "leader") \
+    X(STRING_GAMEMAP, "gamemap") \
+    X(STRING_BORED, "bored") \
+    X(STRING_NERVOUS, "nervous") \
+    X(STRING_CURIOUS, "curious") \
+    X(STRING_ALERT, "alert") \
+    X(STRING_GREET, "greet") \
+    X(STRING_DEFEND, "depend") \
+    X(STRING_ANIM, "anim") \
+    X(STRING_ANIM_SCRIPTED, "anim_scripted") \
+    X(STRING_ANIM_CURIOUS, "anim_curious") \
+    X(STRING_ANIMLOOP, "animloop") \
+    X(STRING_UNDEFINED, "undefined") \
+    X(STRING_NOTSET, "notset") \
+    X(STRING_INCREMENT, "increment") \
+    X(STRING_DECREMENT, "decrement") \
+    X(STRING_TOGGLE, "toggle") \
+    X(STRING_NORMAL, "normal") \
+    X(STRING_SUSPENSE, "suspend") \
+    X(STRING_MYSTERY, "mystery") \
+    X(STRING_SURPRISE, "surprise") \
+    X(STRING_ANIM_CROUCH_RUN_SCR, "anim/crouch_run.scr") \
+    X(STRING_ANIM_AIM_SCR, "anim/aim.scr") \
+    X(STRING_ANIM_SHOOT_SCR, "anim/shoot.scr") \
+    X(STRING_ANIM_MG42_SHOOT_SCR, "anim/mg42_shoot.scr") \
+    X(STRING_ANIM_MG42_IDLE_SCR, "anim/mg42_idle.scr") \
+    X(STRING_ANIM_MG42_RELOAD_SCR, "anim/mg42_reload.scr") \
+    X(STRING_DRIVE, "drive") \
+    X(STRING_GLOBAL_WEAPON_SCR, "global/weapon.scr") \
+    X(STRING_GLOBAL_MOVETO_SCR, "global/moveto.scr") \
+    X(STRING_GLOBAL_ANIM_SCR, "global/anim.scr") \
+    X(STRING_GLOBAL_ANIM_SCRIPTED_SCR, "global/anim_scripted.scr") \
+    X(STRING_GLOBAL_ANIM_NOCLIP_SCR, "global/anim_noclip.scr") \
+    X(STRING_GLOBAL_ANIM_ATTACHED_SCR, "global/anim_attached.scr") \
+    X(STRING_GLOBAL_WALKTO_SCR, "global/walkto.scr") \
+    X(STRING_GLOBAL_RUNTO_SCR, "global/runto.scr") \
+    X(STRING_AIMAT, "aimat") \
+    X(STRING_GLOBAL_DISABLE_AI_SCR, "global/disabled_ai.scr") \
+    X(STRING_GLOBAL_CROUCHTO_SCR, "global/crouchto.scr") \
+    X(STRING_GLOBAL_CRAWLTO_SCR, "global/crawlto.scr") \
+    X(STRING_GLOBAL_KILLED_SCR, "global/killed.scr") \
+    X(STRING_GLOBAL_PAIN_SCR, "global/pain.scr") \
+    X(STRING_PAIN, "pain") \
+    X(STRING_TRACK, "track") \
+    X(STRING_HASENEMY, "hasenemy") \
+    X(STRING_ANIM_COWER_SCR, "anim/cower.scr") \
+    X(STRING_ANIM_STAND_SCR, "anim/stand.scr") \
+    X(STRING_ANIM_IDLE_SCR, "anim/idle.scr") \
+    X(STRING_ANIM_SURPRISE_SCR, "anim/surprise.scr") \
+    X(STRING_ANIM_STANDSHOCK_SCR, "anim/standshock.scr") \
+    X(STRING_ANIM_STANDIDENTIFY_SCR, "anim/standidentify.scr") \
+    X(STRING_ANIM_STANDFLINCH_SCR, "anim/standflinch.scr") \
+    X(STRING_ANIM_DOG_IDLE_SCR, "anim/dog_idle.scr") \
+    X(STRING_ANIM_DOG_ATTACK_SCR, "anim/dog_attack.scr") \
+    X(STRING_ANIM_DOG_CURIOUS_SCR, "anim/dog_curious.scr") \
+    X(STRING_ANIM_DOG_CHASE_SCR, "anim/dog_chase.scr") \
+    X(STRING_CANNON, "cannon") \
+    X(STRING_GRENADE, "grenade") \
+    X(STRING_BADPLACE, "badplace") \
+    X(STRING_HEAVY, "heavy") \
+    X(STRING_ITEM, "item") \
+    X(STRING_ITEMS, "items") \
+    X(STRING_ITEM1, "item1") \
+    X(STRING_ITEM2, "item2") \
+    X(STRING_ITEM3, "item3") \
+    X(STRING_ITEM4, "item4") \
+    X(STRING_STAND, "stand") \
+    X(STRING_MG, "mg") \
+    X(STRING_PISTOL, "pistol") \
+    X(STRING_RIFLE, "rifle") \
+    X(STRING_SMG, "smg") \
+    X(STRING_TURNTO, "turnto") \
+    X(STRING_STANDING, "standing") \
+    X(STRING_CROUCHING, "crouching") \
+    X(STRING_PRONE, "prone") \
+    X(STRING_OFFGROUND, "offground") \
+    X(STRING_WALKING, "walking") \
+    X(STRING_RUNNING, "running") \
+    X(STRING_FALLING, "falling") \
+    X(STRING_ANIM_NOTHING, "anim_nothing") \
+    X(STRING_ANIM_DIRECT, "anim_direct") \
+    X(STRING_ANIM_PATH, "anim_path") \
+    X(STRING_ANIM_WAYPOINT, "anim_waypoint") \
+    X(STRING_ANIM_DIRECT_NOGRAVITY, "anim_direct_nogravity") \
+    X(STRING_EMOTION_NONE, "emotion_none") \
+    X(STRING_EMOTION_NEUTRAL, "emotion_neutral") \
+    X(STRING_EMOTION_WORRY, "emotion_worry") \
+    X(STRING_EMOTION_PANIC, "emotion_panic") \
+    X(STRING_EMOTION_FEAR, "emotion_fear") \
+    X(STRING_EMOTION_DISGUST, "emotion_disgust") \
+    X(STRING_EMOTION_ANGER, "emotion_anger") \
+    X(STRING_EMOTION_AIMING, "emotion_aiming") \
+    X(STRING_EMOTION_DETERMINED, "emotion_determined") \
+    X(STRING_EMOTION_DEAD, "emotion_dead") \
+    X(STRING_EMOTION_CURIOUS, "emotion_curious") \
+    X(STRING_ANIM_EMOTION_SCR, "anim/emotion.scr") \
+    X(STRING_FORCEANIM, "forceanim") \
+    X(STRING_FORCEANIM_SCRIPTED, "forceanim_scripted") \
+    X(STRING_TURRET, "turret") \
+    X(STRING_COVER, "cover") \
+    X(STRING_ANIM_PAIN_SCR, "anim/pain.scr") \
+    X(STRING_ANIM_KILLED_SCR, "anim/killed.scr") \
+    X(STRING_ANIM_ATTACK_SCR, "anim/attack.scr") \
+    X(STRING_ANIM_SNIPER_SCR, "anim/sniper.scr") \
+    X(STRING_ANIM_SUPPRESS_SCR, "anim/suppress.scr") \
+    X(STRING_KNEES, "knees") \
+    X(STRING_CRAWL, "crawl") \
+    X(STRING_FLOOR, "floor") \
+    X(STRING_ANIM_PATROL_SCR, "anim/patrol.scr") \
+    X(STRING_ANIM_RUN_SCR, "anim/run.scr") \
+    X(STRING_CROUCH, "crouch") \
+    X(STRING_CROUCHWALK, "crouchwalk") \
+    X(STRING_CROUCHRUN, "crouchrun") \
+    X(STRING_ANIM_CROUCH_WALK_SCR, "anim/crouch_walk.scr") \
+    X(STRING_ANIM_WALK_SCR, "anim/walk.scr") \
+    X(STRING_ANIM_PRONE_SCR, "anim/prone.scr") \
+    X(STRING_ANIM_RUNAWAYFIRING_SCR, "anim/runawayfiring.scr") \
+    X(STRING_ANIM_RUN_SHOOT_SCR, "anim/run_shoot.scr") \
+    X(STRING_ANIM_RUNTO_ALARM_SCR, "anim/runto_alarm.scr") \
+    X(STRING_ANIM_RUNTO_CASUAL_SCR, "anim/runto_casual.scr") \
+    X(STRING_ANIM_RUNTO_COVER_SCR, "anim/runto_cover.scr") \
+    X(STRING_ANIM_RUNTO_DANGER_SCR, "anim/runto_danger.scr") \
+    X(STRING_ANIM_RUNTO_DIVE_SCR, "anim/runto_dive.scr") \
+    X(STRING_ANIM_RUNTO_FLEE_SCR, "anim/runto_flee.scr") \
+    X(STRING_ANIM_RUNTO_INOPEN_SCR, "anim/runto_inopen.scr") \
+    X(STRING_ANIM_DISGUISE_SALUTE_SCR, "anim/disguise_salute.scr") \
+    X(STRING_ANIM_DISGUISE_WAIT_SCR, "anim/disguise_wait.scr") \
+    X(STRING_ANIM_DISGUISE_PAPERS_SCR, "anim/disguise_papers.scr") \
+    X(STRING_ANIM_DISGUISE_ENEMY_SCR, "anim/disguise_enemy.scr") \
+    X(STRING_ANIM_DISGUISE_HALT_SCR, "anim/disguise_halt.scr") \
+    X(STRING_ANIM_DISGUISE_ACCEPT_SCR, "anim/disguise_accept.scr") \
+    X(STRING_ANIM_DISGUISE_DENY_SCR, "anim/disguise_deny.scr") \
+    X(STRING_ANIM_CORNERLEFT_SCR, "anim/cornerleft.scr") \
+    X(STRING_ANIM_CORNERRIGHT_SCR, "anim/cornerright.scr") \
+    X(STRING_ANIM_OVERATTACK_SCR, "anim/overattack.scr") \
+    X(STRING_ANIM_LOWWALL_SCR, "anim/lowwall.scr") \
+    X(STRING_ANIM_HIGHWALL_SCR, "anim/highwall.scr") \
+    X(STRING_ANIM_CONTINUE_LAST_ANIM_SCR, "anim/continue_last_anim.scr") \
+    X(STRING_FLAGGED, "flagged") \
+    X(STRING_ANIM_FULLBODY_SCR, "anim/fullbody.scr") \
+    X(STRING_DISGUISE_SALUTE, "salute") \
+    X(STRING_DISGUISE_SENTRY, "sentry") \
+    X(STRING_DISGUISE_OFFICER, "officer") \
+    X(STRING_DISGUISE_ROVER, "rover") \
+    X(STRING_DISGUISE_NONE, "none") \
+    X(STRING_MACHINEGUNNER, "machinegunner") \
+    X(STRING_DISGUISE, "disguise") \
+    X(STRING_DOG_IDLE, "dog_idle") \
+    X(STRING_DOG_ATTACK, "dog_attack") \
+    X(STRING_DOG_CURIOUS, "dog_curious") \
+    X(STRING_DOG_GRENADE, "dog_grenade") \
+    X(STRING_ANIM_GRENADERETURN_SCR, "anim/grenadeturn.scr") \
+    X(STRING_ANIM_GRENADEKICK_SCR, "anim/grenadekick.scr") \
+    X(STRING_ANIM_GRENADETHROW_SCR, "anim/grenadethrow.scr") \
+    X(STRING_ANIM_GRENADETOSS_SCR, "anim/grenadetoss.scr") \
+    X(STRING_ANIM_GRENADEMARTYR_SCR, "anim/grenademartyr.scr") \
+    X(STRING_MOVEDONE, "movedone") \
+    X(STRING_AIM, "aim") \
+    X(STRING_ONTARGET, "ontarget") \
+    X(STRING_UNARMED, "unarmed") \
+    X(STRING_BALCONY_IDLE, "balcony_idle") \
+    X(STRING_BALCONY_CURIOUS, "balcony_curious") \
+    X(STRING_BALCONY_ATTACK, "balcony_attack") \
+    X(STRING_BALCONY_DISGUISE, "balcony_disguise") \
+    X(STRING_BALCONY_GRENADE, "balcony_grenade") \
+    X(STRING_BALCONY_PAIN, "balcony_pain") \
+    X(STRING_BALCONY_KILLED, "balcony_killed") \
+    X(STRING_WEAPONLESS, "weaponless") \
+    X(STRING_DEATH_BALCONY_INTRO, "death_balcony_intro") \
+    X(STRING_DEATH_BALCONY_LOOP, "death_balcony_loop") \
+    X(STRING_DEATH_BALCONY_OUTTRO, "death_balcony_outtro") \
+    X(STRING_SOUNDDONE, "sounddone") \
+    X(STRING_NOCLIP, "noclip") \
+    X(STRING_GERMAN, "german") \
+    X(STRING_AMERICAN, "american") \
+    X(STRING_SPECTATOR, "spectator") \
+    X(STRING_FREEFORALL, "freeforall") \
+    X(STRING_ALLIES, "allies") \
+    X(STRING_AXIS, "axis") \
+    X(STRING_DRAW, "draw") \
+    X(STRING_KILLS, "kills") \
+    X(STRING_ALLIESWIN, "allieswin") \
+    X(STRING_AXISWIN, "axiswin") \
+    X(STRING_ANIM_SAY_CURIOUS_SIGHT_SCR, "anim/say_curious_sight.scr") \
+    X(STRING_ANIM_SAY_CURIOUS_SOUND_SCR, "anim/say_curious_sound.scr") \
+    X(STRING_ANIM_SAY_GRENADE_SIGHTED_SCR, "anim/say_grenade_sighted.scr") \
+    X(STRING_ANIM_SAY_KILL_SCR, "anim/say_kill.scr") \
+    X(STRING_ANIM_SAY_MANDOWN_SCR, "anim/say_mandown.scr") \
+    X(STRING_ANIM_SAY_SIGHTED_SCR, "anim/say_sighted.scr") \
+    X(STRING_VEHICLEANIMDONE, "vehicleanimdone") \
+    X(STRING_POSTTHINK, "postthink") \
+    X(STRING_TURNDONE, "turndone") \
+    X(STRING_ANIM_NO_KILLED_SCR, "anim/no_anim_killed.scr") \
+    X(STRING_MG42, "mg42") \
+    X(STRING_MP40, "mp40") \
+    /* Added in 2.0 */ \
+    X(STRING_AUTO, "auto") \
+    X(STRING_BOTH, "both") \
+    /* Added in 2.30 */ \
+    X(STRING_RUNANDSHOOT, "runandshoot") \
+    /* Added in OPM */ \
+    X(STRING_RESPAWN, "respawn") \
+    X(STRING_VIEWMODELANIM_DONE, "viewmodelanim_done")
 
-    // The number of strings
+enum {
+    STRING_NULL = 0,
+#define MOHAA_STRING_ID(id, spelling) id,
+    MOHAA_BUILTIN_STRINGS(MOHAA_STRING_ID)
+#undef MOHAA_STRING_ID
     STRING_LENGTH_
 };
+static_assert(STRING_EMPTY == 1, "Archive string IDs start at one");
 
 #else
 

@@ -32,15 +32,15 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "navigation_recast_load.h"
 #include "navigation_legacy_path.h"
 
+bool IPather::UseLegacyNavigation()
+{
+    return g_navigation_legacy->integer || !navigationMap.IsValid();
+}
+
 IPather *IPather::CreatePather()
 {
-    if (g_navigation_legacy->integer) {
+    if (UseLegacyNavigation()) {
         return new LegacyPather();
     }
-
-    if (!navigationMap.IsValid()) {
-        return new LegacyPather();
-    }
-
     return new RecastPather();
 }

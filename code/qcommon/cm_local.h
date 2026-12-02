@@ -74,6 +74,9 @@ typedef struct {
 typedef struct cmodel_s {
 	vec3_t		mins, maxs;
 	cLeaf_t		leaf;			// submodels don't reference the main tree
+#ifdef USE_RUST_CORE
+	qboolean rustBrushTrace;
+#endif
 } cmodel_t;
 
 typedef struct {
@@ -213,6 +216,7 @@ typedef struct {
 	int			contents;	// ored contents of the model tracing through
 	qboolean	isPoint;	// optimized case
 	trace_t		trace;		// returned from trace call
+	sphere_t	sphere;
 } traceWork_t;
 
 typedef struct leafList_s {
@@ -240,7 +244,6 @@ extern	cvar_t		*cm_playerCurveClip;
 extern	cvar_t		*cm_FCMcacheall;
 extern	cvar_t		*cm_FCMdebug;
 extern	cvar_t		*cm_ter_usesphere;
-extern	sphere_t	sphere;
 
 
 int CM_BoxBrushes( const vec3_t mins, const vec3_t maxs, cbrush_t **list, int listsize );

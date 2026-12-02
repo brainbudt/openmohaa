@@ -126,11 +126,10 @@ private:
     void InitializeExtensions();
     void ClearExtensions();
 
-    void InitializeNavMesh(RecastBuildContext& buildContext, const navMap_t& navMap);
+    void InitializeNavMesh();
     void InitializeFilter();
 
     void BuildDetourData(
-        RecastBuildContext&                      buildContext,
         rcPolyMesh                              *polyMesh,
         rcPolyMeshDetail                        *polyMeshDetail,
         int                                      index,
@@ -157,14 +156,6 @@ private:
     NavigationBSP   navigationData;
 
 public:
-    float          *offMeshConVerts;
-    float          *offMeshConRad;
-    unsigned short *offMeshConFlags;
-    unsigned char  *offMeshConAreas;
-    unsigned char  *offMeshConDir;
-    unsigned int   *offMeshConUserID;
-    int             offMeshConCount;
-
     Container<INavigationMapExtension *> extensions;
 
     str  currentMap;

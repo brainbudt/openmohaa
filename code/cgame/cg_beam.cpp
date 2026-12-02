@@ -141,7 +141,6 @@ typedef struct beamSegment_t {
 
 typedef struct beamList_t {
     int           time;
-    int           updatetime;
     int           numsegments;
     beamSegment_t segments[MAX_BEAM_SEGMENTS];
 } beamList_t;
@@ -194,7 +193,7 @@ void RemoveBeamList(int owner)
     }
 }
 
-beamEnt_t *FindBeamList(int owner)
+static beamEnt_t *FindBeamList(int owner)
 {
     int i, num;
 
@@ -210,12 +209,9 @@ beamEnt_t *FindBeamList(int owner)
     return NULL;
 }
 
-int CreateNewBeamEntity(int owner, float life)
+static beamEnt_t *GetOrCreateBeamList(int owner, float life)
 {
-    beamEnt_t *be;
-    int        i, oldest, oldest_time;
-
-    be = FindBeamList(owner);
+    beamEnt_t *be = FindBeamList(owner);
 
     if (!be) {
         be = new beamEnt_t;
@@ -225,36 +221,32 @@ int CreateNewBeamEntity(int owner, float life)
         }
 
         memset(be, 0, sizeof(beamEnt_t));
-        memset(be->beamlist, 0, sizeof(beamList_t) * MAX_BEAM_BACKUP);
         be->owner = owner;
         be->life  = life;
 
         beamManager.AddObject(be);
     }
 
-    // find the oldest beam and overwrite it.
-    oldest      = -1;
-    oldest_time = 999999999;
+    return be;
+}
 
-    for (i = 0; i < MAX_BEAM_BACKUP; i++) {
-        // Check for update time
-        float t = be->beamlist[i].time;
-
-        if (!t) {
-            oldest = i;
+static beamList_t *StartPersistentBeam(beamEnt_t *be, int renderfx)
+{
+    beamList_t *oldest = &be->beamlist[0];
+    for (int i = 0; i < MAX_BEAM_BACKUP; i++) {
+        beamList_t *slot = &be->beamlist[i];
+        if (!slot->time) {
+            oldest = slot;
             break;
         }
-
-        if (t < oldest_time) {
-            oldest      = i;
-            oldest_time = t;
+        if (slot->time < oldest->time) {
+            oldest = slot;
         }
     }
 
-    // Use the oldest beam for the next beam.
-    be->beamlist[oldest].numsegments = 0;
-    be->beamlist[oldest].time        = cg.time;
-    be->beamlist[oldest].updatetime  = cg.time + be->life;
+    be->renderfx        = renderfx;
+    oldest->numsegments = 0;
+    oldest->time        = cg.time;
     return oldest;
 }
 
@@ -263,35 +255,18 @@ void RemoveBeamEntity(int owner)
     RemoveBeamList(owner);
 }
 
-void AddBeamSegmentToList(int owner, polyVert_t points[4], int beamnum, int segnum, int renderfx)
+static void AddBeamSegmentToList(beamList_t *beam, const polyVert_t points[4])
 {
-    beamEnt_t *be;
-
-    be = FindBeamList(owner);
-
-    if (!be) {
-        cgi.DPrintf("Could not find beam entity for owner:%d\n", owner);
-        return;
+    if (beam->numsegments < MAX_BEAM_SEGMENTS) {
+        beamSegment_t& segment = beam->segments[beam->numsegments++];
+        memcpy(segment.points, points, sizeof(segment.points));
     }
-
-    if (segnum >= MAX_BEAM_SEGMENTS) {
-        return;
-    }
-
-    be->renderfx = renderfx;
-
-    // Copy the 4 points
-    memcpy(&be->beamlist[beamnum].segments[segnum].points, points, 4 * sizeof(polyVert_t));
-
-    // Increase the segment counter
-    be->beamlist[beamnum].numsegments++;
 }
 
-void CG_AddBeamsFromList(int owner, int beamshader)
+static void CG_AddBeamsFromList(beamEnt_t *be, int beamshader)
 {
     int        i, j, k, l;
     float      frac, fade;
-    beamEnt_t *be = FindBeamList(owner);
     polyVert_t newpoints[4];
 
     if (!be) {
@@ -315,7 +290,7 @@ void CG_AddBeamsFromList(int owner, int beamshader)
         }
 
         // Go through each segment and draw it with the new modulate
-        assert(bl->numsegments < MAX_BEAM_SEGMENTS);
+        assert(bl->numsegments <= MAX_BEAM_SEGMENTS);
 
         for (j = 0; j < bl->numsegments; j++) {
             memcpy(newpoints, bl->segments[j].points, 4 * sizeof(polyVert_t));
@@ -365,6 +340,16 @@ const int     MAX_SUBPOINTS = 256;
 static Vector subpoints[MAX_SUBPOINTS];
 static int    ptctr = 0;
 
+static bool AppendSubpoint(const Vector& point)
+{
+    if (ptctr >= MAX_SUBPOINTS) {
+        return false;
+    }
+
+    subpoints[ptctr++] = point;
+    return true;
+}
+
 /*
 ===============
 CG_Subdivide
@@ -393,12 +378,8 @@ void CG_MultiBeamAddPoints(
     float  length;
     int    i;
 
-    if (ptctr > MAX_SUBPOINTS) {
+    if (addstartpoint && !AppendSubpoint(start)) {
         return;
-    }
-
-    if (addstartpoint) {
-        subpoints[ptctr++] = start;
     }
 
     delta  = Vector(end) - Vector(start);
@@ -412,18 +393,16 @@ void CG_MultiBeamAddPoints(
     for (i = 1; i < numsegments; i++) {
         Vector newpt;
 
-        if (ptctr > MAX_SUBPOINTS) {
-            return;
-        }
-
         randdir = Vector(crandom(), crandom(), crandom());
 
         newpt = Vector(start) + dir * i * length;
         newpt += minoffset * randdir + maxoffset * randdir;
 
-        subpoints[ptctr++] = newpt;
+        if (!AppendSubpoint(newpt)) {
+            return;
+        }
     }
-    subpoints[ptctr++] = end;
+    AppendSubpoint(end);
 }
 
 void CG_MultiBeamEnd(
@@ -474,7 +453,7 @@ void CG_MultiBeamEnd(
     }
 
     if (flags & BEAM_PERSIST_EFFECT) {
-        CG_AddBeamsFromList(owner, beamshader);
+        CG_AddBeamsFromList(FindBeamList(owner), beamshader);
     }
 }
 
@@ -523,30 +502,24 @@ static void CG_MultiBeamSubdivide(centity_t *cent)
     pt3 = current->lerpOrigin;
 
     // First point into the subdivided points
-    subpoints[ptctr++] = pt1;
+    AppendSubpoint(pt1);
 
     while (1) {
         // Do the subdivide
         CG_Subdivide(pt1, pt2, pt3, out1, out2, out3);
         CG_Subdivide(pt1, out1, out2, out4, out5, out6);
 
-        if ((ptctr + 4) > MAX_SUBPOINTS) {
+        if (!AppendSubpoint(out4) || !AppendSubpoint(out5) || !AppendSubpoint(out6) || !AppendSubpoint(out2)) {
             break;
         }
-
-        // Save the points
-        subpoints[ptctr++] = out4;
-        subpoints[ptctr++] = out5;
-        subpoints[ptctr++] = out6;
-        subpoints[ptctr++] = out2;
 
         // end condition
         if ((current->currentState.tag_num == ENTITYNUM_NONE) || (!current->currentValid)) {
             CG_Subdivide(out2, out3, pt3, out7, out8, out9);
-            subpoints[ptctr++] = out7;
-            subpoints[ptctr++] = out8;
-            subpoints[ptctr++] = out9;
-            subpoints[ptctr++] = pt3;
+            AppendSubpoint(out7);
+            AppendSubpoint(out8);
+            AppendSubpoint(out9);
+            AppendSubpoint(pt3);
             break;
         }
 
@@ -633,7 +606,7 @@ void CG_MultiBeam(centity_t *cent)
     }
 }
 
-void CG_BuildRendererBeam(
+static void CG_BuildRendererBeam(
     Vector start,
     Vector end,
     float  angleVar,
@@ -642,8 +615,7 @@ void CG_BuildRendererBeam(
     int    beamshader,
     float  scale,
     float  overlap,
-    int    owner,
-    float  life,
+    beamEnt_t *persistentOwner,
     int    flags,
     float  startalpha,
     float  alphastep,
@@ -654,19 +626,10 @@ void CG_BuildRendererBeam(
     int        i, ii, jj;
     polyVert_t points[4];
     float      length;
-    int        segnum  = 0;
-    int        beamnum = 0;
     float      alphafactor;
     int        picW;
 
-    // Create or increment the number of beams for this owner and check to
-    // see if we should add a new beam
-    if (flags & BEAM_PERSIST_EFFECT) {
-        beamnum = CreateNewBeamEntity(owner, life);
-        if (beamnum < 0) {
-            return;
-        }
-    }
+    beamList_t *beam = persistentOwner ? StartPersistentBeam(persistentOwner, renderfx) : NULL;
 
     // For debugging texture coords
     //beamshader = cgi.R_RegisterShader( "<default>" );
@@ -763,9 +726,9 @@ void CG_BuildRendererBeam(
             }
         }
 
-        if (flags & BEAM_PERSIST_EFFECT) {
+        if (beam) {
             // Save the segment for backup for drawing faded out
-            AddBeamSegmentToList(owner, points, beamnum, segnum++, renderfx);
+            AddBeamSegmentToList(beam, points);
         } else {
             // Add it to the ref
             cgi.R_AddPolyToScene(beamshader, 4, points, renderfx);
@@ -783,7 +746,7 @@ void CG_BuildRendererBeam(
     }
 }
 
-void CG_BuildRendererBeam_Fast(
+static void CG_BuildRendererBeam_Fast(
     Vector start,
     Vector end,
     float  angleVar,
@@ -792,9 +755,7 @@ void CG_BuildRendererBeam_Fast(
     int    beamshader,
     float  scale,
     float  overlap,
-    int    owner,
-    float  life,
-    int    flags,
+    beamEnt_t *persistentOwner,
     float  startalpha,
     float  alphastep,
     int    renderfx
@@ -802,17 +763,9 @@ void CG_BuildRendererBeam_Fast(
 {
     int        ii, jj;
     polyVert_t points[4];
-    int        beamnum;
     float      alphafactor;
 
-    // Create or increment the number of beams for this owner and check to
-    // see if we should add a new beam
-    if (flags & BEAM_PERSIST_EFFECT) {
-        beamnum = CreateNewBeamEntity(owner, life);
-        if (beamnum < 0) {
-            return;
-        }
-    }
+    beamList_t *beam = persistentOwner ? StartPersistentBeam(persistentOwner, renderfx) : NULL;
 
     VectorMA(end, scale, cg.refdef.viewaxis[1], points[0].xyz);
     VectorMA(start, scale, cg.refdef.viewaxis[1], points[1].xyz);
@@ -843,8 +796,8 @@ void CG_BuildRendererBeam_Fast(
         }
     }
 
-    if (flags & BEAM_PERSIST_EFFECT) {
-        AddBeamSegmentToList(owner, points, beamnum, 0, renderfx);
+    if (beam) {
+        AddBeamSegmentToList(beam, points);
     } else {
         cgi.R_AddPolyToScene(beamshader, 4, points, renderfx);
     }
@@ -1030,12 +983,12 @@ void CG_AddBeams(void)
         }
 
         if (!b->active) {
-            CG_AddBeamsFromList(b->entity, b->beamshader);
+            CG_AddBeamsFromList(FindBeamList(b->entity), b->beamshader);
             continue;
         }
 
         if ((b->flags & BEAM_PERSIST_EFFECT) && (b->update_time > cg.time)) {
-            CG_AddBeamsFromList(b->entity, b->beamshader);
+            CG_AddBeamsFromList(FindBeamList(b->entity), b->beamshader);
             continue;
         }
 
@@ -1057,6 +1010,7 @@ void CG_AddBeams(void)
             AngleVectors(angles, forward, left, up);
             CG_CreateModelBeam(b, b->start, delta, length, forward, left, up);
         } else {
+            beamEnt_t *persistentOwner = (b->flags & BEAM_PERSIST_EFFECT) ? GetOrCreateBeamList(b->entity, b->life) : NULL;
             // Do a sphere effect
             if (b->flags & BEAM_SPHERE_EFFECT) {
                 int k;
@@ -1081,8 +1035,7 @@ void CG_AddBeams(void)
                         b->beamshader,
                         b->scale,
                         b->overlap,
-                        b->entity,
-                        b->life,
+                        persistentOwner,
                         b->flags,
                         b->alpha,
                         b->alphastep,
@@ -1110,8 +1063,7 @@ void CG_AddBeams(void)
                     b->beamshader,
                     b->scale,
                     b->overlap,
-                    b->entity,
-                    b->life,
+                    persistentOwner,
                     b->flags,
                     b->alpha,
                     b->alphastep,
@@ -1137,9 +1089,7 @@ void CG_AddBeams(void)
                     b->beamshader,
                     b->scale,
                     b->overlap,
-                    b->entity,
-                    b->life,
-                    b->flags,
+                    persistentOwner,
                     b->alpha,
                     b->alphastep,
                     b->renderfx
@@ -1155,16 +1105,15 @@ void CG_AddBeams(void)
                     b->beamshader,
                     b->scale,
                     b->overlap,
-                    b->entity,
-                    b->life,
+                    persistentOwner,
                     b->flags,
                     b->alpha,
                     b->alphastep,
                     b->renderfx
                 );
             }
-            if (b->flags & BEAM_PERSIST_EFFECT) {
-                CG_AddBeamsFromList(b->entity, b->beamshader);
+            if (persistentOwner) {
+                CG_AddBeamsFromList(persistentOwner, b->beamshader);
             }
         }
     }

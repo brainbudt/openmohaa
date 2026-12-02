@@ -99,6 +99,7 @@ CLASS_DECLARATION(UIWidget, UISlider, NULL) {
     {&W_LeftMouseDown,             &UISlider::Pressed                },
     {&W_LeftMouseDragged,          &UISlider::MouseDragged           },
     {&W_LeftMouseUp,               &UISlider::Released               },
+    {&W_MouseCanceled,             &UISlider::Released               },
     {&W_MouseExited,               &UISlider::MouseExited            },
     {&W_MouseEntered,              &UISlider::MouseEntered           },
     {&EV_AutoIncrement,            &UISlider::AutoIncrement          },
@@ -298,10 +299,8 @@ void UISlider::UpdateData(void)
             Q_snprintf(text, 32, "%.3f", m_value);
         }
 
-        m_command.append(' ');
-        m_command.append(text);
-        m_command.append('\n');
-        Cbuf_AddText(m_command);
+        const str command = m_command + " " + text + "\n";
+        Cbuf_AddText(command.c_str());
     }
 }
 

@@ -53,6 +53,8 @@ R_ToggleSmpFrame
 */
 void R_InitNextFrame( void ) {
 	backEndData->commands.used = 0;
+	// All queued views have finished reading their bone and morph ranges.
+	TIKI_Reset_Caches();
 
 	r_firstSceneDrawSurf = 0;
 	r_firstSceneSpriteSurf = 0;
@@ -463,7 +465,6 @@ void RE_RenderScene( const refdef_t *fd ) {
 	}
 
 	R_VisDebug();
-	TIKI_Reset_Caches();
 
 	backEnd.in2D = qfalse;
 	tr.refdef.x = fd->x;

@@ -30,6 +30,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../corepp/tiki.h"
 #include "cg_archive.h"
 #include "memarchiver.h"
+#include <climits>
+#include <cmath>
 
 refEntity_t *current_entity        = NULL;
 int          current_entity_number = -1;
@@ -1394,6 +1396,16 @@ void ClientGameCommandManager::ProcessPendingEventsForEntity()
     int                    t;
 
     t     = cg.time;
+#ifdef USE_RUST_CORE
+    if (pendingEffects) {
+        while ((event = (EffectsEventQueueNode *)mohaa_sim_effects_pop(pendingEffects, current_entity_number, t))) {
+            LL_Remove(event, next, prev);
+            ProcessEvent(event->event);
+            delete event;
+        }
+        return;
+    }
+#endif
     event = EffectsEventQueue.next;
     while (event != &EffectsEventQueue && event->inttime <= t) {
         if (event->GetEntityNum() == current_entity_number) {
@@ -1440,12 +1452,7 @@ qboolean ClientGameCommandManager::PostEventForEntity(Event *ev, float fWait)
         return qfalse;
     }
 
-    event   = EffectsEventQueue.next;
     inttime = EVENT_msec + (fWait * 1000.0f + 0.5f);
-
-    while (event != &EffectsEventQueue && inttime >= event->inttime) {
-        event = event->next;
-    }
 
     if (m_fEventWait != 0.0) {
         if (!str::icmp(ev->getName(), ")")) {
@@ -1454,6 +1461,17 @@ qboolean ClientGameCommandManager::PostEventForEntity(Event *ev, float fWait)
     }
 
     node = new EffectsEventQueueNode(ev, inttime, 0, current_entity_number);
+#ifdef USE_RUST_CORE
+    if (pendingEffects) {
+        event = (EffectsEventQueueNode *)mohaa_sim_effects_post(
+            pendingEffects, current_entity_number, inttime, (uintptr_t)node);
+        if (!event) event = &EffectsEventQueue;
+    } else
+#endif
+    {
+        event = EffectsEventQueue.next;
+        while (event != &EffectsEventQueue && inttime >= event->inttime) event = event->next;
+    }
     LL_Add(event, node, next, prev);
 
     return qtrue;
@@ -2588,7 +2606,9 @@ void ClientGameCommandManager::SetSpawnRate(Event *ev)
         return;
     }
 
-    m_spawnthing->spawnRate = (1.0f / ev->GetFloat(1)) * 1000;
+    const float rate = ev->GetFloat(1);
+    const float interval = rate > 0 && std::isfinite(rate) ? 1000.0f / rate : 0.0f;
+    m_spawnthing->spawnRate = interval > 0 && std::isfinite(interval) ? interval : 0.0f;
 }
 
 //=============
@@ -3102,6 +3122,9 @@ spawnthing_t *ClientGameCommandManager::InitializeSpawnthing(spawnthing_t *sp)
     sp->cgd.lightType          = 0;
     sp->cgd.collisionmask      = MASK_AUTOCALCLIFE;
     sp->cgd.parent             = -1;
+#ifdef USE_RUST_CORE
+    if (sp != &m_localemitter) indexedEmitterCount = -1;
+#endif
     sp->cgd.tiki               = nullptr;
     sp->cgd.lightstyle         = -1;
     sp->cgd.physicsRate        = cg_effect_physicsrate->integer;
@@ -3185,6 +3208,9 @@ spawnthing_t *ClientGameCommandManager::CreateNewEmitter(str name)
     st->emittername = name;
 
     // Store it in the container
+#ifdef USE_RUST_CORE
+    indexedEmitterCount = -1;
+#endif
     m_emitters.AddObject(st);
 
     return st;
@@ -3324,6 +3350,9 @@ void ClientGameCommandManager::BeginTagEmitter(Event *ev)
         );
     }
 
+#ifdef USE_RUST_CORE
+    indexedEmitterCount = -1;
+#endif
     m_spawnthing->cgd.tiki = current_tiki;
 }
 
@@ -3369,6 +3398,9 @@ void ClientGameCommandManager::BeginTagBeamEmitter(Event *ev)
         }
     }
 
+#ifdef USE_RUST_CORE
+    indexedEmitterCount = -1;
+#endif
     m_spawnthing->cgd.tiki = current_tiki;
 }
 
@@ -3407,6 +3439,9 @@ void ClientGameCommandManager::BeginOriginEmitter(Event *ev)
         );
     }
 
+#ifdef USE_RUST_CORE
+    indexedEmitterCount = -1;
+#endif
     m_spawnthing->cgd.tiki = current_tiki;
 }
 
@@ -3444,6 +3479,9 @@ void ClientGameCommandManager::BeginOriginBeamEmitter(Event *ev)
         );
     }
 
+#ifdef USE_RUST_CORE
+    indexedEmitterCount = -1;
+#endif
     m_spawnthing->cgd.tiki = current_tiki;
     m_spawnthing->cgd.flags |= T_BEAMTHING;
 }
@@ -3513,6 +3551,9 @@ void ClientGameCommandManager::BeginTagSpawnLinked(Event *ev)
     m_spawnthing           = CreateNewEmitter();
     m_spawnthing->tagnum   = tagnum;
     m_spawnthing->entnum   = current_entity->entityNumber;
+#ifdef USE_RUST_CORE
+    indexedEmitterCount = -1;
+#endif
     m_spawnthing->cgd.tiki = current_tiki;
     m_spawnthing->cgd.flags |= T_WAVE;
     m_spawnthing->cgd.origin = current_entity->origin;
@@ -3781,7 +3822,12 @@ void ClientGameCommandManager::EndOriginBeamSpawn(void)
 //=============
 // InitializeEmitters
 //=============
-void ClientGameCommandManager::InitializeEmitters(void) {}
+void ClientGameCommandManager::InitializeEmitters(void)
+{
+#ifdef USE_RUST_CORE
+    indexedEmitterCount = -1;
+#endif
+}
 
 //===============
 // EmitterOn
@@ -4838,6 +4884,61 @@ void ClientGameCommandManager::UpdateBeam(dtiki_t *tiki, int entity_number, spaw
 //===============
 // UpdateEmitter
 //===============
+#ifdef USE_RUST_CORE
+ClientGameCommandManager::~ClientGameCommandManager()
+{
+    if (modelSlots) mohaa_sim_emitters_free(modelSlots);
+    if (pendingEffects) mohaa_sim_effects_free(pendingEffects);
+}
+
+int ClientGameCommandManager::NextEmitter(dtiki_t *model, int after)
+{
+    if (!modelSlots) {
+        for (int i = after + 1; i <= m_emitters.NumObjects(); ++i)
+            if (m_emitters.ObjectAt(i)->cgd.tiki == model) return i;
+        return 0;
+    }
+    // FreeTempModel/FreeSpawnthing remove slots and shift the remaining entries.
+    if (indexedEmitterCount != m_emitters.NumObjects()) {
+        mohaa_sim_emitters_clear(modelSlots);
+        indexedEmitterCount = m_emitters.NumObjects();
+        for (int i = 1; i <= indexedEmitterCount; ++i)
+            mohaa_sim_emitters_register(modelSlots, (uintptr_t)m_emitters.ObjectAt(i)->cgd.tiki, i);
+    }
+    return mohaa_sim_emitters_next(modelSlots, (uintptr_t)model, after);
+}
+
+bool ClientGameCommandManager::HasEntityWork(dtiki_t *model, int entnum)
+{
+    if (!pendingEffects || NextEmitter(model, 0) || mohaa_sim_effects_due(pendingEffects, entnum, cg.time)) return true;
+    m_spawnthing = NULL; // UpdateEmitter clears the current emitter even for an empty match.
+    return false;
+}
+
+extern "C" qboolean CG_HasEntityEmitterWork(dtiki_t *model, int entnum)
+{
+    return commandManager.HasEntityWork(model, entnum);
+}
+#endif
+
+// Keep the newest emissions after a hitch and carry the fractional interval into the next update.
+static int DueEmitterIntervals(double elapsed, double interval, double& window)
+{
+    const int maxEmissions = 64;
+    if (!(interval > 0) || !std::isfinite(interval) || elapsed < interval) {
+        return 0;
+    }
+
+    const double count = elapsed / interval;
+    if (count >= maxEmissions + 1) {
+        window = maxEmissions * interval + std::fmod(elapsed, interval);
+        return maxEmissions;
+    }
+
+    window = elapsed;
+    return static_cast<int>(count);
+}
+
 void ClientGameCommandManager::UpdateEmitter(
     dtiki_t *tiki, vec3_t axis[3], int entity_number, int parent_number, Vector entity_origin
 )
@@ -4845,7 +4946,6 @@ void ClientGameCommandManager::UpdateEmitter(
     int            parent, lastparent, i;
     emittertime_t *et = NULL;
     centity_t     *pc;
-    int            count = 0;
     float          scale = 1.0f;
     int            entnum;
 
@@ -4857,6 +4957,10 @@ void ClientGameCommandManager::UpdateEmitter(
     }
 
     // Find the emitter associated with this model
+#ifdef USE_RUST_CORE
+    for (i = NextEmitter(tiki, 0); i; i = NextEmitter(tiki, i)) {
+        m_spawnthing = m_emitters.ObjectAt(i);
+#else
     for (i = 1; i <= m_emitters.NumObjects(); i++) {
         m_spawnthing = m_emitters.ObjectAt(i);
 
@@ -4864,6 +4968,7 @@ void ClientGameCommandManager::UpdateEmitter(
             continue;
         }
 
+#endif
         et = m_spawnthing->GetEmitTime(entity_number);
 
         if (!et->active) {
@@ -4965,59 +5070,36 @@ void ClientGameCommandManager::UpdateEmitter(
         Vector save_origin = m_spawnthing->cgd.origin;
         Vector delta       = m_spawnthing->cgd.origin - et->oldorigin;
 
-        if (m_spawnthing->spawnRate < 0) {
-            warning("ClientGameCommandManager::UpdateEmitter", "Invalid spawnrate (negative)");
-            continue;
-        }
-
+        int count = 0;
         if (paused->integer) {
             et->last_emit_time = 0;
-        } else if ((et->last_emit_time > 0) && (m_spawnthing->spawnRate)) {
-            int   dtime = cg.time - et->last_emit_time;
-            float lerp, lerpfrac;
-
-            if (et->last_emit_time > cg.time) {
-                et->last_emit_time = cg.time;
-            }
-
-            count = dtime * cg_effectdetail->value / m_spawnthing->spawnRate;
-            et->last_emit_time += count * m_spawnthing->spawnRate;
-
-            // This is kind of a nasty bit of code.  If the count is 1, just
-            // spawn a single tempmodel, if it's greater than 1, then spawn the
-            // number of tempmodels over a period of time, and adjust their
-            // create times accordingly.  Also lerp the origins so they appear
-            // where they are supposed to.  This helps smoothing out low frame
-            // rate situations where this is only get called a few times a
-            // second, but the spawn rate is high, and it will look a lot
-            // smoother.
+        } else if (et->last_emit_time != 0 && et->last_emit_time <= cg.time
+                   && m_spawnthing->spawnRate > 0 && cg_effectdetail->value > 0) {
+            const double elapsed = std::fmin(double(cg.time) - et->last_emit_time, double(INT_MAX));
+            const double interval = double(m_spawnthing->spawnRate) / cg_effectdetail->value;
+            double window;
+            count = DueEmitterIntervals(elapsed, interval, window);
             if (!count) {
                 continue;
-            } else if (count == 1) {
-                SpawnEffect(1, 0);
-                et->last_emit_time = cg.time;
-            } else {
-                lerpfrac = 1.0f / (float)count;
+            }
 
-                lerp = 0;
-                while (dtime > (m_spawnthing->spawnRate * (1.0f / cg_effectdetail->value))) {
-                    et->last_emit_time = cg.time;
-
-                    dtime -= m_spawnthing->spawnRate * (1.0f / cg_effectdetail->value);
-
-                    if (et->lerp_emitter) {
-                        m_spawnthing->cgd.origin = et->oldorigin + (delta * lerp);
-                    }
-
-                    SpawnEffect(1, dtime);
-
-                    et = m_spawnthing->GetEmitTime(entity_number);
-                    if (!et) {
-                        break;
-                    }
-
-                    lerp += lerpfrac;
+            for (int n = 0; n < count; ++n) {
+                if (count > 1 && et->lerp_emitter) {
+                    // Discard the corresponding part of the movement path when catch-up is capped.
+                    const double fraction = 1.0 - (window / elapsed) * (1.0 - double(n) / count);
+                    m_spawnthing->cgd.origin = et->oldorigin + delta * float(fraction);
                 }
+                const int age = static_cast<int>(window - (n + 1) * interval);
+                et->last_emit_time = cg.time - age;
+                SpawnEffect(1, age);
+
+                et = m_spawnthing ? m_spawnthing->GetEmitTime(entity_number) : NULL;
+                if (!et) {
+                    break;
+                }
+            }
+            if (!et) {
+                continue;
             }
         } else {
             et->last_emit_time = cg.time;
@@ -5731,13 +5813,12 @@ bool EmitterLoader::Load(Script& script)
 void CG_Emitter(centity_t *cent)
 {
     spawnthing_t  *emitter;
-    float          dtime;
     emittertime_t *et;
     vec3_t         mins, maxs;
 
     emitter = commandManager.GetEmitterByName(CG_ConfigString(CS_IMAGES + cent->currentState.tag_num));
 
-    if (emitter) {
+    if (emitter && emitter->spawnRate > 0 && std::isfinite(emitter->spawnRate)) {
         vec3_t axis[3];
         cgi.R_ModelBounds(cgs.inlineDrawModel[cent->currentState.modelindex], mins, maxs);
 
@@ -5754,13 +5835,20 @@ void CG_Emitter(centity_t *cent)
         // Update the emitter time and spawn the tempmodels
         et = emitter->GetEmitTime(cent->currentState.number);
 
-        if (et->last_emit_time > 0) {
-            dtime = cg.time - et->last_emit_time;
-            while (dtime > emitter->spawnRate) {
-                dtime -= emitter->spawnRate;
-                commandManager.SpawnEffect(1, emitter);
-                et->last_emit_time = cg.time;
-            }
+        if (et->last_emit_time == 0 || et->last_emit_time > cg.time) {
+            et->last_emit_time = cg.time;
+            return;
+        }
+
+        const double elapsed = std::fmin(double(cg.time) - et->last_emit_time, double(INT_MAX));
+        const double interval = emitter->spawnRate;
+        double window;
+        const int count = DueEmitterIntervals(elapsed, interval, window);
+        for (int n = 0; n < count; ++n) {
+            const int age = static_cast<int>(window - (n + 1) * interval);
+            et->last_emit_time = cg.time - age;
+            commandManager.SpawnEffect(1, emitter);
+            et = emitter->GetEmitTime(cent->currentState.number);
         }
     }
 }
@@ -6073,6 +6161,9 @@ void ClientGameCommandManager::ArchiveToMemory(MemArchiver& archiver)
     int           num;
     int           i;
 
+#ifdef USE_RUST_CORE
+    if (archiver.IsReading()) indexedEmitterCount = -1;
+#endif
     m_localemitter.ArchiveToMemory(archiver);
 
     if (archiver.IsReading()) {
@@ -6244,6 +6335,9 @@ void emitterthing_t::ArchiveToMemory(MemArchiver& archiver)
     enttracker_t::ArchiveToMemory(archiver);
 
     if (archiver.IsReading()) {
+#ifdef USE_RUST_CORE
+        timingSlots.Reset();
+#endif
         emittertime_t et;
 
         archiver.ArchiveInteger(&num);
@@ -6410,10 +6504,26 @@ void ClientGameCommandManager::ResetPendingEvents()
     }
 
     LL_Reset(&EffectsEventQueue, next, prev);
+#ifdef USE_RUST_CORE
+    if (pendingEffects) {
+        mohaa_sim_effects_free(pendingEffects);
+        pendingEffects = mohaa_sim_effects_new();
+    }
+#endif
 }
 
 void ClientGameCommandManager::RemovePendingEventsForEntity(int number)
 {
+#ifdef USE_RUST_CORE
+    if (pendingEffects) {
+        while (auto *event = (EffectsEventQueueNode *)mohaa_sim_effects_pop(pendingEffects, number, INT32_MAX)) {
+            LL_Remove(event, next, prev);
+            delete event->event;
+            delete event;
+        }
+        return;
+    }
+#endif
     EffectsEventQueueNode *event, *tmp;
 
     event = EffectsEventQueue.next;

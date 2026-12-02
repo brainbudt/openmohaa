@@ -61,6 +61,7 @@ Event EV_UICheckBox_SetUncheckedShader
 CLASS_DECLARATION(UIWidget, UICheckBox, NULL) {
     {&W_LeftMouseDown,                   &UICheckBox::Pressed            },
     {&W_LeftMouseUp,                     &UICheckBox::Released           },
+    {&W_MouseCanceled,                   &UICheckBox::MouseExited        },
     {&W_MouseEntered,                    &UICheckBox::MouseEntered       },
     {&W_MouseExited,                     &UICheckBox::MouseExited        },
     {&EV_UICheckBox_SetCheckedCommand,   &UICheckBox::SetCheckedCommand  },
@@ -77,6 +78,7 @@ UICheckBox::UICheckBox()
     m_check_width        = 14.0;
     m_indent             = 8.0;
     m_depressed          = qfalse;
+    m_checked            = qfalse;
     m_checked_material   = NULL;
     m_unchecked_material = NULL;
 }
@@ -109,12 +111,20 @@ void UICheckBox::Draw()
     return DrawTitle(titleX, titleY);
 }
 
+qboolean UICheckBox::KeyEvent(int key, unsigned int time)
+{
+    if (key != K_ENTER && key != K_KP_ENTER) {
+        return qfalse;
+    }
+    Toggle();
+    return qtrue;
+}
+
 void UICheckBox::CharEvent(int ch)
 {
     // Support ticking checkboxes with spacebar
     if (ch == ' ') {
-        m_checked = !m_checked;
-        UpdateCvar();
+        Toggle();
     }
 }
 
@@ -125,6 +135,12 @@ void UICheckBox::Pressed(Event *ev)
 
 void UICheckBox::Released(Event *ev)
 {
+    m_depressed = qfalse;
+    Toggle();
+}
+
+void UICheckBox::Toggle()
+{
     m_checked = !m_checked;
 
     // Handle additional commands:
@@ -132,10 +148,11 @@ void UICheckBox::Released(Event *ev)
     // or that set a cvar with a non-bool value.
     // e.g.: the Invert Mouse checkbox originally flips cvar m_invert_pitch,
     // but also does ("set m_pitch -0.022" : "set m_pitch 0.022") commands using this
-    str command = m_checked ? m_checked_command : m_unchecked_command;
-    Cbuf_AddText(command.c_str());
+    const str& command = m_checked ? m_checked_command : m_unchecked_command;
+    if (command.length()) {
+        Cbuf_AddText(command + "\n");
+    }
 
-    m_depressed = qfalse;
     UpdateCvar();
 }
 
@@ -148,8 +165,8 @@ void UICheckBox::UpdateCvar()
     if (m_command.length()) // always seems to be NULL, could be remnant code
     {
         const char *text_to_append = m_checked ? " 1\n" : " 0\n";
-        m_command.append(text_to_append);
-        Cbuf_AddText(m_command.c_str());
+        const str command = m_command + text_to_append;
+        Cbuf_AddText(command.c_str());
     }
 
     if (m_commandhandler) // always seems to be NULL, could be remnant code

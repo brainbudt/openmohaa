@@ -1631,6 +1631,7 @@ CLASS_DECLARATION(Animate, ThrobbingBox_Explosive, "ThrobbingBox_Explosive") {
     {&EV_DoExplosion,        &ThrobbingBox_Explosive::DoExplosion         },
     {&EV_SetTriggered,       &ThrobbingBox_Explosive::SetTriggered        },
     {&EV_SetExplosionEffect, &ThrobbingBox_Explosive::SetExplosionEffect  },
+    {&EV_SetExplosionOffset, &ThrobbingBox_Explosive::SetExplosionOffset  },
     {NULL,                   NULL                                         }
 };
 
@@ -1697,7 +1698,8 @@ void ThrobbingBox_Explosive::DoExplosion(Event *ev)
         spawned->setSolidType(SOLID_NOT);
     }
 
-    RadiusDamage(origin + Vector(0, 0, 128), this, this, m_fExplosionDamage, this, MOD_EXPLOSION, m_fRadius);
+    const Vector damageOffset = (m_vOffset != vec_zero) ? m_vOffset : Vector(0, 0, 128);
+    RadiusDamage(origin + damageOffset, this, this, m_fExplosionDamage, this, MOD_EXPLOSION, m_fRadius);
 
     Sound(m_sSound, CHAN_BODY);
 

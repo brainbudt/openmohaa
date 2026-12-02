@@ -21,6 +21,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
 #include "server.h"
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_sim.h"
+#include "../qcommon/cm_local.h"
+#endif
 #include "../qcommon/bg_compat.h"
 
 #define	CULL_IN		0		// completely unclipped
@@ -246,24 +250,28 @@ SV_UpdateServerCommandsToClient
 (re)send all server commands the client hasn't acknowledged yet
 ==================
 */
-void SV_UpdateServerCommandsToClient( client_t *client, msg_t *msg ) {
+int SV_UpdateServerCommandsToClient( client_t *client, msg_t *msg ) {
 	int		i;
-	size_t  cmdLen = 0;
+	int lastWritten = client->reliableAcknowledge;
+	size_t cmdLen = 0;
 
 	// write any unacknowledged serverCommands
 	for ( i = client->reliableAcknowledge + 1 ; i <= client->reliableSequence ; i++ ) {
 		MSG_WriteSVC( msg, svc_serverCommand );
 		MSG_WriteLong( msg, i );
-		MSG_WriteScrambledString( msg, client->reliableCommands[ i & (MAX_RELIABLE_COMMANDS-1) ] );
+		MSG_WriteScrambledString( msg, client->reliableCommands[ SV_RELIABLE_SLOT(i) ] );
 
-        // Added in OPM
-        //  Defer commands if it would saturate the whole message buffer
-		cmdLen += strlen(client->reliableCommands[ i & (MAX_RELIABLE_COMMANDS-1) ]) + 1;
+		if (msg->overflowed)
+			break;
+		lastWritten = i;
+
+		// Defer commands if it would saturate the whole message buffer
+		cmdLen += strlen(client->reliableCommands[ SV_RELIABLE_SLOT(i) ]) + 1;
 		if (cmdLen > msg->maxsize / 2) {
 			break;
 		}
 	}
-	client->reliableSent = client->reliableSequence;
+	return lastWritten;
 }
 
 /*
@@ -592,20 +600,39 @@ int EntityDistCheck(const vec3_t origin, const vec3_t forward, const gentity_t* 
 SV_AddEntitiesVisibleFromPoint
 ===============
 */
-static void SV_AddEntitiesVisibleFromPoint(const vec3_t origin, clientSnapshot_t* frame, snapshotEntityNumbers_t* eNums, svEntity_t* portalEnt, qboolean portalsky, client_t* client, const vec3_t angles ) {
-	int		e, i;
+typedef struct {
+	int count; // -1 until the first client needs visibility
+	int numbers[MAX_GENTITIES];
+} snapshotCandidates_t;
+
+static void SV_CollectSnapshotCandidates(snapshotCandidates_t *list) {
+	if (sv.num_entities < 0 || sv.num_entities > MAX_GENTITIES)
+		Com_Error(ERR_DROP, "Invalid snapshot entity count %d", sv.num_entities);
+	list->count = 0;
+	for (int i = 0; i < sv.num_entities; ++i) {
+		gentity_t *ent = SV_GentityNum(i);
+		if (!ent->inuse)
+			continue;
+		ent->r.svFlags |= SVF_SENT;
+		if (ent->r.linked)
+			list->numbers[list->count++] = i;
+	}
+}
+
+static void SV_AddEntitiesVisibleFromPoint(const vec3_t origin, clientSnapshot_t* frame, snapshotEntityNumbers_t* eNums, svEntity_t* portalEnt, qboolean portalsky, client_t* client, const vec3_t angles, snapshotCandidates_t *list ) {
+	int		e;
 	gentity_t *ent;
 	gentity_t *parentEnt;
 	playerState_t *ps;
 	svEntity_t	*svEnt, *svCheckEnt;
-	int		l;
 	int		clientarea, clientcluster;
 	int		leafnum;
-	int		c_fullsend;
 	byte	*clientpvs;
-	byte	*bitvector;
+#ifndef USE_RUST_CORE
+	int i, l;
+	byte *bitvector;
+#endif
 	gentity_t* skyorigin = NULL;
-	int		num;
 	int		check = 0;
 	vec3_t	forward, right;
 
@@ -618,11 +645,6 @@ static void SV_AddEntitiesVisibleFromPoint(const vec3_t origin, clientSnapshot_t
 
 	ps = SV_GameClientNum(client - svs.clients);
 
-	num = 1;
-	if (sv_drawentities->integer) {
-		num = sv.num_entities;
-	}
-
 	leafnum = CM_PointLeafnum (origin);
 	clientarea = CM_LeafArea (leafnum);
 	clientcluster = CM_LeafCluster (leafnum);
@@ -631,26 +653,16 @@ static void SV_AddEntitiesVisibleFromPoint(const vec3_t origin, clientSnapshot_t
 	frame->areabytes = CM_WriteAreaBits( frame->areabits, clientarea );
 
 	clientpvs = CM_ClusterPVS (clientcluster);
+#ifdef USE_RUST_CORE
+    const size_t pvsBytes = cm.clusterBytes > 0 ? (size_t)cm.clusterBytes : 0;
+#endif
 
 	AngleVectors(angles, forward, right, NULL);
 
-	c_fullsend = 0;
-
-	for ( e = 0 ; e < sv.num_entities ; e++ ) {
-		ent = SV_GentityNum(e);
-
-		// never send unused entities
-		if (!ent->inuse) {
-			continue;
-		}
-
-		// mark the entity as sent
-		ent->r.svFlags |= SVF_SENT;
-
-		// never send entities that aren't linked in
-		if ( !ent->r.linked ) {
-			continue;
-		}
+	if (list->count < 0)
+		SV_CollectSnapshotCandidates(list);
+	for (e = 0; e < list->count; ++e) {
+		ent = SV_GentityNum(list->numbers[e]);
 		// entities can be flagged to explicitly not be sent to the client
 		if ( ent->r.svFlags & SVF_NOCLIENT ) {
 			continue;
@@ -762,10 +774,16 @@ static void SV_AddEntitiesVisibleFromPoint(const vec3_t origin, clientSnapshot_t
 		}
 
 		// check individual leafs
-		if( !svEnt->numClusters ) {
+		if( !svCheckEnt->numClusters ) {
 			continue;
 		}
 
+#ifdef USE_RUST_CORE
+        if (!mohaa_sim_visible(clientpvs, pvsBytes, svCheckEnt->clusternums,
+                               svCheckEnt->numClusters, svCheckEnt->lastCluster)) {
+            continue;
+        }
+#else
 		bitvector = clientpvs;
 
 		l = 0;
@@ -785,13 +803,15 @@ static void SV_AddEntitiesVisibleFromPoint(const vec3_t origin, clientSnapshot_t
 						break;
 					}
 				}
-				if ( l == svCheckEnt->lastCluster ) {
+				if ( l > svCheckEnt->lastCluster ) {
 					continue;	// not visible
 				}
 			} else {
 				continue;
 			}
 		}
+
+#endif
 
 		if (svEnt->snapshotCounter == sv.snapshotCounter) {
 			ent->s.renderfx &= ~(RF_WRAP_FRAMES | RF_SHADOW_PLANE);
@@ -811,12 +831,12 @@ static void SV_AddEntitiesVisibleFromPoint(const vec3_t origin, clientSnapshot_t
 
 		// if its a portal entity, add everything visible from its camera position
 		if ( ent->r.svFlags & SVF_PORTAL && svEnt != portalEnt ) {
-			SV_AddEntitiesVisibleFromPoint( ent->s.origin2, frame, eNums, svEnt, qfalse, client, angles  );
+			SV_AddEntitiesVisibleFromPoint( ent->s.origin2, frame, eNums, svEnt, qfalse, client, angles, list);
 		}
 	}
 
 	if (!portalsky && skyorigin && !portalEnt) {
-		SV_AddEntitiesVisibleFromPoint(skyorigin->s.origin, frame, eNums, NULL, qtrue, client, angles);
+		SV_AddEntitiesVisibleFromPoint(skyorigin->s.origin, frame, eNums, NULL, qtrue, client, angles, list);
 	}
 }
 
@@ -1034,7 +1054,7 @@ currently doesn't.
 For viewing through other player's eyes, clent can be something other than client->gentity
 =============
 */
-static void SV_BuildClientSnapshot( client_t *client ) {
+static void SV_BuildClientSnapshot( client_t *client, snapshotCandidates_t *list ) {
 	vec3_t						org;
 	vec3_t						ang;
 	clientSnapshot_t			*frame;
@@ -1099,7 +1119,7 @@ static void SV_BuildClientSnapshot( client_t *client ) {
 
 	// add all the entities directly visible to the eye, which
 	// may include portal entities that merge other viewpoints
-	SV_AddEntitiesVisibleFromPoint( org, frame, &entityNumbers, NULL, qfalse, client, ang );
+	SV_AddEntitiesVisibleFromPoint( org, frame, &entityNumbers, NULL, qfalse, client, ang, list );
 
 	// if there were portals visible, there may be out of order entities
 	// in the list which will need to be resorted for the delta compression
@@ -1213,12 +1233,13 @@ Also called by SV_FinalMessage
 
 =======================
 */
-void SV_SendClientSnapshot( client_t *client ) {
+static void SV_SendSnapshot(client_t *client, snapshotCandidates_t *list) {
 	byte		msg_buf[MAX_MSGLEN];
 	msg_t		msg;
+	int lastWritten = client->reliableSent;
 
 	// build the snapshot
-	SV_BuildClientSnapshot( client );
+	SV_BuildClientSnapshot(client, list);
 
 	// bots need to have their snapshots build, but
 	// the query them directly without needing to be sent
@@ -1226,7 +1247,7 @@ void SV_SendClientSnapshot( client_t *client ) {
 		return;
 	}
 
-    MSG_Init(&msg, msg_buf, sizeof(msg_buf));
+    MSG_Init(&msg, msg_buf, sizeof(msg_buf) - 4);
     msg.allowoverflow = qtrue;
 
     // NOTE, MRE: all server->client messages now acknowledge
@@ -1235,7 +1256,7 @@ void SV_SendClientSnapshot( client_t *client ) {
 
 	if (g_gametype->integer <= GT_SINGLE_PLAYER || client->serverIdAcknowledge == sv.serverId || client->serverIdAcknowledge == sv.restartedServerId) {
 		// (re)send any reliable server commands
-		SV_UpdateServerCommandsToClient( client, &msg );
+		lastWritten = SV_UpdateServerCommandsToClient(client, &msg);
 
 		// send over all the relevant entityState_t
 		// and the playerState_t
@@ -1264,9 +1285,18 @@ void SV_SendClientSnapshot( client_t *client ) {
 	if ( msg.overflowed ) {
 		Com_Printf ("WARNING: msg overflowed for %s\n", client->name);
 		MSG_Clear (&msg);
+		lastWritten = client->reliableSent;
 	}
 
 	SV_SendMessageToClient( &msg, client );
+	if (!msg.overflowed && lastWritten > client->reliableSent)
+		client->reliableSent = lastWritten;
+}
+
+void SV_SendClientSnapshot(client_t *client) {
+	snapshotCandidates_t list;
+	list.count = -1;
+	SV_SendSnapshot(client, &list);
 }
 
 /*
@@ -1279,6 +1309,8 @@ void SV_SendClientMessages(void)
 	int				i;
 	int				rate;
 	client_t		*c;
+	snapshotCandidates_t list;
+	list.count = -1;
 
 	// send a message to each connected client
 	for(i=0; i < sv_maxclients->integer; i++)
@@ -1318,7 +1350,7 @@ void SV_SendClientMessages(void)
 		}
 
 		// generate and send a new message
-		SV_SendClientSnapshot(c);
+		SV_SendSnapshot(c, &list);
 		c->lastSnapshotTime = svs.time;
 		c->rateDelayed = qfalse;
     }

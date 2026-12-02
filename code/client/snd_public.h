@@ -155,7 +155,10 @@ void S_TriggeredMusic_Pause();
 void S_TriggeredMusic_Unpause();
 void S_TriggeredMusic_PlayIntroMusic();
 void S_StopMovieAudio();
-void S_SetupMovieAudio(const char* pszMovieName);
+qboolean S_SetupMovieAudio(const char* pszMovieName);
+qboolean S_MovieAudioActive(void);
+void S_QueueMoviePCM(int handle, int frames, int channels, const short *samples);
+void S_StopMoviePCM(int handle);
 int S_CurrentMoviePosition();
 
 const char* S_GetMusicFilename();

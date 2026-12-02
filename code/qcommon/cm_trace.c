@@ -20,6 +20,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 #include "cm_local.h"
+#ifdef USE_RUST_CORE
+#include "mohaa_rust.h"
+extern mohaa_cm_t *cm_rustMap;
+#endif
 
 // always use bbox vs. bbox collision and never capsule vs. bbox or vice versa
 //#define ALWAYS_BBOX_VS_BBOX
@@ -28,7 +32,6 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 //#define CAPSULE_DEBUG
 
-sphere_t sphere;
 
 /*
 ===============================================================================
@@ -172,22 +175,22 @@ void CM_TestBoxInBrush( traceWork_t *tw, cbrush_t *brush ) {
 		return;
 	}
 
-   if ( sphere.use ) {
+   if ( tw->sphere.use ) {
 		// the first six planes are the axial planes, so we only
 		// need to test the remainder
-		for ( i = 6 ; i < brush->numsides ; i++ ) {
+		for ( i = (tw->sphere.offset[0] || tw->sphere.offset[1]) ? 0 : 6 ; i < brush->numsides ; i++ ) {
 			side = brush->sides + i;
 			plane = side->plane;
 
 			// find the closest point on the capsule to the plane
-			t = DotProduct( plane->normal, sphere.offset );
+			t = DotProduct( plane->normal, tw->sphere.offset );
 			if( t < 0 )
 			{
 				t = -t;
 			}
 
 			// adjust the plane distance apropriately for radius
-			dist = t + plane->dist + sphere.radius;
+			dist = t + plane->dist + tw->sphere.radius;
 
 			d1 = DotProduct( tw->start, plane->normal ) - dist;
 			// if completely in front of face, no intersection
@@ -316,8 +319,8 @@ void CM_TestCapsuleInCapsule( traceWork_t *tw, clipHandle_t model ) {
 
 	CM_ModelBounds(model, mins, maxs);
 
-	VectorAdd(tw->start, sphere.offset, top);
-	VectorSubtract(tw->start, sphere.offset, bottom);
+	VectorAdd(tw->start, tw->sphere.offset, top);
+	VectorSubtract(tw->start, tw->sphere.offset, bottom);
 	for ( i = 0 ; i < 3 ; i++ ) {
 		offset[i] = ( mins[i] + maxs[i] ) * 0.5;
 		symetricSize[0][i] = mins[i] - offset[i];
@@ -328,7 +331,7 @@ void CM_TestCapsuleInCapsule( traceWork_t *tw, clipHandle_t model ) {
 	radius = ( halfwidth > halfheight ) ? halfheight : halfwidth;
 	offs = halfheight - radius;
 
-	r = Square(sphere.radius + radius);
+	r = Square(tw->sphere.radius + radius);
 	// check if any of the spheres overlap
 	VectorCopy(offset, p1);
 	p1[2] += offs;
@@ -394,9 +397,9 @@ void CM_TestBoundingBoxInCapsule( traceWork_t *tw, clipHandle_t model ) {
 	}
 
 	// replace the bounding box with the capsule
-	sphere.use = qtrue;
-	sphere.radius = ( size[1][0] > size[1][2] ) ? size[1][2]: size[1][0];
-	VectorSet( sphere.offset, 0, 0, size[1][2] - sphere.radius );
+	tw->sphere.use = qtrue;
+	tw->sphere.radius = ( size[1][0] > size[1][2] ) ? size[1][2]: size[1][0];
+	VectorSet( tw->sphere.offset, 0, 0, size[1][2] - tw->sphere.radius );
 
 	// replace the capsule with the bounding box
 	h = CM_TempBoxModel(tw->size[0], tw->size[1], qfalse);
@@ -417,8 +420,8 @@ void CM_PositionTest( traceWork_t *tw ) {
 	leafList_t	ll;
 
 	// identify the leafs we are touching
-	VectorAdd( tw->start, tw->size[0], ll.bounds[0] );
-	VectorAdd( tw->start, tw->size[1], ll.bounds[1] );
+	VectorCopy( tw->bounds[0], ll.bounds[0] );
+	VectorCopy( tw->bounds[1], ll.bounds[1] );
 
 	for (i=0 ; i<3 ; i++) {
 		ll.bounds[0][i] -= 1;
@@ -530,7 +533,7 @@ void CM_TraceThroughBrush( traceWork_t *tw, cbrush_t *brush ) {
 
 	leadside = NULL;
 	if( !( brush->contents & CONTENTS_FENCE ) || !tw->isPoint ) {
-		if( sphere.use ) {
+		if( tw->sphere.use ) {
 			//
 			// compare the trace against all planes of the brush
 			// find the latest time the trace crosses a plane towards the interior
@@ -541,14 +544,14 @@ void CM_TraceThroughBrush( traceWork_t *tw, cbrush_t *brush ) {
 				plane = side->plane;
 
 				// find the closest point on the capsule to the plane
-				t = DotProduct( plane->normal, sphere.offset );
+				t = DotProduct( plane->normal, tw->sphere.offset );
 				if( t < 0 )
 				{
 					t = -t;
 				}
 
 				// adjust the plane distance apropriately for radius
-				dist = t + plane->dist + sphere.radius;
+				dist = t + plane->dist + tw->sphere.radius;
 
 				d1 = DotProduct( tw->start, plane->normal ) - dist;
 				d2 = DotProduct( tw->end, plane->normal ) - dist;
@@ -1061,10 +1064,10 @@ void CM_TraceCapsuleThroughCapsule( traceWork_t *tw, clipHandle_t model ) {
 		return;
 	}
 	// top origin and bottom origin of each sphere at start and end of trace
-	VectorAdd(tw->start, sphere.offset, starttop);
-	VectorSubtract(tw->start, sphere.offset, startbottom);
-	VectorAdd(tw->end, sphere.offset, endtop);
-	VectorSubtract(tw->end, sphere.offset, endbottom);
+	VectorAdd(tw->start, tw->sphere.offset, starttop);
+	VectorSubtract(tw->start, tw->sphere.offset, startbottom);
+	VectorAdd(tw->end, tw->sphere.offset, endtop);
+	VectorSubtract(tw->end, tw->sphere.offset, endbottom);
 
 	// calculate top and bottom of the capsule spheres to collide with
 	for ( i = 0 ; i < 3 ; i++ ) {
@@ -1081,7 +1084,7 @@ void CM_TraceCapsuleThroughCapsule( traceWork_t *tw, clipHandle_t model ) {
 	VectorCopy(offset, bottom);
 	bottom[2] -= offs;
 	// expand radius of spheres
-	radius += sphere.radius;
+	radius += tw->sphere.radius;
 	// if there is horizontal movement
 	if ( tw->start[0] != tw->end[0] || tw->start[1] != tw->end[1] ) {
 		// height of the expanded cylinder is the height of both cylinders minus the radius of both spheres
@@ -1123,9 +1126,9 @@ void CM_TraceBoundingBoxThroughCapsule( traceWork_t *tw, clipHandle_t model ) {
 	}
 
 	// replace the bounding box with the capsule
-	sphere.use = qtrue;
-	sphere.radius = ( size[1][0] > size[1][2] ) ? size[1][2]: size[1][0];
-	VectorSet( sphere.offset, 0, 0, size[1][2] - sphere.radius );
+	tw->sphere.use = qtrue;
+	tw->sphere.radius = ( size[1][0] > size[1][2] ) ? size[1][2]: size[1][0];
+	VectorSet( tw->sphere.offset, 0, 0, size[1][2] - tw->sphere.radius );
 
 	// replace the capsule with the bounding box
 	h = CM_TempBoxModel(tw->size[0], tw->size[1], qfalse);
@@ -1184,8 +1187,12 @@ void CM_TraceThroughTree( traceWork_t *tw, int num, float p1f, float p2f, vec3_t
 		if ( tw->isPoint ) {
 			offset = 0;
 		} else {
-			// this is silly
+#ifdef USE_RUST_CORE
+			offset = mohaa_cm_plane_offset(cm_rustMap, num, tw->start, tw->end, tw->extents, tw->sphere.radius,
+				tw->sphere.use ? tw->sphere.offset : NULL);
+#else
 			offset = 2048;
+#endif
 		}
 	}
 
@@ -1257,9 +1264,24 @@ void CM_TraceThroughTree( traceWork_t *tw, int num, float p1f, float p2f, vec3_t
 CM_BoxTrace
 ==================
 */
-void CM_BoxTrace( trace_t *results, const vec3_t start, const vec3_t end,
+static void CM_SetTraceBounds(traceWork_t *tw) {
+	int i;
+	for (i = 0; i < 3; ++i) {
+		float lo = tw->size[0][i], hi = tw->size[1][i];
+		if (tw->sphere.use && (tw->sphere.offset[0] || tw->sphere.offset[1])) {
+			float radius = fabsf(tw->sphere.offset[i]) + tw->sphere.radius;
+			lo = fminf(lo, -radius);
+			hi = fmaxf(hi, radius);
+		}
+		tw->bounds[0][i] = fminf(tw->start[i], tw->end[i]) + lo;
+		tw->bounds[1][i] = fmaxf(tw->start[i], tw->end[i]) + hi;
+		tw->extents[i] = hi;
+	}
+}
+
+static void CM_BoxTraceLocal( trace_t *results, const vec3_t start, const vec3_t end,
 						  const vec3_t mins, const vec3_t maxs,
-						  clipHandle_t model, int brushmask, int cylinder ) {
+						  clipHandle_t model, int brushmask, int cylinder, const sphere_t *oriented ) {
 	int			i;
 	traceWork_t	tw;
 	vec3_t		offset;
@@ -1279,6 +1301,33 @@ void CM_BoxTrace( trace_t *results, const vec3_t start, const vec3_t end,
 	tw.trace.location = -1; // clear out unneeded location
 	tw.contents = brushmask;
 
+#ifdef USE_RUST_CORE
+	if (cm_rustMap && model > 0 && model < cm.numSubModels && model != BOX_MODEL_HANDLE &&
+	    model != CAPSULE_MODEL_HANDLE && cmod->rustBrushTrace && (!cylinder || !oriented)) {
+		mohaa_cm_trace_t hit;
+		if (mohaa_cm_box_trace(cm_rustMap, start, end, mins, maxs, model, brushmask, !!cylinder, &hit) == MOHAA_OK) {
+			tw.trace.fraction = hit.fraction;
+			if (hit.fraction == 1) {
+				VectorCopy(end, tw.trace.endpos);
+			} else {
+				for (i = 0; i < 3; ++i)
+					tw.trace.endpos[i] = start[i] + hit.fraction * (end[i] - start[i]);
+			}
+			VectorCopy(hit.plane.normal, tw.trace.plane.normal);
+			tw.trace.plane.dist = hit.plane.dist;
+			tw.trace.plane.type = hit.plane.plane_type;
+			tw.trace.plane.signbits = hit.plane.signbits;
+			tw.trace.surfaceFlags = hit.surface_flags;
+			tw.trace.shaderNum = hit.shader_num;
+			tw.trace.contents = hit.contents;
+			tw.trace.startsolid = hit.startsolid;
+			tw.trace.allsolid = hit.allsolid;
+			*results = tw.trace;
+			return;
+		}
+	}
+#endif
+
 	// adjust so that mins and maxs are always symetric, which
 	// avoids some complications with plane expanding of rotated
 	// bmodels
@@ -1293,11 +1342,13 @@ void CM_BoxTrace( trace_t *results, const vec3_t start, const vec3_t end,
 	tw.height = tw.size[ 1 ][ 2 ];
 	tw.radius = tw.size[ 1 ][ 0 ];
 
-	if( cylinder && !sphere.use )
+	if (oriented) {
+		tw.sphere = *oriented;
+	} else if (cylinder)
 	{
-		sphere.use = qtrue;
-		sphere.radius = ( tw.size[ 1 ][ 0 ] > tw.size[ 1 ][ 2 ] ) ? tw.size[ 1 ][ 2 ] : tw.size[ 1 ][ 0 ];
-		VectorSet( sphere.offset, 0, 0, tw.size[ 1 ][ 2 ] - sphere.radius );
+		tw.sphere.use = qtrue;
+		tw.sphere.radius = ( tw.size[ 1 ][ 0 ] > tw.size[ 1 ][ 2 ] ) ? tw.size[ 1 ][ 2 ] : tw.size[ 1 ][ 0 ];
+		VectorSet( tw.sphere.offset, 0, 0, tw.size[ 1 ][ 2 ] - tw.sphere.radius );
 	}
 	tw.maxOffset = tw.size[ 1 ][ 0 ] + tw.size[ 1 ][ 1 ] + tw.size[ 1 ][ 2 ];
 
@@ -1334,19 +1385,7 @@ void CM_BoxTrace( trace_t *results, const vec3_t start, const vec3_t end,
 	tw.offsets[ 7 ][ 1 ] = tw.size[ 1 ][ 1 ];
 	tw.offsets[ 7 ][ 2 ] = tw.size[ 1 ][ 2 ];
 
-	//
-	// calculate bounds
-	//
-	for( i = 0; i < 3; i++ ) {
-		if( tw.start[ i ] < tw.end[ i ] ) {
-			tw.bounds[ 0 ][ i ] = tw.start[ i ] + tw.size[ 0 ][ i ];
-			tw.bounds[ 1 ][ i ] = tw.end[ i ] + tw.size[ 1 ][ i ];
-		}
-		else {
-			tw.bounds[ 0 ][ i ] = tw.end[ i ] + tw.size[ 0 ][ i ];
-			tw.bounds[ 1 ][ i ] = tw.start[ i ] + tw.size[ 1 ][ i ];
-		}
-	}
+	CM_SetTraceBounds(&tw);
 
 	//
 	// check for position test special case
@@ -1368,9 +1407,6 @@ void CM_BoxTrace( trace_t *results, const vec3_t start, const vec3_t end,
 		}
 		else {
 			tw.isPoint = qfalse;
-			tw.extents[ 0 ] = tw.size[ 1 ][ 0 ];
-			tw.extents[ 1 ] = tw.size[ 1 ][ 1 ];
-			tw.extents[ 2 ] = tw.size[ 1 ][ 2 ];
 		}
 
 		//
@@ -1400,7 +1436,12 @@ void CM_BoxTrace( trace_t *results, const vec3_t start, const vec3_t end,
 		tw.trace.fraction == 1.0 ||
 		VectorLengthSquared( tw.trace.plane.normal ) > 0.9999 );
 	*results = tw.trace;
-	sphere.use = qfalse;
+}
+
+void CM_BoxTrace( trace_t *results, const vec3_t start, const vec3_t end,
+						  const vec3_t mins, const vec3_t maxs,
+						  clipHandle_t model, int brushmask, int cylinder ) {
+	CM_BoxTraceLocal( results, start, end, mins, maxs, model, brushmask, cylinder, NULL );
 }
 
 /*
@@ -1427,6 +1468,7 @@ void CM_TransformedBoxTrace( trace_t *results, const vec3_t start, const vec3_t 
 	float		halfwidth;
 	float		halfheight;
 	float		t;
+	sphere_t	sphere;
 
 	// adjust so that mins and maxs are always symetric, which
 	// avoids some complications with plane expanding of rotated
@@ -1479,9 +1521,8 @@ void CM_TransformedBoxTrace( trace_t *results, const vec3_t start, const vec3_t 
 	}
 
 	// sweep the box through the model
-	CM_BoxTrace( &trace, start_l, end_l, symetricSize[0], symetricSize[1], model, brushmask, cylinder );
+	CM_BoxTraceLocal( &trace, start_l, end_l, symetricSize[0], symetricSize[1], model, brushmask, cylinder, &sphere );
 
-	sphere.use = qfalse;
 
 	// if the bmodel was rotated and there was a collision
 	if ( rotated && trace.fraction != 1.0 ) {
@@ -1526,12 +1567,7 @@ CM_SightTraceThroughTerrain
 */
 qboolean CM_SightTraceThroughTerrain( traceWork_t *tw, cTerrain_t *terrain )
 {
-	CM_TraceThroughTerrainCollide( tw, &terrain->tc );
-
-	if( tw->trace.allsolid || tw->trace.startsolid || tw->trace.fraction < 1 ) {
-		return qfalse;
-	}
-	return qtrue;
+	return CM_SightTraceThroughTerrainCollide(tw, &terrain->tc);
 }
 
 /*
@@ -1564,7 +1600,7 @@ qboolean CM_SightTraceThroughBrush( traceWork_t *tw, cbrush_t *brush )
 
 	leadside = NULL;
 	if( !( brush->contents & CONTENTS_FENCE ) || !tw->isPoint ) {
-		if( sphere.use ) {
+		if( tw->sphere.use ) {
 			//
 			// compare the trace against all planes of the brush
 			// find the latest time the trace crosses a plane towards the interior
@@ -1575,14 +1611,14 @@ qboolean CM_SightTraceThroughBrush( traceWork_t *tw, cbrush_t *brush )
 				plane = side->plane;
 
 				// find the closest point on the capsule to the plane
-				t = DotProduct( plane->normal, sphere.offset );
+				t = DotProduct( plane->normal, tw->sphere.offset );
 				if( t < 0 )
 				{
 					t = -t;
 				}
 
 				// adjust the plane distance apropriately for radius
-				dist = t + plane->dist + sphere.radius;
+				dist = t + plane->dist + tw->sphere.radius;
 
 				d1 = DotProduct( tw->start, plane->normal ) - dist;
 				d2 = DotProduct( tw->end, plane->normal ) - dist;
@@ -1885,8 +1921,12 @@ qboolean CM_SightTraceThroughTree( traceWork_t *tw, int num, float p1f, float p2
 			offset = 0;
 		}
 		else {
-			// this is silly
+#ifdef USE_RUST_CORE
+			offset = mohaa_cm_plane_offset(cm_rustMap, num, tw->start, tw->end, tw->extents, tw->sphere.radius,
+				tw->sphere.use ? tw->sphere.offset : NULL);
+#else
 			offset = 2048;
+#endif
 		}
 	}
 
@@ -1958,7 +1998,7 @@ qboolean CM_SightTraceThroughTree( traceWork_t *tw, int num, float p1f, float p2
 CM_BoxSightTrace
 ==================
 */
-qboolean CM_BoxSightTrace( const vec3_t start, const vec3_t end, const vec3_t mins, const vec3_t maxs, clipHandle_t model, int brushmask, qboolean cylinder )
+static qboolean CM_BoxSightTraceLocal( const vec3_t start, const vec3_t end, const vec3_t mins, const vec3_t maxs, clipHandle_t model, int brushmask, qboolean cylinder, const sphere_t *oriented )
 {
 	int			i;
 	traceWork_t	tw;
@@ -1976,6 +2016,14 @@ qboolean CM_BoxSightTrace( const vec3_t start, const vec3_t end, const vec3_t mi
 		return qfalse;
 	}
 
+#ifdef USE_RUST_CORE
+	if (cm_rustMap && model > 0 && model < cm.numSubModels && model != BOX_MODEL_HANDLE &&
+	    model != CAPSULE_MODEL_HANDLE && cmod->rustBrushTrace && !cylinder) {
+		int32_t visible;
+		if (mohaa_cm_sight_trace(cm_rustMap, start, end, mins, maxs, model, brushmask, &visible) == MOHAA_OK)
+			return visible != 0;
+	}
+#endif
 	// fill in a default trace
 	Com_Memset( &tw, 0, sizeof( tw ) );
 	tw.trace.fraction = 1;	// assume it goes the entire distance until shown otherwise
@@ -1997,11 +2045,13 @@ qboolean CM_BoxSightTrace( const vec3_t start, const vec3_t end, const vec3_t mi
 	tw.height = tw.size[ 1 ][ 2 ];
 	tw.radius = tw.size[ 1 ][ 0 ];
 
-	if( cylinder && !sphere.use )
+	if (oriented) {
+		tw.sphere = *oriented;
+	} else if (cylinder)
 	{
-		sphere.use = qtrue;
-		sphere.radius = ( tw.size[ 1 ][ 0 ] > tw.size[ 1 ][ 2 ] ) ? tw.size[ 1 ][ 2 ] : tw.size[ 1 ][ 0 ];
-		VectorSet( sphere.offset, 0, 0, tw.size[ 1 ][ 2 ] - sphere.radius );
+		tw.sphere.use = qtrue;
+		tw.sphere.radius = ( tw.size[ 1 ][ 0 ] > tw.size[ 1 ][ 2 ] ) ? tw.size[ 1 ][ 2 ] : tw.size[ 1 ][ 0 ];
+		VectorSet( tw.sphere.offset, 0, 0, tw.size[ 1 ][ 2 ] - tw.sphere.radius );
 	}
 	tw.maxOffset = tw.size[ 1 ][ 0 ] + tw.size[ 1 ][ 1 ] + tw.size[ 1 ][ 2 ];
 
@@ -2038,19 +2088,7 @@ qboolean CM_BoxSightTrace( const vec3_t start, const vec3_t end, const vec3_t mi
 	tw.offsets[ 7 ][ 1 ] = tw.size[ 1 ][ 1 ];
 	tw.offsets[ 7 ][ 2 ] = tw.size[ 1 ][ 2 ];
 
-	//
-	// calculate bounds
-	//
-	for( i = 0; i < 3; i++ ) {
-		if( tw.start[ i ] < tw.end[ i ] ) {
-			tw.bounds[ 0 ][ i ] = tw.start[ i ] + tw.size[ 0 ][ i ];
-			tw.bounds[ 1 ][ i ] = tw.end[ i ] + tw.size[ 1 ][ i ];
-		}
-		else {
-			tw.bounds[ 0 ][ i ] = tw.end[ i ] + tw.size[ 0 ][ i ];
-			tw.bounds[ 1 ][ i ] = tw.start[ i ] + tw.size[ 1 ][ i ];
-		}
-	}
+	CM_SetTraceBounds(&tw);
 
 	//
 	// check for position test special case
@@ -2074,9 +2112,6 @@ qboolean CM_BoxSightTrace( const vec3_t start, const vec3_t end, const vec3_t mi
 		}
 		else {
 			tw.isPoint = qfalse;
-			tw.extents[ 0 ] = tw.size[ 1 ][ 0 ];
-			tw.extents[ 1 ] = tw.size[ 1 ][ 1 ];
-			tw.extents[ 2 ] = tw.size[ 1 ][ 2 ];
 		}
 
 		//
@@ -2090,9 +2125,12 @@ qboolean CM_BoxSightTrace( const vec3_t start, const vec3_t end, const vec3_t mi
 		}
 	}
 
-	sphere.use = qfalse;
 
 	return bPassed;
+}
+
+qboolean CM_BoxSightTrace( const vec3_t start, const vec3_t end, const vec3_t mins, const vec3_t maxs, clipHandle_t model, int brushmask, qboolean cylinder ) {
+	return CM_BoxSightTraceLocal( start, end, mins, maxs, model, brushmask, cylinder, NULL );
 }
 
 /*
@@ -2112,6 +2150,7 @@ qboolean CM_TransformedBoxSightTrace( const vec3_t start, const vec3_t end, cons
 	float		halfwidth;
 	float		halfheight;
 	float		t;
+	sphere_t	sphere;
 
 	// adjust so that mins and maxs are always symetric, which
 	// avoids some complications with plane expanding of rotated
@@ -2165,5 +2204,5 @@ qboolean CM_TransformedBoxSightTrace( const vec3_t start, const vec3_t end, cons
 	}
 
 	// sweep the box through the model
-	return CM_BoxSightTrace( start_l, end_l, symetricSize[ 0 ], symetricSize[ 1 ], model, brushmask, cylinder );
+	return CM_BoxSightTraceLocal( start_l, end_l, symetricSize[ 0 ], symetricSize[ 1 ], model, brushmask, cylinder, &sphere );
 }

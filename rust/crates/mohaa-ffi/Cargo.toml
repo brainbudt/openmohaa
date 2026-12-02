@@ -1,0 +1,19 @@
+[package]
+name = "mohaa-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+mohaa-lz77 = { path = "../mohaa-lz77" }
+mohaa-pak = { path = "../mohaa-pak" }
+mohaa-huff = { path = "../mohaa-huff" }
+mohaa-cm = { path = "../mohaa-cm" }
+mohaa-skeletor = { path = "../mohaa-skeletor" }
+mohaa-net = { path = "../mohaa-net" }
+mohaa-render = { path = "../mohaa-render" }
+mohaa-sim = { path = "../mohaa-sim" }
+mohaa-audio = { path = "../mohaa-audio" }

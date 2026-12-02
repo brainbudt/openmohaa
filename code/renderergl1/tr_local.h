@@ -180,6 +180,9 @@ typedef struct dlight_s {
 // the client game, as well as some locally derived info
 typedef struct {
 	refEntity_t	e;
+#ifdef USE_RUST_CORE
+	int         morphCount;
+#endif
 
 	float		axisLength;		// compensate for non-normalized axis
 
@@ -905,6 +908,8 @@ typedef union varnodeUnpacked_u {
 } varnodeUnpacked_t;
 
 typedef unsigned short terraInt;
+// Two triangle slots per requested triangle, plus the sentinel and free-list links.
+#define MAX_TERRAIN_TRIS 32766
 
 typedef struct terrainVert_s {
     vec3_t xyz;
@@ -1949,6 +1954,7 @@ WORLD MAP
 ============================================================
 */
 
+extern size_t g_nTris, g_nVerts;
 extern terraTri_t* g_pTris;
 extern terrainVert_t* g_pVert;
 

@@ -25,6 +25,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "client.h"
 #include "../server/server.h"
 #include "snd_codec.h"
+#include <algorithm>
+#include <map>
+
+int S_ResidentLoopFrame(const sfx_t *sfx, int frame);
 
 typedef struct {
     const char *funcname;
@@ -37,7 +41,6 @@ typedef struct {
 static int   s_iNextLoopingWarning = 0;
 static int   s_iReverbType         = 0;
 static float s_fReverbLevel        = 0;
-static bool  s_bReverbChanged      = false;
 static bool  s_bFading             = false;
 static float s_fFadeVolume         = 1.f;
 static float s_fVelocityScale      = 0.005f;
@@ -57,11 +60,35 @@ cvar_t *s_lastSoundTime;
 cvar_t *s_openaldriver;
 cvar_t *s_alAvailableDevices;
 
-static float reverb_table[] = {
-    0.5f,   0.25f,        0.417f, 0.653f,      0.208f,      0.5f,   0.403f, 0.5f,   0.5f,
-    0.361f, 0.5f,         0.153f, 0.361f,      0.44400001f, 0.25f,  0.111f, 0.111f, 0.19400001f,
-    1.0f,   0.097000003f, 0.208f, 0.65200001f, 1.0f,        0.875f, 0.139f, 0.486f,
+#ifdef ALC_EXT_EFX_NAME
+#    if defined(USE_INTERNAL_OPENAL_HEADERS)
+#        include "AL/efx-presets.h"
+#    elif defined(__has_include)
+#        if __has_include(<AL/efx-presets.h>)
+#            include <AL/efx-presets.h>
+#        elif __has_include(<efx-presets.h>)
+#            include <efx-presets.h>
+#        else
+#            error "Missing OpenAL EFX presets header (efx-presets.h)"
+#        endif
+#    elif defined(_MSC_VER) || defined(__APPLE__)
+#        include <efx-presets.h>
+#    else
+#        include <AL/efx-presets.h>
+#    endif
+static constexpr EFXEAXREVERBPROPERTIES reverbPresets[] = {
+    EFX_REVERB_PRESET_GENERIC, EFX_REVERB_PRESET_PADDEDCELL, EFX_REVERB_PRESET_ROOM,
+    EFX_REVERB_PRESET_BATHROOM, EFX_REVERB_PRESET_LIVINGROOM, EFX_REVERB_PRESET_STONEROOM,
+    EFX_REVERB_PRESET_AUDITORIUM, EFX_REVERB_PRESET_CONCERTHALL, EFX_REVERB_PRESET_CAVE,
+    EFX_REVERB_PRESET_ARENA, EFX_REVERB_PRESET_HANGAR, EFX_REVERB_PRESET_CARPETEDHALLWAY,
+    EFX_REVERB_PRESET_HALLWAY, EFX_REVERB_PRESET_STONECORRIDOR, EFX_REVERB_PRESET_ALLEY,
+    EFX_REVERB_PRESET_FOREST, EFX_REVERB_PRESET_CITY, EFX_REVERB_PRESET_MOUNTAINS,
+    EFX_REVERB_PRESET_QUARRY, EFX_REVERB_PRESET_PLAIN, EFX_REVERB_PRESET_PARKINGLOT,
+    EFX_REVERB_PRESET_SEWERPIPE, EFX_REVERB_PRESET_UNDERWATER, EFX_REVERB_PRESET_DRUGGED,
+    EFX_REVERB_PRESET_DIZZY, EFX_REVERB_PRESET_PSYCHOTIC,
 };
+static_assert(sizeof(reverbPresets) / sizeof(*reverbPresets) == eax_totalnumber);
+#endif
 
 static vec3_t       vec_zero                   = {0, 0, 0};
 int                 s_iNumMilesAudioProviders  = 0;
@@ -75,6 +102,55 @@ static ALCdevice   *al_device                  = NULL;
 static ALsizei      al_default_resampler_index = 0;
 static ALsizei      al_resampler_index         = 0;
 
+static std::map<int, ALuint> movieSources;
+#ifdef ALC_EXT_EFX_NAME
+static ALuint reverbEffect, reverbSlot;
+static LPALDELETEEFFECTS deleteEffects;
+static LPALDELETEAUXILIARYEFFECTSLOTS deleteSlots;
+static LPALEFFECTF effectFloat;
+static LPALAUXILIARYEFFECTSLOTI slotInt;
+static LPALAUXILIARYEFFECTSLOTF slotFloat;
+#endif
+
+static void destroyReverb()
+{
+#ifdef ALC_EXT_EFX_NAME
+    if (reverbSlot) deleteSlots(1, &reverbSlot);
+    if (reverbEffect) deleteEffects(1, &reverbEffect);
+    reverbSlot = reverbEffect = 0;
+#endif
+    al_use_reverb = false;
+}
+
+static bool initReverb()
+{
+#ifdef ALC_EXT_EFX_NAME
+    if (!qalcIsExtensionPresent(al_device, ALC_EXT_EFX_NAME)) return false;
+    ALCint sends = 0;
+    qalcGetIntegerv(al_device, ALC_MAX_AUXILIARY_SENDS, 1, &sends);
+    if (sends < 1) return false;
+    auto genEffects = (LPALGENEFFECTS)qalGetProcAddress("alGenEffects");
+    auto effectInt = (LPALEFFECTI)qalGetProcAddress("alEffecti");
+    auto genSlots = (LPALGENAUXILIARYEFFECTSLOTS)qalGetProcAddress("alGenAuxiliaryEffectSlots");
+    deleteEffects = (LPALDELETEEFFECTS)qalGetProcAddress("alDeleteEffects");
+    deleteSlots = (LPALDELETEAUXILIARYEFFECTSLOTS)qalGetProcAddress("alDeleteAuxiliaryEffectSlots");
+    effectFloat = (LPALEFFECTF)qalGetProcAddress("alEffectf");
+    slotInt = (LPALAUXILIARYEFFECTSLOTI)qalGetProcAddress("alAuxiliaryEffectSloti");
+    slotFloat = (LPALAUXILIARYEFFECTSLOTF)qalGetProcAddress("alAuxiliaryEffectSlotf");
+    if (!genEffects || !effectInt || !genSlots || !deleteEffects || !deleteSlots ||
+        !effectFloat || !slotInt || !slotFloat) return false;
+    qalGetError();
+    genEffects(1, &reverbEffect);
+    effectInt(reverbEffect, AL_EFFECT_TYPE, AL_EFFECT_REVERB);
+    genSlots(1, &reverbSlot);
+    slotInt(reverbSlot, AL_EFFECTSLOT_EFFECT, reverbEffect);
+    if (qalGetError() == AL_NO_ERROR) return true;
+    destroyReverb();
+    qalGetError();
+#endif
+    return false;
+}
+
 static ALboolean (*_alutLoadMP3_LOKI)(unsigned int buffer, const byte *data, int length);
 static void (*_alReverbScale_LOKI)();
 static void (*_alReverbDelay_LOKI)();
@@ -87,7 +163,6 @@ float           music_volume            = 1.f;
 float           new_music_volume        = 1.f;
 float           music_volume_fade_time  = 0;
 long int        music_volume_start_time = 0;
-int             music_volume_direction  = 0;
 int             music_volume_changed    = 0;
 int             music_loaded            = 0;
 int             music_numsongs          = 0;
@@ -101,6 +176,7 @@ static qboolean soft_block_align = qfalse;
 
 song_t            music_songs[MAX_MUSIC_SONGS];
 openal_internal_t openal;
+static float      s_fFadeStartVolume = 1.f;
 static float      s_fFadeStartTime;
 static float      s_fFadeStopTime;
 static char       current_soundtrack[128];
@@ -110,7 +186,7 @@ static void S_OPENAL_StopMP3();
 static void S_OPENAL_Pitch();
 static int
 S_OPENAL_SpatializeStereoSound(const vec3_t listener_origin, const vec3_t listener_left, const vec3_t origin);
-static void   S_OPENAL_reverb(int iChannel, int iReverbType, float fReverbLevel);
+static void S_OPENAL_reverb(int iChannel);
 static bool   S_OPENAL_LoadMP3_Codec(const char *_path, sfx_t *pSfx);
 static ALuint S_OPENAL_Format(float width, int channels);
 
@@ -203,6 +279,23 @@ static void S_OPENAL_NukeBuffer(ALuint *bufptr)
     *bufptr = 0;
 }
 
+void S_OPENAL_ReleaseSfx(sfx_t *sfx)
+{
+    if (!al_initialized) return;
+    for (auto *channel : openal.channel) {
+        if (channel && (channel->pSfx == sfx || (sfx->buffer && channel->boundBuffer == sfx->buffer))) {
+            channel->force_free();
+            qalSourcei(channel->source, AL_BUFFER, 0);
+            channel->boundBuffer = 0;
+            channel->pSfx = nullptr;
+        }
+    }
+    for (auto& loop : openal.loop_sounds) {
+        if (loop.pSfx == sfx) loop = {};
+    }
+    S_OPENAL_NukeBuffer(&sfx->buffer);
+}
+
 /*
 ==============
 S_OPENAL_NukeChannel
@@ -214,12 +307,10 @@ static void S_OPENAL_NukeChannel(openal_channel *channel)
         return;
     }
 
+    channel->stop();
     S_OPENAL_NukeSource(&channel->source);
-    S_OPENAL_NukeBuffer(&channel->buffer);
+    channel->boundBuffer = 0;
 
-    if (channel->bufferdata) {
-        delete[] channel->bufferdata;
-    }
 }
 
 /*
@@ -244,6 +335,8 @@ static void S_OPENAL_NukeContext()
     }
 
     S_OPENAL_NukeBuffer(&openal.movieSFX.buffer);
+    while (!movieSources.empty()) S_StopMoviePCM(movieSources.begin()->first);
+    destroyReverb();
 
     if (al_context_id) {
         Com_Printf("OpenAL: Destroying context...\n");
@@ -542,8 +635,7 @@ static bool S_OPENAL_InitChannel(int idx, openal_channel *chan)
     chan->iFlags          = 0;
     chan->iPausedOffset   = 0;
     chan->source          = 0;
-    chan->buffer          = 0;
-    chan->bufferdata      = 0;
+    chan->boundBuffer     = 0;
     chan->fading          = FADE_NONE;
     chan->fade_time       = 0;
     chan->fade_start_time = 0;
@@ -559,7 +651,27 @@ static bool S_OPENAL_InitChannel(int idx, openal_channel *chan)
     alDieIfError();
 #endif
 
+    S_OPENAL_reverb(idx);
     return true;
+}
+
+static bool S_OPENAL_LoadDriver(const char *driver)
+{
+    if (QAL_Init(driver)) {
+        return true;
+    }
+
+    Com_Printf("Failed to load library: \"%s\".\n", driver);
+    if (Q_stricmp(driver, ALDRIVER_DEFAULT) && QAL_Init(ALDRIVER_DEFAULT)) {
+        return true;
+    }
+#ifdef __APPLE__
+    return QAL_Init("/opt/homebrew/opt/openal-soft/lib/libopenal.1.dylib")
+        || QAL_Init("/usr/local/opt/openal-soft/lib/libopenal.1.dylib")
+        || QAL_Init("/System/Library/Frameworks/OpenAL.framework/OpenAL");
+#else
+    return false;
+#endif
 }
 
 /*
@@ -597,11 +709,8 @@ qboolean S_OPENAL_Init()
     //  Initialize the AL driver DLL
     s_openaldriver = Cvar_Get("s_openaldriver", ALDRIVER_DEFAULT, CVAR_LATCH | CVAR_PROTECTED);
 
-    if (!QAL_Init(s_openaldriver->string)) {
-        Com_Printf("Failed to load library: \"%s\".\n", s_openaldriver->string);
-        if (!Q_stricmp(s_openaldriver->string, ALDRIVER_DEFAULT) || !QAL_Init(ALDRIVER_DEFAULT)) {
-            return qfalse;
-        }
+    if (!S_OPENAL_LoadDriver(s_openaldriver->string)) {
+        return qfalse;
     }
 
     if (!Cvar_Get("s_initsound", "1", 0)->integer) {
@@ -619,16 +728,9 @@ qboolean S_OPENAL_Init()
         return false;
     }
 
-    al_use_reverb = false;
-    if (s_reverb->integer) {
-        STUB_DESC("reenable reverb support later.");
-
-        if (al_use_reverb) {
-            S_OPENAL_SetReverb(s_iReverbType, s_fReverbLevel);
-        } else {
-            Com_Printf("OpenAL: No reverb support. Reverb is disabled.\n");
-        }
-    }
+    al_use_reverb = s_reverb->integer && initReverb();
+    if (al_use_reverb) S_OPENAL_SetReverb(s_iReverbType, s_fReverbLevel);
+    else if (s_reverb->integer) Com_Printf("OpenAL: device has no usable environmental reverb.\n");
     s_reverb->modified = false;
 
     al_current_volume = Square(s_volume->value);
@@ -776,7 +878,7 @@ void S_FadeSound(float fTime)
     if (fTime > 0) {
         s_bFading        = true;
         s_fFadeStartTime = cls.realtime;
-        s_fFadeVolume    = 1;
+        s_fFadeStartVolume = s_fFadeVolume;
         s_fFadeStopTime  = cls.realtime + fTime;
     } else {
         s_fFadeVolume = 1;
@@ -918,63 +1020,6 @@ static void S_OPENAL_Pitch()
 
 /*
 ==============
-S_OPENAL_LoadMP3
-==============
-*/
-static bool S_OPENAL_LoadMP3(const char *_path, openal_channel *chan)
-{
-    char       path[MAX_QPATH];
-    snd_info_t info;
-    ALuint     format;
-
-    chan->stop();
-
-    qalSourcei(chan->source, AL_BUFFER, 0);
-    alDieIfError();
-
-    Q_strncpyz(path, _path, sizeof(path));
-    path[MAX_QPATH - 1] = 0;
-
-    FS_CorrectCase(path);
-
-    // Try to load
-    chan->bufferdata = (ALubyte *)S_CodecLoad(path, &info);
-    if (!chan->bufferdata) {
-        return false;
-    }
-
-    format = S_OPENAL_Format(info.width, info.channels);
-
-    // Create a buffer
-    qalGenBuffers(1, &chan->buffer);
-    alDieIfError();
-
-    // Fill the buffer
-    if (info.size == 0) {
-        // We have no data to buffer, so buffer silence
-        byte dummyData[2] = {0};
-
-        qalBufferData(chan->buffer, AL_FORMAT_MONO16, (void *)dummyData, 2, 22050);
-    } else {
-        qalBufferData(chan->buffer, format, chan->bufferdata, info.size, info.rate);
-    }
-
-    alDieIfError();
-
-    // Free the memory
-    Hunk_FreeTempMemory(chan->bufferdata);
-    chan->bufferdata = NULL;
-
-    qalSourcei(chan->source, AL_BUFFER, chan->buffer);
-    alDieIfError();
-
-    chan->set_no_3d();
-
-    return true;
-}
-
-/*
-==============
 S_OPENAL_PlayMP3
 ==============
 */
@@ -987,12 +1032,16 @@ static void S_OPENAL_PlayMP3()
         return;
     }
 
+    char corrected[MAX_QPATH];
     path = Cmd_Argv(1);
-    if (!S_OPENAL_LoadMP3(path, &openal.chan_mp3)) {
+    Q_strncpyz(corrected, path, sizeof(corrected));
+    FS_CorrectCase(corrected);
+    if (!openal.chan_mp3.queue_stream(corrected)) {
         Com_Printf("Failed to play mp3 - %s\n", path);
         return;
     }
 
+    openal.chan_mp3.set_no_3d();
     openal.chan_mp3.play();
     Com_Printf("Playing mp3 - %s\n", path);
 }
@@ -1004,7 +1053,7 @@ S_OPENAL_StopMP3
 */
 static void S_OPENAL_StopMP3()
 {
-    S_OPENAL_NukeChannel(&openal.chan_mp3);
+    openal.chan_mp3.stop();
 }
 
 /*
@@ -1103,7 +1152,8 @@ void S_UnpauseSound()
     }
 
     if (openal.chan_mp3.is_paused()) {
-        openal.chan_mp3.play();
+        openal.chan_mp3.set_no_3d();
+    openal.chan_mp3.play();
     }
 
     MUSIC_Unpause();
@@ -1489,7 +1539,7 @@ void S_OPENAL_StartSound(
         return;
     }
 
-    if ((pSfx->iFlags & (SFX_FLAG_NO_OFFSET) || pSfx->iFlags & (SFX_FLAG_STREAMED | SFX_FLAG_MP3))
+    if ((pSfx->iFlags & (SFX_FLAG_STREAMED | SFX_FLAG_MP3))
         || iEntChannel == CHAN_MENU || iEntChannel == CHAN_LOCAL) {
         S_OPENAL_Start2DSound(vOrigin, iEntNum, iEntChannel, pSfx, fVolume, fMinDist, fPitch, fMaxDist);
         return;
@@ -1607,7 +1657,6 @@ void S_OPENAL_StartSound(
     }
 
     if (pSfxInfo->loop_start != -1) {
-        pChannel->set_sample_loop_block(pSfxInfo->loop_start, pSfxInfo->loop_end);
         pChannel->set_sample_loop_count(0);
 
         pChannel->iFlags |= CHANNEL_FLAG_LOOPING;
@@ -1961,7 +2010,6 @@ static int S_OPENAL_Start3DLoopSound(
     pChan3D->set_gain(fVolumeToPlay);
     pChan3D->play();
 
-    S_OPENAL_reverb(iChannel, s_iReverbType, s_fReverbLevel);
 
     return iChannel;
 }
@@ -1999,7 +2047,7 @@ static bool S_OPENAL_UpdateLoopSound(
 
     pChannel->iStartTime = cl.serverTime;
 
-    if (pLoopSound->pSfx->iFlags & (SFX_FLAG_NO_OFFSET) || pLoopSound->pSfx->iFlags & (SFX_FLAG_STREAMED | SFX_FLAG_MP3)
+    if ((pLoopSound->pSfx->iFlags & (SFX_FLAG_STREAMED | SFX_FLAG_MP3))
         || (pLoopSound->iFlags & LOOPSOUND_FLAG_NO_PAN)) {
         vec3_t vOrigin;
         int    iPan;
@@ -2033,10 +2081,6 @@ static bool S_OPENAL_UpdateLoopSound(
         pChannel->set_gain(fVolumeToPlay);
     }
 
-    if (s_bReverbChanged) {
-        // Make sure to update the reverb
-        S_OPENAL_reverb(pLoopSound->iChannel, s_iReverbType, s_fReverbLevel);
-    }
 
     return true;
 }
@@ -2218,8 +2262,7 @@ void S_OPENAL_AddLoopSounds(const vec3_t vTempAxis)
             );
         }
 
-        if (pLoopSound->pSfx->iFlags & (SFX_FLAG_NO_OFFSET)
-            || pLoopSound->pSfx->iFlags & (SFX_FLAG_STREAMED | SFX_FLAG_MP3)
+        if ((pLoopSound->pSfx->iFlags & (SFX_FLAG_STREAMED | SFX_FLAG_MP3))
             || (pLoopSound->iFlags & LOOPSOUND_FLAG_NO_PAN)) {
             iChannel = S_OPENAL_Start2DLoopSound(
                 pLoopSound, fVolume, S_GetBaseVolume() * s_fVolumeGain * fTotalVolume, fMinDistance, vLoopOrigin
@@ -2427,13 +2470,9 @@ void S_OPENAL_Respatialize(int iEntNum, const vec3_t vHeadPos, const vec3_t vAxi
             pChannel->set_sample_pan(iPan);
         }
 
-        if (s_bReverbChanged) {
-            S_OPENAL_reverb(i, s_iReverbType, s_fReverbLevel);
-        }
     }
 
     S_OPENAL_AddLoopSounds(vTempAxis);
-    s_bReverbChanged = false;
 }
 
 /*
@@ -2464,12 +2503,14 @@ static int S_OPENAL_SpatializeStereoSound(const vec3_t listener_origin, const ve
 S_OPENAL_reverb
 ==============
 */
-static void S_OPENAL_reverb(int iChannel, int iReverbType, float fReverbLevel)
+static void S_OPENAL_reverb(int iChannel)
 {
-    // FIXME: Connect source to effect slot
-    //  see https://github.com/kcat/openal-soft/blob/master/examples/alreverb.c
-
-    // No reverb currently.
+#ifdef ALC_EXT_EFX_NAME
+    if (al_use_reverb && iChannel >= 0 && iChannel < MAX_SOUNDSYSTEM_POSITION_CHANNELS && openal.channel[iChannel]) {
+        ALuint slot = s_reverb->integer && s_fReverbLevel > 0 ? reverbSlot : 0;
+        qalSource3i(openal.channel[iChannel]->source, AL_AUXILIARY_SEND_FILTER, slot, 0, AL_FILTER_NULL);
+    }
+#endif
 }
 
 /*
@@ -2479,15 +2520,27 @@ S_OPENAL_SetReverb
 */
 void S_OPENAL_SetReverb(int iType, float fLevel)
 {
-    s_fReverbLevel = fLevel;
-    s_iReverbType  = iType;
+    s_iReverbType = iType;
+    s_fReverbLevel = fLevel > 0.f ? std::min(fLevel, 1.f) : 0.f;
+#ifdef ALC_EXT_EFX_NAME
     if (al_use_reverb) {
-        s_bReverbChanged = true;
+        const auto& preset = reverbPresets[(unsigned)iType < eax_totalnumber ? iType : eax_generic];
+        effectFloat(reverbEffect, AL_REVERB_DENSITY, preset.flDensity);
+        effectFloat(reverbEffect, AL_REVERB_DIFFUSION, preset.flDiffusion);
+        effectFloat(reverbEffect, AL_REVERB_GAIN, preset.flGain);
+        effectFloat(reverbEffect, AL_REVERB_GAINHF, preset.flGainHF);
+        effectFloat(reverbEffect, AL_REVERB_DECAY_TIME, preset.flDecayTime);
+        effectFloat(reverbEffect, AL_REVERB_DECAY_HFRATIO, preset.flDecayHFRatio);
+        effectFloat(reverbEffect, AL_REVERB_REFLECTIONS_GAIN, preset.flReflectionsGain);
+        effectFloat(reverbEffect, AL_REVERB_REFLECTIONS_DELAY, preset.flReflectionsDelay);
+        effectFloat(reverbEffect, AL_REVERB_LATE_REVERB_GAIN, preset.flLateReverbGain);
+        effectFloat(reverbEffect, AL_REVERB_LATE_REVERB_DELAY, preset.flLateReverbDelay);
+        effectFloat(reverbEffect, AL_REVERB_AIR_ABSORPTION_GAINHF, preset.flAirAbsorptionGainHF);
+        slotInt(reverbSlot, AL_EFFECTSLOT_EFFECT, reverbEffect);
+        slotFloat(reverbSlot, AL_EFFECTSLOT_GAIN, s_reverb->integer ? s_fReverbLevel : 0.f);
+        for (int i = 0; i < MAX_SOUNDSYSTEM_POSITION_CHANNELS; ++i) S_OPENAL_reverb(i);
     }
-
-    // FIXME: generate effect and auxiliary effect slot
-    //  or destroy them
-    //  see https://github.com/kcat/openal-soft/blob/master/examples/alreverb.c
+#endif
 }
 
 /*
@@ -2513,10 +2566,9 @@ void S_OPENAL_Update()
     }
 
     if (s_bFading) {
-        s_fFadeVolume = 1.f - (cls.realtime - s_fFadeStartTime) / (s_fFadeStopTime - s_fFadeStartTime);
-        if (s_fFadeVolume < 0) {
-            s_fFadeVolume = 0;
-        }
+        float t = (cls.realtime - s_fFadeStartTime) / (s_fFadeStopTime - s_fFadeStartTime);
+        s_fFadeVolume = s_fFadeStartVolume * (1.f - std::clamp(t, 0.f, 1.f));
+        if (t >= 1.f) s_bFading = false;
         music_volume_changed = true;
     }
 
@@ -2540,11 +2592,7 @@ void S_OPENAL_Update()
             continue;
         }
 
-        if (!pChannel->is_playing()) {
-            continue;
-        }
-
-        if (pChannel->fNewPitchMult <= 0) {
+        if (pChannel->fNewPitchMult <= 0 || !pChannel->is_playing()) {
             continue;
         }
 
@@ -2561,13 +2609,14 @@ void S_OPENAL_Update()
         s_reverb->modified = false;
 
         if (s_reverb->integer) {
+            if (!al_use_reverb) al_use_reverb = initReverb();
             if (al_use_reverb) {
                 S_OPENAL_SetReverb(s_iReverbType, s_fReverbLevel);
             } else {
                 Com_Printf("OpenAL: No reverb support. Reverb is disabled.\n");
             }
         } else if (al_use_reverb) {
-            S_OPENAL_SetReverb(0, 0);
+            S_OPENAL_SetReverb(s_iReverbType, s_fReverbLevel);
         }
     }
 
@@ -2727,10 +2776,7 @@ S_StartSoundFromBase(channelbasesavegame_t *pBase, openal_channel *pChannel, sfx
     pChannel->iBaseRate = pChannel->sample_playback_rate();
 
     if (sfx_infos[pSfx->sfx_info_index].loop_start != -1) {
-        pChannel->set_sample_loop_block(
-            sfx_infos[pSfx->sfx_info_index].loop_start, sfx_infos[pSfx->sfx_info_index].loop_end
-        );
-        pChannel->set_sample_loop_count(1);
+        pChannel->set_sample_loop_count(0);
         pChannel->iFlags |= CHANNEL_FLAG_LOOPING;
         if (s_show_sounds->integer > 0) {
             Com_DPrintf(
@@ -3088,13 +3134,7 @@ bool openal_channel::set_sfx(sfx_t *pSfx)
     this->pSfx = pSfx;
     if (!pSfx->buffer || !qalIsBuffer(pSfx->buffer)) {
         if (pSfx->iFlags & SFX_FLAG_MP3) {
-            qalGenBuffers(1, &pSfx->buffer);
-            alDieIfError();
-
             if (!S_OPENAL_LoadMP3_Codec(pSfx->name, pSfx)) {
-                qalDeleteBuffers(1, &pSfx->buffer);
-                alDieIfError();
-
                 Com_DPrintf("OpenAL: Failed to load MP3.\n");
                 return false;
             }
@@ -3134,18 +3174,26 @@ bool openal_channel::set_sfx(sfx_t *pSfx)
                 pSfx->buffer,
                 fmt,
                 &pSfx->data[pSfx->info.dataofs],
-                pSfx->info.datasize - pSfx->info.dataofs,
+                pSfx->info.datasize,
                 pSfx->info.rate
             );
-            alDieIfError();
+            if (qalGetError() != AL_NO_ERROR) {
+                S_OPENAL_NukeBuffer(&pSfx->buffer);
+                return false;
+            }
         }
+        const auto& loop = sfx_infos[pSfx->sfx_info_index];
+        openal_channel::set_sample_loop_block(
+            S_ResidentLoopFrame(pSfx, loop.loop_start), S_ResidentLoopFrame(pSfx, loop.loop_end)
+        );
     }
 
     qalSourceStop(source);
     alDieIfError();
 
     qalSourcei(source, AL_BUFFER, pSfx->buffer);
-    alDieIfError();
+    if (qalGetError() != AL_NO_ERROR) return false;
+    boundBuffer = pSfx->buffer;
 
     qalSourcef(source, AL_PITCH, 1.0);
     alDieIfError();
@@ -3254,8 +3302,8 @@ U32 openal_channel::buffer_frequency() const
 {
     ALint freq = 0;
 
-    if (buffer) {
-        qalGetBufferi(buffer, AL_FREQUENCY, &freq);
+    if (boundBuffer) {
+        qalGetBufferi(boundBuffer, AL_FREQUENCY, &freq);
         alDieIfError();
     } else if (pSfx) {
         qalGetBufferi(pSfx->buffer, AL_FREQUENCY, &freq);
@@ -3304,11 +3352,10 @@ openal_channel::sample_ms_offset
 */
 U32 openal_channel::sample_ms_offset()
 {
-    if (!is_playing()) {
-        return 0;
-    }
+    if (!is_playing() && !is_paused()) return 0;
 
-    return sample_offset() * 1000ull / sample_playback_rate();
+    const int rate = sample_playback_rate();
+    return rate > 0 ? sample_offset() * 1000ull / rate : 0;
 }
 
 /*
@@ -3352,7 +3399,7 @@ openal_channel::set_sample_ms_offset
 */
 void openal_channel::set_sample_ms_offset(U32 offset)
 {
-    set_sample_offset(offset * sample_playback_rate() / 1000);
+    set_sample_offset((uint64_t)offset * sample_playback_rate() / 1000);
 }
 
 /*
@@ -3362,34 +3409,8 @@ openal_channel::set_sample_loop_count
 */
 void openal_channel::set_sample_loop_count(S32 count)
 {
-    ALuint processed = 0;
-
-    stop();
-
-    qalGetSourceiv(source, AL_BUFFERS_PROCESSED, (ALint *)&processed);
+    qalSourcei(source, AL_LOOPING, count == 0 ? AL_TRUE : AL_FALSE);
     alDieIfError();
-
-    for (ALuint i = 0; i < processed; i++) {
-        ALuint bufName;
-
-        qalSourceUnqueueBuffers(source, 1, &bufName);
-        alDieIfError();
-    }
-
-    if (buffer) {
-        for (S32 i = 0; i < count; i++) {
-            qalSourceQueueBuffers(source, 1, &buffer);
-            alDieIfError();
-        }
-    }
-
-    if (count == 0) {
-        qalSourcei(source, AL_LOOPING, true);
-        alDieIfError();
-    } else {
-        qalSourcei(source, AL_LOOPING, false);
-        alDieIfError();
-    }
 }
 
 /*
@@ -3397,10 +3418,16 @@ void openal_channel::set_sample_loop_count(S32 count)
 openal_channel::set_sample_loop_block
 ==============
 */
-void openal_channel::set_sample_loop_block(S32 start_offset, S32 end_offset)
+void openal_channel::set_sample_loop_block(S32 start, S32 end)
 {
-    // FIXME: unimplemented
-    STUB_DESC("sample_loop_block");
+#ifdef AL_SOFT_loop_points
+    if (start >= 0 && qalIsExtensionPresent("AL_SOFT_loop_points")) {
+        ALint points[] = {start, end < 0 ? pSfx->info.samples : end};
+        auto setPoints = (LPALBUFFERIV)qalGetProcAddress("alBufferiv");
+        if (setPoints && points[0] < points[1] && points[1] <= pSfx->info.samples)
+            setPoints(pSfx->buffer, AL_LOOP_POINTS_SOFT, points);
+    }
+#endif
 }
 
 /*
@@ -3639,36 +3666,10 @@ void Music_Update()
     }
 
     if (new_music_volume != music_volume) {
-        if (music_volume_fade_time > 0) {
-            if (music_volume_direction == 0) {
-                music_volume = (cls.realtime - music_volume_start_time) * (new_music_volume - old_music_volume)
-                                 / (music_volume_fade_time * 1000.f)
-                             + old_music_volume;
-
-                if (music_volume > new_music_volume) {
-                    music_volume         = new_music_volume;
-                    music_volume_changed = 1;
-                } else {
-                    music_volume_changed = 1;
-                }
-            } else if (music_volume_direction == 1) {
-                music_volume = 1.0
-                             - (cls.realtime - music_volume_start_time) * (old_music_volume - new_music_volume)
-                                   / (music_volume_fade_time * 1000.f);
-
-                if (music_volume >= new_music_volume) {
-                    music_volume_changed = true;
-                } else {
-                    music_volume         = new_music_volume;
-                    music_volume_changed = true;
-                }
-            } else {
-                music_volume_changed = true;
-            }
-        } else {
-            music_volume         = new_music_volume;
-            music_volume_changed = true;
-        }
+        const float t = music_volume_fade_time > 0 ?
+            std::clamp((cls.realtime - music_volume_start_time) / (music_volume_fade_time * 1000.f), 0.f, 1.f) : 1.f;
+        music_volume = t >= 1.f ? new_music_volume : old_music_volume + t * (new_music_volume - old_music_volume);
+        music_volume_changed = true;
     }
 
     MUSIC_UpdateMusicVolumes();
@@ -3784,12 +3785,6 @@ void MUSIC_UpdateVolume(float volume, float fade_time)
     new_music_volume        = volume;
     music_volume_fade_time  = fade_time;
     music_volume_start_time = cls.realtime;
-
-    if (volume > music_volume) {
-        music_volume_direction = 0;
-    } else if (volume < music_volume) {
-        music_volume_direction = 1;
-    }
 }
 
 /*
@@ -3923,11 +3918,9 @@ void MUSIC_StopChannel(int channel_number)
 {
     openal_channel *channel = &openal.chan_song[channel_number];
 
-    channel->pause();
-    if (music_songs[channel->song_number].flags & 2) {
-        music_songs[channel->song_number].current_pos = 0;
-    } else {
-        music_songs[channel->song_number].current_pos = channel->sample_ms_offset();
+    if (channel->is_playing() || channel->is_paused()) {
+        auto& song = music_songs[channel->song_number];
+        song.current_pos = (song.flags & 2) ? 0 : channel->sample_ms_offset();
     }
 
     channel->stop();
@@ -3946,7 +3939,6 @@ qboolean MUSIC_PlaySong(const char *alias)
     int                          channel_to_play_on;
     int                          fading_song;
     openal_channel_two_d_stream *song_channel;
-    unsigned int                 loop_start;
     int                          rate;
 
     fading_song = 0;
@@ -3971,7 +3963,7 @@ qboolean MUSIC_PlaySong(const char *alias)
         } else {
             song_channel                  = &openal.chan_song[channel_number];
             song_channel->fading          = FADE_OUT;
-            song_channel->fade_time       = (int)song->fadetime;
+            song_channel->fade_time       = song->fadetime;
             song_channel->fade_start_time = cls.realtime;
             fading_song                   = true;
         }
@@ -4006,12 +3998,12 @@ qboolean MUSIC_PlaySong(const char *alias)
 
     if (fading_song) {
         song_channel->fading    = FADE_IN;
-        song_channel->fade_time = (int)song->fadetime;
+        song_channel->fade_time = song->fadetime;
         song_channel->set_gain(0.0);
         song_channel->fade_start_time = cls.realtime;
     } else {
         song_channel->fading = FADE_NONE;
-        song_channel->set_gain(S_GetBaseVolume() * (song->volume * s_ambientVolume->value) * s_fVolumeGain);
+        song_channel->set_gain(S_GetBaseVolume() * song->volume * s_ambientVolume->value * s_fVolumeGain * music_volume);
     }
 
     song_channel->play();
@@ -4027,8 +4019,6 @@ MUSIC_UpdateMusicVolumes
 void MUSIC_UpdateMusicVolumes()
 {
     int          i;
-    unsigned int current_time;
-    float        new_volume, max_volume;
 
     if (s_ambientVolume->modified || music_volume_changed) {
         s_ambientVolume->modified = false;
@@ -4054,32 +4044,15 @@ void MUSIC_UpdateMusicVolumes()
             continue;
         }
 
-        switch (openal.chan_song[i].fading) {
-        case fade_t::FADE_IN:
-            max_volume = music_songs[openal.chan_song[i].song_number].volume * s_ambientVolume->value;
-            new_volume = (unsigned int)(cls.realtime - openal.chan_song[i].fade_start_time)
-                       / (openal.chan_song[i].fade_time * 1000.f) * max_volume;
-
-            if (new_volume > max_volume) {
-                openal.chan_song[i].set_gain(S_GetBaseVolume() * (max_volume * s_fVolumeGain * music_volume));
-                openal.chan_song[i].fading = FADE_NONE;
-            } else {
-                openal.chan_song[i].set_gain(S_GetBaseVolume() * (new_volume * s_fVolumeGain * music_volume));
-            }
-            break;
-        case fade_t::FADE_OUT:
-            max_volume = music_songs[openal.chan_song[i].song_number].volume * s_ambientVolume->value;
-            new_volume = (unsigned int)(cls.realtime - openal.chan_song[i].fade_start_time)
-                       / (openal.chan_song[i].fade_time * 1000.f) * max_volume;
-
-            if (new_volume > 0) {
-                openal.chan_song[i].set_gain(S_GetBaseVolume() * (new_volume * s_fVolumeGain * music_volume));
-            } else {
-                MUSIC_StopChannel(i);
-            }
-            break;
-        default:
-            break;
+        auto& channel = openal.chan_song[i];
+        if (channel.fading == FADE_NONE) continue;
+        float t = channel.fade_time > 0 ?
+            std::clamp((cls.realtime - channel.fade_start_time) / (channel.fade_time * 1000.f), 0.f, 1.f) : 1.f;
+        float gain = S_GetBaseVolume() * music_volume * music_songs[channel.song_number].volume * s_ambientVolume->value;
+        channel.set_gain(gain * (channel.fading == FADE_OUT ? 1.f - t : t));
+        if (t >= 1.f) {
+            if (channel.fading == FADE_OUT) MUSIC_StopChannel(i);
+            channel.fading = FADE_NONE;
         }
     }
 
@@ -4161,7 +4134,6 @@ void S_TriggeredMusic_SetupHandle(const char *pszName, int iLoopCount, int iOffs
     pszFilename = FS_BuildOSPath(Cvar_VariableString("fs_basepath"), FS_Gamedir(), pszRealName);
 
     if (!openal.chan_trig_music.queue_stream(pszRealName)) {
-        S_OPENAL_InitChannel(SOUNDSYSTEM_CHANNEL_TRIGGER_MUSIC_ID, &openal.chan_trig_music);
         Com_DPrintf("Could not start triggered music '%s'\n", pszName);
         return;
     }
@@ -4304,7 +4276,7 @@ S_StopMovieAudio
 */
 void S_StopMovieAudio()
 {
-    openal.chan_movie.stop();
+    if (al_initialized) openal.chan_movie.stop();
 }
 
 /*
@@ -4312,10 +4284,11 @@ void S_StopMovieAudio()
 S_SetupMovieAudio
 ==============
 */
-void S_SetupMovieAudio(const char *pszMovieName)
+qboolean S_SetupMovieAudio(const char *pszMovieName)
 {
     char filename[MAX_QPATH];
 
+    if (!al_initialized) return qfalse;
     S_StopMovieAudio();
 
     COM_StripExtension(pszMovieName, filename, sizeof(filename));
@@ -4327,7 +4300,7 @@ void S_SetupMovieAudio(const char *pszMovieName)
 
         if (!openal.chan_movie.queue_stream(filename)) {
             Com_DPrintf("Can't find any matching audio file for movie: %s\n", pszMovieName);
-            return;
+            return qfalse;
         }
     }
 
@@ -4335,6 +4308,63 @@ void S_SetupMovieAudio(const char *pszMovieName)
     openal.chan_movie.play();
 
     Com_DPrintf("Movie Audio setup: %s\n", filename);
+    if (openal.chan_movie.is_playing()) return qtrue;
+    openal.chan_movie.stop();
+    return qfalse;
+}
+
+qboolean S_MovieAudioActive()
+{
+    return al_initialized && openal.chan_movie.has_stream();
+}
+
+void S_StopMoviePCM(int handle)
+{
+    auto it = movieSources.find(handle);
+    if (it == movieSources.end()) return;
+    ALuint source = it->second;
+    qalSourceStop(source);
+    ALint queued = 0;
+    qalGetSourcei(source, AL_BUFFERS_QUEUED, &queued);
+    while (queued-- > 0) {
+        ALuint buffer = 0;
+        qalSourceUnqueueBuffers(source, 1, &buffer);
+        if (buffer) qalDeleteBuffers(1, &buffer);
+    }
+    qalDeleteSources(1, &source);
+    movieSources.erase(it);
+}
+
+void S_QueueMoviePCM(int handle, int frames, int channels, const short *samples)
+{
+    if (!al_initialized || frames <= 0) return;
+    ALuint& source = movieSources[handle];
+    if (!source) {
+        qalGenSources(1, &source);
+        if (!source) { movieSources.erase(handle); return; }
+        qalSourcei(source, AL_SOURCE_RELATIVE, AL_TRUE);
+        qalSourcef(source, AL_ROLLOFF_FACTOR, 0.f);
+    }
+    ALint processed = 0, queued = 0, state = 0;
+    qalGetSourcei(source, AL_BUFFERS_PROCESSED, &processed);
+    while (processed-- > 0) {
+        ALuint old = 0;
+        qalSourceUnqueueBuffers(source, 1, &old);
+        if (old) qalDeleteBuffers(1, &old);
+    }
+    qalGetSourcei(source, AL_BUFFERS_QUEUED, &queued);
+    if (queued >= MAX_STREAM_BUFFERS) return;
+    ALuint buffer = 0;
+    qalGenBuffers(1, &buffer);
+    if (!buffer) return;
+    qalBufferData(buffer, S_OPENAL_Format(2, channels), samples, frames * channels * sizeof(short), 22050);
+    qalSourceQueueBuffers(source, 1, &buffer);
+    if (qalGetError() != AL_NO_ERROR) {
+        qalDeleteBuffers(1, &buffer);
+        return;
+    }
+    qalGetSourcei(source, AL_SOURCE_STATE, &state);
+    if (state != AL_PLAYING) qalSourcePlay(source);
 }
 
 /*
@@ -4344,7 +4374,7 @@ S_CurrentMoviePosition
 */
 int S_CurrentMoviePosition()
 {
-    return openal.chan_movie.sample_ms_offset();
+    return al_initialized ? openal.chan_movie.sample_ms_offset() : 0;
 }
 
 /*
@@ -4354,7 +4384,7 @@ S_AL_Format
 */
 static ALuint S_OPENAL_Format(float width, int channels)
 {
-    ALuint format = AL_FORMAT_MONO16;
+    ALuint format = 0;
 
     // Work out format
     if (width == 1) {
@@ -4403,26 +4433,19 @@ static bool S_OPENAL_LoadMP3_Codec(const char *_path, sfx_t *pSfx)
     }
 
     format = S_OPENAL_Format(info.width, info.channels);
-
-    // Create a buffer
-    qalGenBuffers(1, &pSfx->buffer);
-    alDieIfError();
-
-    // Fill the buffer
-    if (info.size == 0) {
-        // We have no data to buffer, so buffer silence
-        byte dummyData[2] = {0};
-
-        qalBufferData(pSfx->buffer, AL_FORMAT_MONO16, (void *)dummyData, 2, 22050);
-    } else {
-        qalBufferData(pSfx->buffer, format, data, info.size, info.rate);
+    if (!format || info.rate <= 0 || info.size <= 0) {
+        Hunk_FreeTempMemory(data);
+        return false;
     }
-
-    alDieIfError();
-
-    // Free the memory
+    qalGenBuffers(1, &pSfx->buffer);
+    qalBufferData(pSfx->buffer, format, data, info.size, info.rate);
+    const bool loaded = qalGetError() == AL_NO_ERROR;
     Hunk_FreeTempMemory(data);
-
+    if (!loaded) {
+        S_OPENAL_NukeBuffer(&pSfx->buffer);
+        return false;
+    }
+    pSfx->info.samples = info.samples;
     return true;
 }
 
@@ -4450,596 +4473,212 @@ void openal_channel_two_d_stream::stop()
 openal_channel_two_d_stream::set_sfx
 ==============
 */
-bool openal_channel_two_d_stream::set_sfx(sfx_t *pSfx)
+bool openal_channel_two_d_stream::set_sfx(sfx_t *sfx)
 {
-    snd_stream_t *stream;
-    unsigned int  bytesToRead, bytesRead;
-    ALint         freq = 0;
-    char          rawData[MAX_BUFFER_SAMPLES * 2 * 2];
-
-    stop();
-
-    sampleLoopCount = 1;
-
-    this->pSfx = pSfx;
-    Q_strncpyz(this->fileName, pSfx->name, sizeof(this->fileName));
-
-    streamHandle = S_CodecLoad(pSfx->name, NULL);
-    if (!streamHandle) {
-        Com_DPrintf("OpenAL: Failed to load sound file.\n");
-        return false;
-    }
-
-    stream              = (snd_stream_t *)streamHandle;
-    pSfx->info.channels = stream->info.channels;
-    pSfx->info.dataofs  = stream->info.dataofs;
-    pSfx->info.datasize = stream->info.size;
-    pSfx->info.rate     = stream->info.rate;
-    pSfx->info.samples  = stream->info.samples;
-    pSfx->info.width    = stream->info.width;
-
-    pSfx->info.format = S_OPENAL_Format(stream->info.width, stream->info.channels);
-    if (!pSfx->info.format) {
-        Com_DPrintf(
-            "OpenAL: Bad Wave file (%d channels, %d bits) [%s].\n",
-            pSfx->info.channels,
-            (int)(pSfx->info.width * 8.f),
-            pSfx->name
-        );
-
-        S_CodecCloseStream(stream);
-        return false;
-    }
-
-    qalSourceStop(source);
-    alDieIfError();
-
-    qalGenBuffers(MAX_STREAM_BUFFERS, buffers);
-    alDieIfError();
-
-    // Read a smaller sample
-    bytesToRead      = Q_min(MAX_BUFFER_SAMPLES * stream->info.width * stream->info.channels, sizeof(rawData));
-    bytesRead        = S_CodecReadStream(stream, bytesToRead, rawData);
-    streamNextOffset = bytesRead;
-    if (!bytesRead) {
-        // Valid stream but no data?
-        S_CodecCloseStream(stream);
-        return true;
-    }
-
-#if AL_SOFT_block_alignment
-    if (stream->info.dataalign > 1 && soft_block_align) {
-        qalBufferi(buffers[currentBuf], AL_UNPACK_BLOCK_ALIGNMENT_SOFT, stream->info.dataalign);
-        alDieIfError();
-    }
-#endif
-
-    qalBufferData(buffers[currentBuf], pSfx->info.format, rawData, bytesRead, stream->info.rate);
-    alDieIfError();
-
-    qalSourceQueueBuffers(source, 1, &buffers[currentBuf]);
-    alDieIfError();
-
-    iBaseRate  = stream->info.rate;
-    currentBuf = (currentBuf + 1) % MAX_STREAM_BUFFERS;
-    streaming  = true;
-
+    if (!queue_stream(sfx->name)) return false;
+    this->pSfx = sfx;
+    const auto& info = static_cast<snd_stream_t *>(streamHandle)->info;
+    sfx->info.channels = info.channels;
+    sfx->info.dataofs = info.dataofs;
+    sfx->info.datasize = info.size;
+    sfx->info.rate = info.rate;
+    sfx->info.samples = info.samples;
+    sfx->info.width = info.width;
+    sfx->info.format = S_OPENAL_Format(info.width, info.channels);
+    const auto& loop = sfx_infos[sfx->sfx_info_index];
+    set_sample_loop_block(loop.loop_start, loop.loop_end);
     return true;
 }
 
-/*
-==============
-openal_channel_two_d_stream::set_sample_loop_count
-==============
-*/
-void openal_channel_two_d_stream::set_sample_loop_count(S32 count)
-{
-    sampleLoopCount = count;
-    sampleLooped    = 0;
-}
-
-/*
-==============
-openal_channel_two_d_stream::openal_channel_two_d_stream
-==============
-*/
 openal_channel_two_d_stream::openal_channel_two_d_stream()
-{
-    int i;
+    : streamHandle(nullptr), buffers{}, currentBuf(0), sampleLoopCount(1), sampleLooped(0),
+      nextFrame(0), loopStart(0), loopEnd(0), streaming(false) {}
 
-    streamHandle = NULL;
-    for (i = 0; i < MAX_STREAM_BUFFERS; i++) {
-        buffers[i] = 0;
-    }
-    currentBuf       = 0;
-    sampleLoopCount  = 0;
-    sampleLooped     = 0;
-    streamNextOffset = 0;
-    streaming        = false;
-}
-
-/*
-==============
-openal_channel_two_d_stream::openal_channel_two_d_stream
-==============
-*/
 openal_channel_two_d_stream::~openal_channel_two_d_stream()
 {
     clear_stream();
 }
 
-/*
-==============
-openal_channel_two_d_stream::update
-==============
-*/
-void openal_channel_two_d_stream::update()
+void openal_channel_two_d_stream::set_sample_loop_count(S32 count)
 {
-    snd_stream_t *stream = (snd_stream_t *)streamHandle;
-    unsigned int  bytesToRead, bytesRead;
-    ALuint        format;
-    ALint         numProcessedBuffers = 0, numQueuedBuffers = 0;
-    ALint         state = sample_status();
-    // 2 channels with a width of 2
-    char rawData[MAX_BUFFER_SAMPLES * 2 * 2];
-
-    if (!streaming || is_paused() || state == AL_INITIAL) {
-        return;
-    }
-
-    qalGetSourcei(source, AL_BUFFERS_PROCESSED, &numProcessedBuffers);
-    alDieIfError();
-
-    qalGetSourcei(source, AL_BUFFERS_QUEUED, &numQueuedBuffers);
-    alDieIfError();
-
-    // Remove processed buffers after half of the queued buffers has been processed
-    if (numProcessedBuffers >= Q_max(numQueuedBuffers / 2, 1)) {
-        while (numProcessedBuffers-- > 0) {
-            ALuint tmpBuffer;
-            qalSourceUnqueueBuffers(source, 1, &tmpBuffer);
-        }
-    }
-
-    if (numQueuedBuffers >= MAX_STREAM_BUFFERS) {
-        return;
-    }
-
-    if (sampleLoopCount && sampleLooped >= sampleLoopCount) {
-        if (!is_playing()) {
-            // Can clear the stream
-            clear_stream();
-        }
-        return;
-    }
-
-    bytesToRead = Q_min(MAX_BUFFER_SAMPLES * stream->info.width * stream->info.channels, sizeof(rawData));
-
-    format = S_OPENAL_Format(stream->info.width, stream->info.channels);
-
-    bytesRead = S_CodecReadStream(stream, bytesToRead, rawData);
-    streamNextOffset += bytesRead;
-    if (!bytesRead) {
-        S_CodecCloseStream(stream);
-
-        sampleLooped++;
-        if (sampleLoopCount && sampleLooped >= sampleLoopCount) {
-            // Finished the last loop
-            streamHandle = NULL;
-            return;
-        }
-
-        //
-        // Looped, start again from the beginning
-        //
-        streamHandle = S_CodecLoad(this->fileName, NULL);
-        if (!streamHandle) {
-            clear_stream();
-            return;
-        }
-
-        stream = (snd_stream_t *)streamHandle;
-        //
-        // Re-read the format, we never know...
-        //
-        format = S_OPENAL_Format(stream->info.width, stream->info.channels);
-
-        bytesRead        = S_CodecReadStream(stream, bytesToRead, rawData);
-        streamNextOffset = bytesRead;
-        if (!bytesRead) {
-            S_CodecCloseStream(stream);
-            streamHandle = NULL;
-            return;
-        }
-    }
-
-#if AL_SOFT_block_alignment
-    if (stream->info.dataalign > 1 && soft_block_align) {
-        qalBufferi(buffers[currentBuf], AL_UNPACK_BLOCK_ALIGNMENT_SOFT, stream->info.dataalign);
-        alDieIfError();
-    }
-#endif
-
-    qalBufferData(buffers[currentBuf], format, rawData, bytesRead, stream->info.rate);
-    alDieIfError();
-
-    qalSourceQueueBuffers(source, 1, &buffers[currentBuf]);
-    alDieIfError();
-
-    if (!is_playing()) {
-        // The sample has stopped during stream
-        // Could be because the storage is slow enough for the buffer
-        // or because the storage was powering on after standby
-        play();
-    }
-
-    currentBuf = (currentBuf + 1) % MAX_STREAM_BUFFERS;
+    sampleLoopCount = std::max(count, 0);
+    sampleLooped = 0;
 }
 
-/*
-==============
-openal_channel_two_d_stream::sample_offset
-==============
-*/
-U32 openal_channel_two_d_stream::sample_offset()
+static int streamBlockBytes(const snd_info_t& info)
 {
-    snd_stream_t *stream              = (snd_stream_t *)streamHandle;
-    ALint         playerByteOffset    = 0;
-    ALint         numProcessedBuffers = 0;
-    ALint         numQueuedBuffers    = 0;
-    unsigned int  totalQueueLength    = 0;
-    unsigned int  bitsPerSample       = 0;
-    unsigned int  offset              = 0;
-    ALint         bits = 0, channels = 0;
-
-    if (!streaming) {
-        // no stream
-        return 0;
-    }
-
-    // Get the byte offset in the queue
-    qalGetSourcei(source, AL_BYTE_OFFSET, &playerByteOffset);
-    alDieIfError();
-
-    totalQueueLength = getQueueLength();
-    bitsPerSample    = getBitsPerSample();
-
-    assert(playerByteOffset < totalQueueLength);
-    assert(streamNextOffset >= totalQueueLength || stream);
-
-    if (streamNextOffset >= totalQueueLength) {
-        offset = streamNextOffset - totalQueueLength + playerByteOffset;
-    } else if (stream) {
-        // it probably means the sound is looped and will restart from the beginning
-        if (streamNextOffset + playerByteOffset <= totalQueueLength) {
-            // near the end of the stream
-            if (stream->info.size > totalQueueLength) {
-                offset = stream->info.size + streamNextOffset - totalQueueLength + playerByteOffset;
-            } else {
-                // the buffer is really small
-                offset = (streamNextOffset - totalQueueLength + playerByteOffset) % stream->info.size;
-            }
-        } else {
-            // it is past end of stream
-            // so, start from the beginning of the stream
-            offset = streamNextOffset + playerByteOffset - totalQueueLength;
-        }
-
-        assert(offset < stream->info.size);
-    } else {
-        offset = totalQueueLength - streamNextOffset + playerByteOffset;
-    }
-
-    return offset * 8 / bitsPerSample;
+    if (info.width == 0.5f) return info.channels * (4 + (info.dataalign - 1) / 2);
+    return info.channels * (int)info.width;
 }
 
-/*
-==============
-openal_channel_two_d_stream::buffer_frequency
-==============
-*/
-U32 openal_channel_two_d_stream::buffer_frequency() const
+void openal_channel_two_d_stream::set_sample_loop_block(S32 start, S32 end)
 {
-    unsigned int bufferId;
-    ALint        freq = 0;
-
-    bufferId = (currentBuf - 1) % MAX_STREAM_BUFFERS;
-    qalGetBufferi(buffers[bufferId], AL_FREQUENCY, &freq);
-    alDieIfError();
-
-    return freq;
+    if (!streamHandle) return;
+    const auto& info = static_cast<snd_stream_t *>(streamHandle)->info;
+    if (end < 0) end = info.samples;
+    int block = std::max(info.dataalign, 1);
+    if (start < 0 || end <= start || end > info.samples || start % block || end % block) return;
+    loopStart = start;
+    loopEnd = end;
+    // A short loop can end inside the buffer primed by queue_stream().
+    if (nextFrame > loopEnd) set_sample_offset(std::min(sample_offset(), loopEnd - 1));
 }
 
-/*
-==============
-openal_channel_two_d_stream::set_sample_offset
-==============
-*/
-void openal_channel_two_d_stream::set_sample_offset(U32 offset)
+bool openal_channel_two_d_stream::seek_stream(unsigned frame)
 {
-    snd_stream_t *stream;
-    unsigned int  bytesToRead, bytesRead;
-    unsigned int  byteOffset;
-    unsigned int  bitsPerSample;
-    unsigned int  streamPosition;
-    ALuint        format;
-    ALint         numQueuedBuffers;
-    bool          bWasPlaying;
-    char          rawData[MAX_BUFFER_SAMPLES * 2 * 2];
-
-    if (!streaming) {
-        return;
+    auto *stream = static_cast<snd_stream_t *>(streamHandle);
+    if (!stream || frame < nextFrame) {
+        if (stream) S_CodecCloseStream(stream);
+        streamHandle = stream = S_CodecOpenStream(fileName);
+        nextFrame = 0;
     }
-
-    stream         = (snd_stream_t *)streamHandle;
-    streamPosition = getCurrentStreamPosition();
-    bitsPerSample  = getBitsPerSample();
-    byteOffset     = offset * bitsPerSample / 8;
-
-    if (byteOffset >= streamPosition && byteOffset < streamNextOffset) {
-        //
-        // Sample is in the currently streamed data
-        //
-        qalSourcei(source, AL_BYTE_OFFSET, byteOffset - streamPosition);
-        alDieIfError();
-
-        return;
+    if (!stream || !S_OPENAL_Format(stream->info.width, stream->info.channels) ||
+        stream->info.rate != streamRate || frame >= (unsigned)stream->info.samples) return false;
+    const int block = streamBlockBytes(stream->info);
+    const int frames = std::max(stream->info.dataalign, 1);
+    byte scratch[MAX_BUFFER_SAMPLES * 4];
+    if (block <= 0 || block > sizeof(scratch)) return false;
+    frame -= frame % frames;
+    while (nextFrame < frame) {
+        unsigned blocks = std::min<unsigned>((frame - nextFrame) / frames, sizeof(scratch) / block);
+        int bytes = blocks * block;
+        int read = S_CodecReadStream(stream, bytes, scratch);
+        if (read <= 0 || read > bytes || read % block) return false;
+        nextFrame += read / block * frames;
     }
-
-    bWasPlaying = is_playing();
-
-    if (stream) {
-        if (byteOffset < streamPosition) {
-            //
-            // New offset is before the current offset,
-            // reload the stream from the beginning
-            //
-            S_CodecCloseStream(stream);
-            streamHandle = NULL;
-        } else if (byteOffset >= stream->info.size) {
-            //
-            // This shouldn't happen unless the file is different
-            // from the one used while saving
-            //
-            byteOffset %= stream->info.size;
-            S_CodecCloseStream(stream);
-            streamHandle = NULL;
-        }
-    }
-
-    if (!streamHandle) {
-        streamHandle = S_CodecLoad(this->fileName, NULL);
-        if (!streamHandle) {
-            clear_stream();
-            return;
-        }
-
-        stream           = (snd_stream_t *)streamHandle;
-        streamNextOffset = 0;
-    }
-
-    while (streamNextOffset <= byteOffset) {
-        streamPosition = streamNextOffset;
-
-        bytesToRead = Q_min(MAX_BUFFER_SAMPLES * stream->info.width * stream->info.channels, sizeof(rawData));
-        bytesRead   = S_CodecReadStream(stream, bytesToRead, rawData);
-        if (!bytesRead) {
-            clear_stream();
-            return;
-        }
-
-        streamNextOffset += bytesRead;
-    }
-
-    //
-    // Stop the sound and remove all buffers from the queue
-    //
-    qalSourceStop(source);
-    alDieIfError();
-
-    //
-    // Remove all buffers from the queue
-    //
-    numQueuedBuffers = 0;
-    qalGetSourcei(source, AL_BUFFERS_QUEUED, &numQueuedBuffers);
-    alDieIfError();
-
-    while (numQueuedBuffers--) {
-        ALuint b;
-        qalSourceUnqueueBuffers(source, 1, &b);
-        alDieIfError();
-    }
-
-    format = S_OPENAL_Format(stream->info.width, stream->info.channels);
-
-    qalBufferData(buffers[currentBuf], format, rawData, bytesRead, stream->info.rate);
-    alDieIfError();
-
-    qalSourceQueueBuffers(source, 1, &buffers[currentBuf]);
-    alDieIfError();
-    currentBuf = (currentBuf + 1) % MAX_STREAM_BUFFERS;
-
-    //
-    // Now set the source offset
-    //
-    qalSourcei(source, AL_BYTE_OFFSET, byteOffset - streamPosition);
-    alDieIfError();
-
-    if (bWasPlaying) {
-        //
-        // The sound was stopped when re-streaming
-        //
-        play();
-    }
-}
-
-/*
-==============
-openal_channel_two_d_stream::queue_stream
-==============
-*/
-bool openal_channel_two_d_stream::queue_stream(const char *fileName)
-{
-    snd_stream_t *stream;
-    unsigned int  bytesToRead, bytesRead;
-    ALint         freq   = 0;
-    ALuint        format = 0;
-    ALuint        old    = 0;
-    char          rawData[MAX_BUFFER_SAMPLES * 2 * 2];
-
-    // Store the filename so it can be looped later
-    Q_strncpyz(this->fileName, fileName, sizeof(this->fileName));
-    clear_stream();
-
-    sampleLoopCount = 1;
-
-    //
-    // Load the file
-    //
-    streamHandle = S_CodecLoad(this->fileName, NULL);
-    if (!streamHandle) {
-        return false;
-    }
-    stream = (snd_stream_t *)streamHandle;
-
-    iStartTime = cl.serverTime;
-    iEndTime   = (int)(cl.serverTime + (stream->info.samples / stream->info.rate * 1000.f));
-
-    format = S_OPENAL_Format(stream->info.width, stream->info.channels);
-    if (!format) {
-        Com_Printf(
-            "OpenAL: Bad Wave file (%d channels, %d bits) [%s].\n",
-            pSfx->info.channels,
-            (int)(pSfx->info.width * 8.f),
-            pSfx->name
-        );
-
-        S_CodecCloseStream(stream);
-        return false;
-    }
-
-    qalGenBuffers(MAX_STREAM_BUFFERS, buffers);
-    alDieIfError();
-
-    // Read a smaller sample
-    bytesToRead = Q_min(MAX_BUFFER_SAMPLES * stream->info.width * stream->info.channels, sizeof(rawData));
-    bytesRead   = S_CodecReadStream(stream, bytesToRead, rawData);
-    if (!bytesRead) {
-        // Valid stream but no data?
-        return true;
-    }
-
-    streamNextOffset = bytesRead;
-
-    qalBufferData(buffers[currentBuf], format, rawData, bytesRead, stream->info.rate);
-    alDieIfError();
-
-    qalSourceQueueBuffers(source, 1, &buffers[currentBuf]);
-    alDieIfError();
-
-    currentBuf = (currentBuf + 1) % MAX_STREAM_BUFFERS;
-
-    streaming = true;
-
     return true;
 }
 
-/*
-==============
-openal_channel_two_d_stream::clear_stream
-==============
-*/
-void openal_channel_two_d_stream::clear_stream()
+bool openal_channel_two_d_stream::queue_buffer()
 {
-    if (!streaming) {
-        return;
+    auto *stream = static_cast<snd_stream_t *>(streamHandle);
+    if (!stream) return false;
+    if (nextFrame >= loopEnd) {
+        if (sampleLoopCount && ++sampleLooped >= sampleLoopCount) return false;
+        if (!seek_stream(loopStart)) return false;
+        stream = static_cast<snd_stream_t *>(streamHandle);
     }
+    const auto& info = stream->info;
+    const int block = streamBlockBytes(info), frames = std::max(info.dataalign, 1);
+    byte data[MAX_BUFFER_SAMPLES * 4];
+    if (block <= 0 || block > sizeof(data)) return false;
+    unsigned blocks = std::min<unsigned>((loopEnd - nextFrame) / frames, sizeof(data) / block);
+    blocks = std::min<unsigned>(blocks, std::max(1, MAX_BUFFER_SAMPLES / frames));
+    const int requested = blocks * block;
+    int read = S_CodecReadStream(stream, requested, data);
+    if (read <= 0 || read > requested || read % block) return false;
+    const ALuint buf = buffers[currentBuf];
+#ifdef AL_SOFT_block_alignment
+    if (soft_block_align) qalBufferi(buf, AL_UNPACK_BLOCK_ALIGNMENT_SOFT, frames);
+#endif
+    qalBufferData(buf, S_OPENAL_Format(info.width, info.channels), data, read, info.rate);
+    if (qalGetError() != AL_NO_ERROR) return false;
+    qalSourceQueueBuffers(source, 1, &buf);
+    if (qalGetError() != AL_NO_ERROR) return false;
+    frameStart[currentBuf] = nextFrame;
+    frameCount[currentBuf] = read / block * frames;
+    nextFrame += frameCount[currentBuf];
+    currentBuf = (currentBuf + 1) % MAX_STREAM_BUFFERS;
+    return true;
+}
 
+void openal_channel_two_d_stream::update()
+{
+    if (!streaming) return;
+    ALint state = sample_status();
+    if (state == AL_PAUSED || state == AL_INITIAL) return;
+    ALint processed = 0, queued = 0;
+    qalGetSourcei(source, AL_BUFFERS_PROCESSED, &processed);
+    while (processed-- > 0) {
+        ALuint buf;
+        qalSourceUnqueueBuffers(source, 1, &buf);
+        if (qalGetError() != AL_NO_ERROR) { clear_stream(); return; }
+    }
+    qalGetSourcei(source, AL_BUFFERS_QUEUED, &queued);
+    while (queued < MAX_STREAM_BUFFERS && streamHandle) {
+        if (!queue_buffer()) {
+            if (streamHandle) S_CodecCloseStream(static_cast<snd_stream_t *>(streamHandle));
+            streamHandle = nullptr;
+            break;
+        }
+        ++queued;
+    }
+    if (!queued) clear_stream();
+    else if (!is_playing()) play();
+}
+
+U32 openal_channel_two_d_stream::sample_offset()
+{
+    if (!streaming) return 0;
+    ALint queued = 0, frame = 0;
+    qalGetSourcei(source, AL_BUFFERS_QUEUED, &queued);
+    qalGetSourcei(source, AL_SAMPLE_OFFSET, &frame);
+    for (int i = 0; i < queued; ++i) {
+        unsigned index = (currentBuf + MAX_STREAM_BUFFERS - queued + i) % MAX_STREAM_BUFFERS;
+        if ((unsigned)frame < frameCount[index]) return frameStart[index] + frame;
+        frame -= frameCount[index];
+    }
+    return nextFrame;
+}
+
+U32 openal_channel_two_d_stream::buffer_frequency() const
+{
+    return streaming ? streamRate : 0;
+}
+
+void openal_channel_two_d_stream::set_sample_offset(U32 frame)
+{
+    if (!streaming || !loopEnd) return;
+    bool playing = is_playing(), pausedState = is_paused();
     qalSourceStop(source);
     qalSourcei(source, AL_BUFFER, 0);
-    qalDeleteBuffers(MAX_STREAM_BUFFERS, buffers);
-
-    if (streamHandle) {
-        S_CodecCloseStream((snd_stream_t *)streamHandle);
+    qalSourceRewind(source);
+    if (!seek_stream(frame % loopEnd) || !queue_buffer()) {
+        clear_stream();
+        return;
     }
-
-    fileName[0]  = 0;
-    streamHandle = NULL;
-
-    currentBuf       = 0;
-    streamNextOffset = 0;
-    streaming        = false;
-    sampleLooped     = 0;
+    if (playing || pausedState) play();
+    if (pausedState) pause();
 }
 
-/*
-==============
-openal_channel_two_d_stream::getQueueLength
-
-Return the total length of all buffers being streamed.
-==============
-*/
-unsigned int openal_channel_two_d_stream::getQueueLength() const
+bool openal_channel_two_d_stream::queue_stream(const char *path)
 {
-    ALint        numQueuedBuffers = 0;
-    unsigned int totalQueueLength = 0;
-    unsigned int bufferId;
-    unsigned int i;
-
-    qalGetSourcei(source, AL_BUFFERS_QUEUED, &numQueuedBuffers);
-    alDieIfError();
-
-    for (i = 0; i < numQueuedBuffers; i++) {
-        ALint bufferSize = 0;
-
-        bufferId = (currentBuf - i - 1) % MAX_STREAM_BUFFERS;
-        qalGetBufferi(buffers[bufferId], AL_SIZE, &bufferSize);
-
-        totalQueueLength += bufferSize;
+    clear_stream();
+    Q_strncpyz(fileName, path, sizeof(fileName));
+    auto *stream = S_CodecOpenStream(fileName);
+    if (!stream) return false;
+    streamHandle = stream;
+    const auto& info = stream->info;
+    if (!S_OPENAL_Format(info.width, info.channels) || info.rate <= 0 || info.samples <= 0) {
+        clear_stream();
+        return false;
     }
-
-    return totalQueueLength;
+    streamRate = iBaseRate = info.rate;
+    iStartTime = cl.serverTime;
+    iEndTime = cl.serverTime + (int)((int64_t)info.samples * 1000 / info.rate);
+    loopStart = nextFrame = sampleLooped = currentBuf = 0;
+    loopEnd = info.samples;
+    sampleLoopCount = 1;
+    qalGenBuffers(MAX_STREAM_BUFFERS, buffers);
+    if (qalGetError() != AL_NO_ERROR || !queue_buffer()) {
+        clear_stream();
+        return false;
+    }
+    streaming = true;
+    return true;
 }
 
-/*
-==============
-openal_channel_two_d_stream::getCurrentStreamPosition
-
-Return the current position in the sound being streamed.
-==============
-*/
-unsigned int openal_channel_two_d_stream::getCurrentStreamPosition() const
+void openal_channel_two_d_stream::clear_stream()
 {
-    unsigned int queueLength = getQueueLength();
-
-    if (streamNextOffset >= queueLength) {
-        return streamNextOffset - queueLength;
-    } else if (streamHandle) {
-        snd_stream_t *stream = (snd_stream_t *)streamHandle;
-        return (stream->info.size + streamNextOffset - queueLength) % stream->info.size;
-    } else {
-        return queueLength - streamNextOffset;
+    if (buffers[0]) {
+        qalSourceStop(source);
+        qalSourcei(source, AL_BUFFER, 0);
+        qalSourceRewind(source);
+        qalDeleteBuffers(MAX_STREAM_BUFFERS, buffers);
+        memset(buffers, 0, sizeof(buffers));
     }
-}
-
-/*
-==============
-openal_channel_two_d_stream::getBitsPerSample
-
-Return the number of bytes per sample.
-It assumes that all pending buffers have the same channels and bits.
-==============
-*/
-unsigned int openal_channel_two_d_stream::getBitsPerSample() const
-{
-    unsigned int bufferId;
-    ALint        bits = 0, channels = 0;
-
-    bufferId = (currentBuf - 1) % MAX_STREAM_BUFFERS;
-    qalGetBufferi(buffers[bufferId], AL_BITS, &bits);
-    alDieIfError();
-    qalGetBufferi(buffers[bufferId], AL_CHANNELS, &channels);
-    alDieIfError();
-
-    return bits * channels;
+    if (streamHandle) S_CodecCloseStream(static_cast<snd_stream_t *>(streamHandle));
+    streamHandle = nullptr;
+    fileName[0] = 0;
+    streaming = false;
 }

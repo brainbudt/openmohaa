@@ -26,45 +26,43 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #    include <SDL.h>
 #endif
 
+#include <limits.h>
 #include "../qcommon/qcommon.h"
 
 static SDL_Cursor *cursor = NULL;
-static SDL_Surface *cursor_surface = NULL;
-static byte *cursor_image_data = NULL;
-static pCursorFree cursor_free = NULL;
-
-void IN_GetMousePosition(int *x, int *y) {
-    SDL_GetMouseState(x, y);
-}
-
+// SDL copies the surface pixels into the new cursor. Release the input image
+// while its renderer callback is still valid, including on construction failure.
 qboolean IN_SetCursorFromImage(const byte *pic, int width, int height, pCursorFree cursorFreeFn) {
-    IN_FreeCursor();
-
-    cursor_surface = SDL_CreateRGBSurfaceWithFormatFrom(pic, width, height, 32, 4 * width, SDL_PIXELFORMAT_ABGR8888);
-    if (!cursor_surface) {
+    SDL_Cursor *newCursor = NULL;
+    SDL_Surface *surface = NULL;
+    if (pic && width > 0 && width <= INT_MAX / 4 && height > 0) {
+        surface = SDL_CreateRGBSurfaceWithFormatFrom((void *)pic, width, height, 32,
+            4 * width, SDL_PIXELFORMAT_ABGR8888);
+    }
+    if (surface) {
+        newCursor = SDL_CreateColorCursor(surface, 0, 0);
+        SDL_FreeSurface(surface);
+    }
+    if (pic && cursorFreeFn) {
+        cursorFreeFn((byte *)pic);
+    }
+    if (!newCursor) {
         return qfalse;
     }
-
-    cursor = SDL_CreateColorCursor(cursor_surface, 0, 0);
-    SDL_SetCursor(cursor);
-
+    IN_FreeCursor();
+    SDL_SetCursor(newCursor);
+    cursor = newCursor;
     return qtrue;
 }
 
-void IN_FreeCursor() {
+void IN_FreeCursor(void) {
     if (cursor) {
         SDL_FreeCursor(cursor);
-    }
-    if (cursor_surface) {
-        SDL_FreeSurface(cursor_surface);
-    }
-    if (cursor_image_data) {
-        cursor_free(cursor_image_data);
-        cursor_image_data = NULL;
+        cursor = NULL;
     }
 }
 
-qboolean IN_IsCursorActive()
+qboolean IN_IsCursorActive(void)
 {
     return SDL_GetRelativeMouseMode() == SDL_TRUE;
 }

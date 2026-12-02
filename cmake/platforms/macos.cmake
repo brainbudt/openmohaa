@@ -15,9 +15,11 @@ list(APPEND CLIENT_LIBRARIES "-framework IOKit")
 list(APPEND RENDERER_LIBRARIES "-framework OpenGL")
 
 set(CMAKE_OSX_DEPLOYMENT_TARGET 11.0)
-set(CMAKE_OSX_ARCHITECTURES arm64;x86_64)
+if(NOT CMAKE_OSX_ARCHITECTURES)
+    set(CMAKE_OSX_ARCHITECTURES arm64;x86_64)
+endif()
 
-if(BUILD_MACOS_APP)
+if(BUILD_MACOS_APP AND BUILD_CLIENT)
     set(CLIENT_EXECUTABLE_OPTIONS MACOSX_BUNDLE)
     list(APPEND POST_CONFIGURE_FUNCTIONS finish_macos_app)
 endif()
@@ -102,6 +104,30 @@ if(NOT "$ENV{APPLE_CERTIFICATE_ID}" STREQUAL "")
         endforeach()
     endfunction()
 endif()
+
+if(BUILD_MACOS_APP AND BUILD_CLIENT AND BUILD_GAME_LIBRARIES)
+    # Register module copies after any module code-signing commands.
+    list(APPEND POST_CONFIGURE_FUNCTIONS stage_macos_game_modules)
+endif()
+
+function(stage_macos_game_modules)
+    set(bundle_bin "$<TARGET_BUNDLE_CONTENT_DIR:${CLIENT_BINARY}>/MacOS")
+    set(modules ${GAME_MODULE_BINARY_BASEGAME} ${CGAME_MODULE_BINARY_BASEGAME})
+    foreach(module IN LISTS modules)
+        add_custom_command(TARGET ${module} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E make_directory "${bundle_bin}"
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:${module}>" "${bundle_bin}"
+            VERBATIM)
+        list(APPEND module_files "$<TARGET_FILE:${module}>")
+    endforeach()
+
+    # Restore missing bundle copies even when the client and modules are up to date.
+    add_custom_target(stage_game_modules
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${bundle_bin}"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${module_files} "${bundle_bin}"
+        VERBATIM)
+    add_dependencies(${CLIENT_BINARY} stage_game_modules)
+endfunction()
 
 set(CPACK_GENERATOR "DragNDrop")
 

@@ -21,6 +21,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
 #include "ui_local.h"
+#include <algorithm>
+#include <string>
 #include "../qcommon/localization.h"
 
 Event EV_Time_Dragged
@@ -51,6 +53,7 @@ Event EV_UIMultiLineEdit_SetEdit
 CLASS_DECLARATION(UIWidget, UIMultiLineEdit, NULL) {
     {&W_LeftMouseDown,                    &UIMultiLineEdit::MouseDown      },
     {&W_LeftMouseUp,                      &UIMultiLineEdit::MouseUp        },
+    {&W_MouseCanceled,                    &UIMultiLineEdit::MouseUp        },
     {&W_LeftMouseDragged,                 &UIMultiLineEdit::MouseDragged   },
     {&EV_Time_Dragged,                    &UIMultiLineEdit::DragTimer      },
     {&W_SizeChanged,                      &UIMultiLineEdit::SizeChanged    },
@@ -551,12 +554,10 @@ qboolean UIMultiLineEdit::KeyEvent(int key, unsigned int time)
             break;
         }
     case K_INS:
-        if (!IsSelectionEmpty()) {
-            if (uii.Sys_IsKeyDown(K_CTRL)) {
-                CopySelection();
-            } else if (uii.Sys_IsKeyDown(K_SHIFT)) {
-                PasteSelection();
-            }
+        if (uii.Sys_IsKeyDown(K_CTRL)) {
+            CopySelection();
+        } else if (uii.Sys_IsKeyDown(K_SHIFT)) {
+            PasteSelection();
         }
         break;
     case K_DEL:
@@ -795,36 +796,53 @@ void UIMultiLineEdit::CopySelection(void)
 
 void UIMultiLineEdit::PasteSelection(void)
 {
-    str sel;
-    int i;
-
-    // variable added in OPM as str cannot handle NULL assignment
-    // we can get NULL here if clipboard is empty/couldn't be retrieved
-    const char *clipboardData = uii.Sys_GetClipboard();
-    if (clipboardData == NULL) {
+    if (!m_edit) {
         return;
     }
 
-    sel = clipboardData;
+    const char *clipboard = uii.Sys_GetClipboard();
+    if (!clipboard) {
+        return;
+    }
+
+    std::string text(clipboard);
+    text.erase(std::remove_if(text.begin(), text.end(), [](unsigned char ch) {
+        return ch < ' ' && ch != '\t' && ch != '\n';
+    }), text.end());
+    if (text.empty()) {
+        return;
+    }
 
     DeleteSelection();
-
-    for (i = 0; i < sel.length(); i++) {
-        if (sel[i] == '\n') {
-            CharEvent('\r');
-        } else if (sel[i] == '\r') {
-            // Changed in OPM:
-            // NOP, drop CR characters.
-            // On Linux/Mac they aren't present anyway,
-            // on Windows we already have LF chars next to them.
-            // The filtering for CR on the Windows side was originally done
-            // in Sys_GetWholeClipboard with a "manual" selective strcpy,
-            // but here we iterate over all characters of the clipboard anyways,
-            // so this feels like a better place to do the filtering.
-        } else {
-            CharEvent(sel[i]); // FIXME: this is VERY slow and jams up the EventQueue!
-        }
+    str& line = LineFromLineNumber(m_selection.begin.line, false);
+    const int column = m_selection.begin.column;
+    const str suffix(line.c_str() + column);
+    if (line.length() > column) {
+        line.CapLength(column);
     }
+
+    // Keep the list iterator at the insertion point as each complete line is added.
+    size_t start = 0;
+    for (;;) {
+        const size_t newline = text.find('\n', start);
+        const size_t end = newline == std::string::npos ? text.size() : newline;
+        m_lines.getCurrent() += str(text.c_str() + start, end - start);
+        if (newline == std::string::npos) {
+            break;
+        }
+        str empty;
+        m_lines.InsertAfterCurrent(empty);
+        m_lines.IterateNext();
+        ++m_selection.begin.line;
+        start = newline + 1;
+    }
+
+    m_selection.begin.column = m_lines.getCurrent().length();
+    m_selection.end = m_selection.begin;
+    m_lines.getCurrent() += suffix;
+    m_changed = true;
+    m_vertscroll->setNumItems(m_lines.getCount());
+    EnsureSelectionPointVisible(m_selection.end);
 }
 
 UIPoint2D UIMultiLineEdit::getEndSelPoint(void)

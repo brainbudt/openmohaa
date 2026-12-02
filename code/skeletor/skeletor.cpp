@@ -25,6 +25,12 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "q_shared.h"
 #include "qcommon.h"
 #include "skeletor.h"
+
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_skeletor.h"
+static_assert(offsetof(skanGameFrame, nFrameNum) == 0 && offsetof(skanGameFrame, nPrevFrameIndex) == 2 &&
+              offsetof(skanGameFrame, pChannelData) == 4 && sizeof(skanGameFrame) == 8);
+#endif
 #include "../corepp/tiki.h"
 
 #define EPSILON 0.000000000001f
@@ -105,6 +111,11 @@ SkelVec3 skelAnimDataGameHeader_s::GetDeltaOverTime(float time1, float time2)
     int      currFrame;
     float    s, d;
 
+    if (!m_frame || numFrames <= 0 || frameTime <= 0 || time1 < 0 || time2 <= time1) {
+        delta.set(0, 0, 0);
+        return delta;
+    }
+
     deltaWeight1 = time1 / frameTime;
     deltaWeight2 = time2 / frameTime;
     frameNum1    = ceil(deltaWeight1);
@@ -154,6 +165,10 @@ float skelAnimDataGameHeader_s::GetAngularDeltaOverTime(float time1, float time2
     int   currFrame;
     float s, d;
 
+    if (!m_frame || numFrames <= 0 || frameTime <= 0 || time1 < 0 || time2 <= time1) {
+        return 0.0f;
+    }
+
     deltaWeight1 = time1 / frameTime;
     deltaWeight2 = time2 / frameTime;
     frameNum1    = ceil(deltaWeight1);
@@ -173,7 +188,7 @@ float skelAnimDataGameHeader_s::GetAngularDeltaOverTime(float time1, float time2
         delta += m_frame[frameNum2 % numFrames].angleDelta * s;
     } else {
         s     = s - (1.0 - d);
-        delta = m_frame[frameNum2 % numFrames].angleDelta;
+        delta = m_frame[frameNum2 % numFrames].angleDelta * s;
     }
 
     if (delta > -0.001f && delta < 0.001f) {
@@ -220,20 +235,17 @@ skeletor_c::skeletor_c(dtiki_t *tiki)
 
     m_Tiki = tiki;
 
-    m_morphTargetList.InitChannels();
-    m_morphTargetList.ZeroChannels();
-
     m_frameBounds[0].set(-32, -32, 0);
     m_frameBounds[1].set(32, 32, 28);
     m_frameRadius                 = 64;
     m_frameList.numActionFrames   = 0;
     m_frameList.numMovementFrames = 0;
-    m_targetLookLeft              = 0;
-    m_targetLookRight             = 0;
-    m_targetLookUp                = 0;
-    m_targetLookDown              = 0;
-    m_targetLookCrossed           = 0;
-    m_targetBlink                 = 0;
+    m_targetLookLeft              = -1;
+    m_targetLookRight             = -1;
+    m_targetLookUp                = -1;
+    m_targetLookDown              = -1;
+    m_targetLookCrossed           = -1;
+    m_targetBlink                 = -1;
 
     VectorClear(m_eyeTargetPos);
     VectorClear(m_eyePrevTargetPos);
@@ -249,7 +261,6 @@ skeletor_c::skeletor_c(dtiki_t *tiki)
         LoadMorphTargetNames(skelmodel);
     }
 
-    m_morphTargetList.PackChannels();
     m_headBoneIndex = m_Tiki->GetBoneNumFromName("Bip01 Head");
 }
 
@@ -261,7 +272,6 @@ skeletor_c::~skeletor_c()
         delete m_bone[i];
     }
 
-    m_morphTargetList.CleanUpChannels();
     Skel_Free(m_bone);
     m_bone = NULL;
 }
@@ -412,7 +422,7 @@ void skeletor_c::SetPose(
     for (blendNum = 0; blendNum < MAX_FRAMEINFOS; blendNum++) {
         const frameInfo_t& currentFrame = frameInfo[blendNum];
 
-        if (animWeight < currentFrame.weight) {
+        if (currentFrame.index >= 0 && currentFrame.index < m_Tiki->a->num_anims && animWeight < currentFrame.weight) {
             animWeight = currentFrame.weight;
         }
     }
@@ -428,7 +438,7 @@ void skeletor_c::SetPose(
 
         // Added in 2.0.
         //  Validate the index number
-        if (currentFrame.index < 0 || currentFrame.index > m_Tiki->a->num_anims) {
+        if (currentFrame.index < 0 || currentFrame.index >= m_Tiki->a->num_anims) {
             continue;
         }
 
@@ -639,6 +649,7 @@ void SkeletorGetAnimFrame2(
 
     for (i = 0; i < numBones; i++) {
         VectorCopy(newFrame->bones[i][3], bones[i].offset);
+        bones[i].offset[3] = 0.0f;
         bones[i].matrix[0][0] = newFrame->bones[i][0][0];
         bones[i].matrix[0][1] = newFrame->bones[i][0][1];
         bones[i].matrix[0][2] = newFrame->bones[i][0][2];
@@ -756,6 +767,7 @@ void SkeletorGetAnimFrame(
 
     for (i = 0; i < numBones; i++) {
         VectorCopy(newFrame->bones[i][3], bones[i].offset);
+        bones[i].offset[3] = 0.0f;
         bones[i].matrix[0][0] = newFrame->bones[i][0][0];
         bones[i].matrix[0][1] = newFrame->bones[i][0][1];
         bones[i].matrix[0][2] = newFrame->bones[i][0][2];
@@ -864,6 +876,7 @@ void TIKI_GetSkelAnimFrameInternal2(
 
     for (i = 0; i < numBones; i++) {
         VectorCopy(newFrame->bones[i][3], bones[i].offset);
+        bones[i].offset[3] = 0.0f;
         bones[i].matrix[0][0] = newFrame->bones[i][0][0];
         bones[i].matrix[0][1] = newFrame->bones[i][0][1];
         bones[i].matrix[0][2] = newFrame->bones[i][0][2];
@@ -971,6 +984,7 @@ void TIKI_GetSkelAnimFrameInternal(
 
     for (i = 0; i < numBones; i++) {
         VectorCopy(newFrame->bones[i][3], bones[i].offset);
+        bones[i].offset[3] = 0.0f;
         bones[i].matrix[0][0] = newFrame->bones[i][0][0];
         bones[i].matrix[0][1] = newFrame->bones[i][0][1];
         bones[i].matrix[0][2] = newFrame->bones[i][0][2];
@@ -1070,6 +1084,10 @@ int skeletor_c::GetMorphWeightFrame(int index, float time, int *data)
 
 float DecodeFrameValue(skanChannelHdr *channelFrames, int desiredFrameNum)
 {
+#ifdef USE_RUST_CORE
+    float *sample = mohaa_skeletor_decode_frame(channelFrames->ary_frames, channelFrames->nFramesInChannel, 1, desiredFrameNum);
+    return sample ? sample[0] : 0.0f;
+#else
     skanGameFrame *foundFrame;
     size_t         frameSize;
     int            i;
@@ -1091,6 +1109,7 @@ float DecodeFrameValue(skanChannelHdr *channelFrames, int desiredFrameNum)
     }
 
     return foundFrame->pChannelData[0];
+#endif
 }
 
 int skeletor_c::GetMorphWeightFrame(int *data)
@@ -1102,10 +1121,11 @@ int skeletor_c::GetMorphWeightFrame(int *data)
     int   modelChannelNum;
     float channelData;
 
-    numTargets = m_morphTargetList.NumChannels();
+    numTargets = static_cast<int>(m_morphChannels.size());
 
-    if (!numTargets) {
-        return 0;
+    // A null destination queries the complete range before the renderer reserves it.
+    if (!data || !numTargets) {
+        return numTargets;
     }
 
     memset(data, 0, sizeof(*data) * numTargets);
@@ -1116,7 +1136,7 @@ int skeletor_c::GetMorphWeightFrame(int *data)
 
         if (weight > 0.001) {
             for (modelChannelNum = 0; modelChannelNum < numTargets; modelChannelNum++) {
-                animChannelNum = m_morphTargetList.GlobalChannel(modelChannelNum);
+                animChannelNum = m_morphChannels[modelChannelNum];
                 animChannelNum = blendInfo.pAnimationData->channelList.LocalChannel(animChannelNum);
 
                 if (animChannelNum >= 0) {
@@ -1134,7 +1154,7 @@ int skeletor_c::GetMorphWeightFrame(int *data)
 
         if (weight > 0.001) {
             for (modelChannelNum = 0; modelChannelNum < numTargets; modelChannelNum++) {
-                animChannelNum = m_morphTargetList.GlobalChannel(modelChannelNum);
+                animChannelNum = m_morphChannels[modelChannelNum];
                 animChannelNum = blendInfo.pAnimationData->channelList.LocalChannel(animChannelNum);
 
                 if (animChannelNum >= 0) {
@@ -1152,24 +1172,16 @@ int skeletor_c::GetMorphWeightFrame(int *data)
         SkelMat4        invHeadOrient;
         invHeadOrient.TransposeRotOf(headOrient);
 
-        SkelVec3 temp = lookPos;
-        lookPos[0]    = temp[0] * invHeadOrient[0][0] * temp[1] * invHeadOrient[1][0] + temp[2] * invHeadOrient[2][0];
-        lookPos[1]    = temp[0] * invHeadOrient[0][1] * temp[1] * invHeadOrient[1][1] + temp[2] * invHeadOrient[2][1];
-        lookPos[2]    = temp[0] * invHeadOrient[0][2] * temp[1] * invHeadOrient[1][2] + temp[2] * invHeadOrient[2][2];
-
-        float lookLeftAmount = lookPos[2] * 100 + data[m_targetLookLeft] - data[m_targetLookRight];
-        float lookUpAmount   = lookPos[0] * 100 + data[m_targetLookUp] - data[m_targetLookDown];
-
-        const float s = VectorLengthSquared(lookPos);
-
-        if (s == 0.0) {
-            lookPos[0] = 1.0;
-        } else if (s != 1.0) {
-            float l = 1.0 / sqrt(s);
-            VectorScale(lookPos, l, lookPos);
+        const SkelVec3 temp = lookPos;
+        for (int axis = 0; axis < 3; ++axis) {
+            lookPos[axis] = temp[0] * invHeadOrient[0][axis] + temp[1] * invHeadOrient[1][axis]
+                          + temp[2] * invHeadOrient[2][axis];
         }
 
         if (m_targetLookLeft >= 0 && m_targetLookRight >= 0 && m_targetLookUp >= 0 && m_targetLookDown >= 0) {
+            float lookLeftAmount = lookPos[2] * 100 + data[m_targetLookLeft] - data[m_targetLookRight];
+            float lookUpAmount   = lookPos[0] * 100 + data[m_targetLookUp] - data[m_targetLookDown];
+
             if (lookLeftAmount > 0.0) {
                 if (lookLeftAmount > 100.0) {
                     lookLeftAmount = 100.0;
@@ -1186,7 +1198,7 @@ int skeletor_c::GetMorphWeightFrame(int *data)
                 data[m_targetLookRight] = -lookLeftAmount;
             }
 
-            if (m_targetLookUp > 0.0) {
+            if (lookUpAmount > 0.0) {
                 if (lookUpAmount > 100.0) {
                     lookUpAmount = 100.0;
                 }
@@ -1211,9 +1223,10 @@ int skeletor_c::GetMorphWeightFrame(int *data)
 
         sysMilliseconds = Sys_Milliseconds();
 
-        if (sysMilliseconds > m_timeNextBlink) {
-            if (sysMilliseconds <= m_timeNextBlink + 250) {
-                blinkAmount = sysMilliseconds - m_timeNextBlink;
+        const int elapsed = static_cast<int>(static_cast<unsigned>(sysMilliseconds) - static_cast<unsigned>(m_timeNextBlink));
+        if (elapsed > 0) {
+            if (elapsed <= 250) {
+                blinkAmount = elapsed;
 
                 if (blinkAmount > 100) {
                     blinkAmount = 250 - blinkAmount;
@@ -1227,7 +1240,7 @@ int skeletor_c::GetMorphWeightFrame(int *data)
                     data[m_targetBlink] = blinkAmount;
                 }
             } else {
-                m_timeNextBlink = rand() / 5 + sysMilliseconds - 1000;
+                m_timeNextBlink = static_cast<int>(static_cast<unsigned>(sysMilliseconds) + (rand() & 32767) / 5 - 1000);
             }
         }
     }

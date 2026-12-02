@@ -28,6 +28,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 class cLZ77
 {
+#if !defined(USE_RUST_CORE) || defined(GAME_DLL)
     static unsigned int m_pDictionary[];
 
     unsigned char *ip;
@@ -39,6 +40,7 @@ class cLZ77
     unsigned int   m_off;
     unsigned int   m_len;
     unsigned int   dindex;
+#endif
 
 public:
     cLZ77();
@@ -48,25 +50,37 @@ public:
      * 
      * @param in Input (uncompressed) buffer.
      * @param in_len Number of input bytes.
-     * @param out Output (compressed) buffer. This buffer must be 0.4% larger than the input buffer, plus one byte.
+     * @param out Output (compressed) buffer.
+     * @param out_capacity Size of the output buffer.
      * @param out_len Output length.
-     * @return Always return 0.
+     * @return 0 on success.
      */
-    int Compress(unsigned char *in, size_t in_len, unsigned char *out, size_t *out_len);
+    int Compress(unsigned char *in, size_t in_len, unsigned char *out, size_t out_capacity, size_t *out_len);
 
     /**
      * @brief Uncompress a block of data using an LZ77 decoder.
      * 
      * @param in Input (compressed) buffer.
      * @param in_len Number of input bytes.
-     * @param out Output (uncompressed) buffer. This buffer must be large enough to hold the uncompressed data.
+     * @param out Output (uncompressed) buffer. Writes are bounded by out_capacity.
+     * @param out_capacity Size of the output buffer.
      * @param out_len Output length.
-     * @return 0 on success. -1 if not enough data was read, -2 if too much data was read.
+     * @return 0 on success, a negative value on failure.
      */
-    int Decompress(unsigned char *in, size_t in_len, unsigned char *out, size_t *out_len);
+    int Decompress(unsigned char *in, size_t in_len, unsigned char *out, size_t out_capacity, size_t *out_len);
 
+#ifndef USE_RUST_CORE
+    // The standalone C++ codec oracle also uses the original unbounded API.
+    int Compress(unsigned char *in, size_t in_len, unsigned char *out, size_t *out_len)
+    {
+        return Compress(in, in_len, out, 0, out_len);
+    }
+#endif
+
+#if !defined(USE_RUST_CORE) || defined(GAME_DLL)
 private:
     unsigned int CompressData(unsigned char *in, size_t in_len, unsigned char *out, size_t *out_len);
+#endif
 };
 
 extern cLZ77 g_lz77;

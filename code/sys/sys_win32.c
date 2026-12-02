@@ -261,6 +261,17 @@ char* Sys_MicrosoftStorePath(void)
 Sys_Milliseconds
 ================
 */
+int64_t Sys_Microseconds(void)
+{
+	LARGE_INTEGER counter;
+	static LARGE_INTEGER frequency;
+	if (!frequency.QuadPart && !QueryPerformanceFrequency(&frequency))
+		Sys_Error("QueryPerformanceFrequency failed");
+	QueryPerformanceCounter(&counter);
+	return (counter.QuadPart / frequency.QuadPart) * 1000000 +
+	       (counter.QuadPart % frequency.QuadPart) * 1000000 / frequency.QuadPart;
+}
+
 int sys_timeBase;
 int Sys_Milliseconds (void)
 {

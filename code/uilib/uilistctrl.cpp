@@ -33,6 +33,7 @@ CLASS_DECLARATION(UIListBase, UIListCtrl, NULL) {
     {&W_SizeChanged,      &UIListCtrl::OnSizeChanged},
     {&W_LeftMouseDown,    &UIListCtrl::MousePressed },
     {&W_LeftMouseUp,      &UIListCtrl::MouseReleased},
+    {&W_MouseCanceled,    &UIListCtrl::MouseReleased},
     {&W_LeftMouseDragged, &UIListCtrl::MouseDragged },
     {&W_MouseEntered,     &UIListCtrl::MouseEntered },
     {NULL,                NULL                      }

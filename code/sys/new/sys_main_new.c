@@ -26,10 +26,6 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../sys_curl.h"
 #include "../sys_update_checker.h"
 
-// a pointer to the last piece of data retrieved from the clipboard is stored here,
-// so that it can be cleaned up when new data is retrieved, preventing memory leaks
-static void* clipboard_text = NULL;
-
 static void* game_library = NULL;
 static void* cgame_library = NULL;
 qboolean	GLimp_SpawnRenderThread(void (*function)(void))
@@ -141,32 +137,19 @@ Sys_GetWholeClipboard
 const char* Sys_GetWholeClipboard(void)
 {
 #ifndef DEDICATED
-    char *data = NULL;
-    char *cliptext;
-
-    if ((cliptext = SDL_GetClipboardText()) != NULL) {
-        if (cliptext[0] != 0) {
-            // It's necessary to limit buffersize to 4096 as each character
-            // is pasted via CharEvent, which is very-very slow and jams up the EventQueue.
-            // A smaller buffer doesn't jam the EventQueue up as much and avoids dropping
-            // characters that otherwise happens when the EventQueue is overloaded.
-            // FIXME: speed up paste logic so this restriction can be removed
-            size_t bufsize = Q_min(strlen(cliptext) + 1, 4096);
-
-            if (clipboard_text != NULL) {
-                // clean up previously allocated clipboard buffer
-                Z_Free(clipboard_text);
-                clipboard_text = NULL;
-            }
-
-            data = clipboard_text = Z_Malloc(bufsize);
-            // Changed in OPM:
-            // original game skips the Windows-specific '\r' (carriage return) char here!
-            Q_strncpyz(data, cliptext, bufsize);
-        }
-        SDL_free(cliptext);
+    static char text[64 * 1024 + 1];
+    char *cliptext = SDL_GetClipboardText();
+    if (!cliptext) {
+        return NULL;
     }
-    return data;
+    size_t length = strlen(cliptext);
+    if (length >= sizeof(text)) {
+        Com_Printf("Paste exceeds the 64 KiB clipboard limit.\n");
+    } else if (length) {
+        memcpy(text, cliptext, length + 1);
+    }
+    SDL_free(cliptext);
+    return length && length < sizeof(text) ? text : NULL;
 #else
     return NULL;
 #endif
@@ -260,6 +243,10 @@ void* Sys_GetGameAPI(void* parms)
         return NULL;
     }
 
+#ifdef USE_RUST_CORE
+    extern void Sys_BindRustLz(void *module);
+    Sys_BindRustLz(game_library);
+#endif
     return GetGameAPI(parms);
 }
 

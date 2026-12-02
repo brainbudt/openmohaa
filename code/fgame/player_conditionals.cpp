@@ -860,7 +860,7 @@ qboolean Player::CondJump(Conditional& condition)
         return false;
     }
 
-    return last_ucmd.upmove > 0;
+    return last_ucmd.upmove > 0 || server_jump_pressed;
 }
 
 qboolean Player::CondCrouch(Conditional& condition)
@@ -898,15 +898,7 @@ qboolean Player::CondAttackPrimary(Conditional& condition)
 {
     Weapon *weapon;
 
-    if ((client->ps.pm_flags & PMF_FROZEN) || (flags & FL_IMMOBILE)) {
-        return false;
-    }
-
-    if (g_gametype->integer != GT_SINGLE_PLAYER && !m_bAllowFighting) {
-        return false;
-    }
-
-    if (!(last_ucmd.buttons & BUTTON_ATTACKLEFT)) {
+    if (!CondAttackButtonPrimary(condition)) {
         return false;
     }
 
@@ -931,22 +923,14 @@ qboolean Player::CondAttackButtonPrimary(Conditional& condition)
         return false;
     }
 
-    return (last_ucmd.buttons & BUTTON_ATTACKLEFT);
+    return (last_ucmd.buttons | server_new_buttons) & BUTTON_ATTACKLEFT;
 }
 
 qboolean Player::CondAttackSecondary(Conditional& condition)
 {
     Weapon *weapon;
 
-    if ((client->ps.pm_flags & PMF_FROZEN) || (flags & FL_IMMOBILE)) {
-        return false;
-    }
-
-    if (g_gametype->integer != GT_SINGLE_PLAYER && !m_bAllowFighting) {
-        return false;
-    }
-
-    if (!(last_ucmd.buttons & BUTTON_ATTACKRIGHT)) {
+    if (!CondAttackButtonSecondary(condition)) {
         return false;
     }
 
@@ -971,7 +955,7 @@ qboolean Player::CondAttackButtonSecondary(Conditional& condition)
         return false;
     }
 
-    return (last_ucmd.buttons & BUTTON_ATTACKRIGHT);
+    return (last_ucmd.buttons | server_new_buttons) & BUTTON_ATTACKRIGHT;
 }
 
 qboolean Player::CondPositionType(Conditional& condition)
@@ -1019,7 +1003,7 @@ qboolean Player::CondRun(Conditional& condition)
 
 qboolean Player::CondUse(Conditional& condition)
 {
-    return (last_ucmd.buttons & BUTTON_USE) != 0;
+    return ((last_ucmd.buttons | server_new_buttons) & BUTTON_USE) != 0;
 }
 
 qboolean Player::CondCanTurn(Conditional& condition)
@@ -1959,14 +1943,14 @@ Condition<Player> Player::m_conditions[] = {
     {"POSITION_TYPE",                   &Player::CondPositionType            },
     {"MOVEMENT_TYPE",                   &Player::CondMovementType            },
     {"RUN",                             &Player::CondRun                     },
-    {"USE",                             &Player::CondUse                     },
+    {"USE",                             &Player::CondUse, BUTTON_USE},
     {"LEFT",                            &Player::CondTurnLeft                },
     {"RIGHT",                           &Player::CondTurnRight               },
     {"FORWARD",                         &Player::CondForward                 },
     {"BACKWARD",                        &Player::CondBackward                },
     {"STRAFE_LEFT",                     &Player::CondStrafeLeft              },
     {"STRAFE_RIGHT",                    &Player::CondStrafeRight             },
-    {"JUMP",                            &Player::CondJump                    },
+    {"JUMP",                            &Player::CondJump, JUMP_CONDITION_MASK},
     {"CROUCH",                          &Player::CondCrouch                  },
     {"DO_JUMP_FLIP",                    &Player::CondJumpFlip                },
     {"ANIMDONE_LEGS",                   &Player::CondAnimDoneLegs            },
@@ -2027,12 +2011,10 @@ Condition<Player> Player::m_conditions[] = {
     {"ABLE_TO_DEFUSE",                  &Player::CondAbleToDefuse            },
     {"CAN_PLACE_LANDMINE",              &Player::CondCanPlaceLandmine        },
     {"IS_USING_TURRET",                 &Player::CondUsingTurret             },
-    {"ATTACK_PRIMARY",                  &Player::CondAttackPrimary
-    }, // Checks to see if there is an active weapon as well as the button being pressed
-    {"ATTACK_SECONDARY",                &Player::CondAttackSecondary
-    }, // Checks to see if there is an active weapon as well as the button being pressed
-    {"ATTACK_PRIMARY_BUTTON",           &Player::CondAttackButtonPrimary     }, // Checks to see if the left attack button is pressed
-    {"ATTACK_SECONDARY_BUTTON",         &Player::CondAttackButtonSecondary   },
+    {"ATTACK_PRIMARY",                  &Player::CondAttackPrimary, BUTTON_ATTACKLEFT},
+    {"ATTACK_SECONDARY",                &Player::CondAttackSecondary, BUTTON_ATTACKRIGHT},
+    {"ATTACK_PRIMARY_BUTTON",           &Player::CondAttackButtonPrimary, BUTTON_ATTACKLEFT},
+    {"ATTACK_SECONDARY_BUTTON",         &Player::CondAttackButtonSecondary, BUTTON_ATTACKRIGHT},
     {"CHECK_MOVEMENT_SPEED",            &Player::CondCheckMovementSpeed      },
 
     //

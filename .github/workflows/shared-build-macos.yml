@@ -33,7 +33,7 @@ jobs:
         ]
 
     name: "Building for platform macos-${{matrix.architecture.name}}"
-    runs-on: "macos-15"
+    runs-on: "macos-15-intel"
     env:
         openal-soft-branch: '1.24.3'
         wolfssl-version: 'v5.7.6-stable'
@@ -41,13 +41,18 @@ jobs:
         sdl2-branch: 'release-2.32.8'
 
     steps:
+    - name: Install Rust toolchain and targets
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: aarch64-apple-darwin, x86_64-apple-darwin
+
     ###
     # Packages
     ###
 
     - name: Install required packages
       run: |
-        brew install flex bison llvm
+        brew install flex bison llvm ninja
     # Those packages are already installed  
     #brew install git ninja cmake perl
 
@@ -57,7 +62,7 @@ jobs:
         echo "CMAKE_GENERATOR=Ninja Multi-Config" >> $GITHUB_ENV
         echo "CC=clang" >> $GITHUB_ENV
         echo "CXX=clang++" >> $GITHUB_ENV
-        echo "MACOSX_DEPLOYMENT_TARGET=10.15" >> $GITHUB_ENV
+        echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> $GITHUB_ENV
 
     ###
     # SDL

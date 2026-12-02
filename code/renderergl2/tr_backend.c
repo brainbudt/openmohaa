@@ -1876,6 +1876,7 @@ RB_ExecuteRenderCommands
 */
 void RB_ExecuteRenderCommands( const void *data ) {
 	int		t1, t2;
+	qboolean swapped = qfalse;
 
 	t1 = ri.Milliseconds ();
 
@@ -1897,6 +1898,7 @@ void RB_ExecuteRenderCommands( const void *data ) {
 			break;
 		case RC_SWAP_BUFFERS:
 			data = RB_SwapBuffers( data );
+			swapped = qtrue;
 			break;
 		case RC_SCREENSHOT:
 			data = RB_TakeScreenshotCmd( data );
@@ -1934,7 +1936,11 @@ void RB_ExecuteRenderCommands( const void *data ) {
 
 			// stop rendering
 			t2 = ri.Milliseconds ();
-			backEnd.pc.msec = t2 - t1;
+			// R_PerformanceCounters clears pc before the final list executes.
+            backEnd.pendingListMsec += t2 - t1;
+            backEnd.pc.msec = backEnd.pendingListMsec;
+            if (swapped)
+                backEnd.pendingListMsec = 0;
 			return;
 		}
 	}

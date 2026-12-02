@@ -53,9 +53,12 @@ static cvar_t *in_joystickThreshold = NULL;
 static cvar_t *in_joystickNo        = NULL;
 static cvar_t *in_joystickUseAnalog = NULL;
 
-static int vidRestartTime = 0;
+static Uint32 windowChangeTime;
+static qboolean windowChangePending;
 
 static int in_eventTime = 0;
+static Uint32 eventClockOffset;
+static int initialWindowWidth, initialWindowHeight;
 
 static SDL_Window *SDL_window = NULL;
 
@@ -327,6 +330,34 @@ static keyNum_t IN_TranslateSDLToQ3Key( SDL_Keysym *keysym, qboolean down )
 	return key;
 }
 
+// Map absolute SDL positions into the coordinate space registered by the renderer.
+static void IN_MouseToPixels(int *x, int *y)
+{
+	int width, height;
+	int pixelWidth, pixelHeight;
+	if (!SDL_window)
+		return;
+	if (SDL_GetWindowFlags(SDL_window) & SDL_WINDOW_OPENGL) {
+		SDL_GL_GetDrawableSize(SDL_window, &pixelWidth, &pixelHeight);
+	} else {
+		pixelWidth = cls.glconfig.vidWidth;
+		pixelHeight = cls.glconfig.vidHeight;
+		if (pixelWidth <= 0 || pixelHeight <= 0)
+			return;
+	}
+	SDL_GetWindowSize(SDL_window, &width, &height);
+	if (width > 0 && height > 0 && pixelWidth > 0 && pixelHeight > 0) {
+		if (x) *x = (int)((int64_t)*x * pixelWidth / width);
+		if (y) *y = (int)((int64_t)*y * pixelHeight / height);
+	}
+}
+
+void IN_GetMousePosition(int *x, int *y)
+{
+	SDL_GetMouseState(x, y);
+	IN_MouseToPixels(x, y);
+}
+
 /*
 ===============
 IN_GobbleMotionEvents
@@ -356,29 +387,17 @@ static void IN_ActivateMouse( qboolean isFullscreen )
 	if (!mouseAvailable || !SDL_WasInit( SDL_INIT_VIDEO ) )
 		return;
 
-	if( !mouseActive )
-	{
-		SDL_SetRelativeMouseMode( SDL_TRUE );
-		SDL_SetWindowGrab( SDL_window, SDL_TRUE );
-
-		IN_GobbleMotionEvents( );
-	}
-
-	// in_nograb makes no sense in fullscreen mode
-	if( !isFullscreen )
-	{
-		if( in_nograb->modified || !mouseActive )
-		{
-			if( in_nograb->integer ) {
-				SDL_SetRelativeMouseMode( SDL_FALSE );
-				SDL_SetWindowGrab( SDL_window, SDL_FALSE );
-			} else {
-				SDL_SetRelativeMouseMode( SDL_TRUE );
-				SDL_SetWindowGrab( SDL_window, SDL_TRUE );
-			}
-
-			in_nograb->modified = qfalse;
+	SDL_bool grab = isFullscreen || !in_nograb->integer ? SDL_TRUE : SDL_FALSE;
+	if (!mouseActive || in_nograb->modified || SDL_GetRelativeMouseMode() != grab) {
+		if (SDL_SetRelativeMouseMode(grab) < 0) {
+			mouseActive = qfalse;
+			SDL_SetWindowGrab(SDL_window, SDL_FALSE);
+			return;
 		}
+		SDL_SetWindowGrab(SDL_window, grab);
+		if (!mouseActive)
+			IN_GobbleMotionEvents();
+		in_nograb->modified = qfalse;
 	}
 
 	mouseActive = qtrue;
@@ -411,7 +430,11 @@ static void IN_DeactivateMouse( qboolean isFullscreen )
 
 		// Don't warp the mouse unless the cursor is within the window
 		if( SDL_GetWindowFlags( SDL_window ) & SDL_WINDOW_MOUSE_FOCUS )
-			SDL_WarpMouseInWindow( SDL_window, cls.glconfig.vidWidth / 2, cls.glconfig.vidHeight / 2 );
+		{
+			int width, height;
+			SDL_GetWindowSize( SDL_window, &width, &height );
+			SDL_WarpMouseInWindow( SDL_window, width / 2, height / 2 );
+		}
 
 		mouseActive = qfalse;
 	}
@@ -443,14 +466,50 @@ static int hat_keys[16] = {
 };
 
 
-struct
+static struct
 {
+	qboolean heldKeys[MAX_KEYS];
+	int emittedAxes[MAX_JOYSTICK_AXIS];
 	qboolean buttons[SDL_CONTROLLER_BUTTON_MAX + 1]; // +1 because old max was 16, current SDL_CONTROLLER_BUTTON_MAX is 15
 	unsigned int oldaxes;
 	int oldaaxes[MAX_JOYSTICK_AXIS];
 	unsigned int oldhats;
 } stick_state;
 
+
+// Remember the engine events we actually sent. Axis bindings and analog mode
+// can change between the last sample and the device removal event.
+static void IN_JoyKey(int key, qboolean down)
+{
+	stick_state.heldKeys[key] = down;
+	Com_QueueEvent(in_eventTime, SE_KEY, key, down, 0, NULL);
+}
+
+static void IN_JoyAxis(int axis, int value)
+{
+	stick_state.emittedAxes[axis] = value;
+	Com_QueueEvent(in_eventTime, SE_JOYSTICK_AXIS, axis, value, 0, NULL);
+}
+
+static void IN_CloseJoystick(void)
+{
+	int i;
+	for (i = 0; i < MAX_KEYS; ++i) {
+		if (stick_state.heldKeys[i])
+			IN_JoyKey(i, qfalse);
+	}
+	for (i = 0; i < MAX_JOYSTICK_AXIS; ++i) {
+		if (stick_state.emittedAxes[i])
+			IN_JoyAxis(i, 0);
+	}
+	if (gamepad)
+		SDL_GameControllerClose(gamepad);
+	if (stick)
+		SDL_JoystickClose(stick);
+	gamepad = NULL;
+	stick = NULL;
+	memset(&stick_state, 0, sizeof(stick_state));
+}
 
 /*
 ===============
@@ -463,15 +522,7 @@ static void IN_InitJoystick( void )
 	int total = 0;
 	char buf[16384] = "";
 
-	if (gamepad)
-		SDL_GameControllerClose(gamepad);
-
-	if (stick != NULL)
-		SDL_JoystickClose(stick);
-
-	stick = NULL;
-	gamepad = NULL;
-	memset(&stick_state, '\0', sizeof (stick_state));
+	IN_CloseJoystick();
 
 	// SDL 2.0.4 requires SDL_INIT_JOYSTICK to be initialized separately from
 	// SDL_INIT_GAMECONTROLLER for SDL_JoystickOpen() to work correctly,
@@ -556,24 +607,8 @@ IN_ShutdownJoystick
 */
 static void IN_ShutdownJoystick( void )
 {
-	if ( !SDL_WasInit( SDL_INIT_GAMECONTROLLER ) )
-		return;
-
-	if ( !SDL_WasInit( SDL_INIT_JOYSTICK ) )
-		return;
-
-	if (gamepad)
-	{
-		SDL_GameControllerClose(gamepad);
-		gamepad = NULL;
-	}
-
-	if (stick)
-	{
-		SDL_JoystickClose(stick);
-		stick = NULL;
-	}
-
+	in_eventTime = Sys_Milliseconds();
+	IN_CloseJoystick();
 	SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
 	SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
 }
@@ -644,7 +679,7 @@ static qboolean KeyToAxisAndSign(int keynum, int *outAxis, int *outSign)
 		*outSign = j_up->value > 0.0f ? -1 : 1;
 	}
 
-	return *outSign != 0;
+	return *outSign != 0 && *outAxis >= 0 && *outAxis < MAX_JOYSTICK_AXIS;
 }
 
 /*
@@ -708,7 +743,7 @@ static void IN_GamepadMove( void )
 		qboolean pressed = SDL_GameControllerGetButton(gamepad, sdlButton);
 		if (pressed != stick_state.buttons[i])
 		{
-			Com_QueueEvent(in_eventTime, SE_KEY, IN_KeyFor(sdlButton), pressed, 0, NULL);
+			IN_JoyKey(IN_KeyFor(sdlButton), pressed);
 			stick_state.buttons[i] = pressed;
 		}
 	}
@@ -788,19 +823,19 @@ static void IN_GamepadMove( void )
 
 			// positive to negative/neutral -> keyup
 			if (!posAnalog && posKey && oldAxis > 0 && axis <= 0)
-				Com_QueueEvent(in_eventTime, SE_KEY, posKey, qfalse, 0, NULL);
+				IN_JoyKey(posKey, qfalse);
 
 			// negative to positive/neutral -> keyup
 			if (!negAnalog && negKey && oldAxis < 0 && axis >= 0)
-				Com_QueueEvent(in_eventTime, SE_KEY, negKey, qfalse, 0, NULL);
+				IN_JoyKey(negKey, qfalse);
 
 			// negative/neutral to positive -> keydown
 			if (!posAnalog && posKey && oldAxis <= 0 && axis > 0)
-				Com_QueueEvent(in_eventTime, SE_KEY, posKey, qtrue, 0, NULL);
+				IN_JoyKey(posKey, qtrue);
 
 			// positive/neutral to negative -> keydown
 			if (!negAnalog && negKey && oldAxis >= 0 && axis < 0)
-				Com_QueueEvent(in_eventTime, SE_KEY, negKey, qtrue, 0, NULL);
+				IN_JoyKey(negKey, qtrue);
 
 			stick_state.oldaaxes[i] = axis;
 		}
@@ -812,7 +847,7 @@ static void IN_GamepadMove( void )
 		for (i = 0; i < MAX_JOYSTICK_AXIS; i++)
 		{
 			if (translatedAxesSet[i])
-				Com_QueueEvent(in_eventTime, SE_JOYSTICK_AXIS, i, translatedAxes[i], 0, NULL);
+				IN_JoyAxis(i, translatedAxes[i]);
 		}
 	}
 }
@@ -878,7 +913,7 @@ static void IN_JoyMove( void )
 			qboolean pressed = (SDL_JoystickGetButton(stick, i) != 0);
 			if (pressed != stick_state.buttons[i])
 			{
-				Com_QueueEvent( in_eventTime, SE_KEY, K_JOY1 + i, pressed, 0, NULL );
+				IN_JoyKey(K_JOY1 + i, pressed);
 				stick_state.buttons[i] = pressed;
 			}
 		}
@@ -895,81 +930,15 @@ static void IN_JoyMove( void )
 		}
 	}
 
-	// update hat state
-	if (hats != stick_state.oldhats)
-	{
-		for( i = 0; i < 4; i++ ) {
-			if( ((Uint8 *)&hats)[i] != ((Uint8 *)&stick_state.oldhats)[i] ) {
-				// release event
-				switch( ((Uint8 *)&stick_state.oldhats)[i] ) {
-					case SDL_HAT_UP:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 0], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_RIGHT:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 1], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_DOWN:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 2], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_LEFT:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 3], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_RIGHTUP:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 0], qfalse, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 1], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_RIGHTDOWN:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 2], qfalse, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 1], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_LEFTUP:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 0], qfalse, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 3], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_LEFTDOWN:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 2], qfalse, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 3], qfalse, 0, NULL );
-						break;
-					default:
-						break;
-				}
-				// press event
-				switch( ((Uint8 *)&hats)[i] ) {
-					case SDL_HAT_UP:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 0], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_RIGHT:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 1], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_DOWN:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 2], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_LEFT:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 3], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_RIGHTUP:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 0], qtrue, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 1], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_RIGHTDOWN:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 2], qtrue, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 1], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_LEFTUP:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 0], qtrue, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 3], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_LEFTDOWN:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 2], qtrue, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 3], qtrue, 0, NULL );
-						break;
-					default:
-						break;
-				}
-			}
+	for (i = 0; i < 4; i++) {
+		Uint8 oldHat = ((Uint8 *)&stick_state.oldhats)[i];
+		Uint8 newHat = ((Uint8 *)&hats)[i];
+		for (int dir = 0; dir < 4; dir++) {
+			int bit = SDL_HAT_UP << dir; // up, right, down, left
+			if ((oldHat ^ newHat) & bit)
+				IN_JoyKey(hat_keys[4*i + dir], (newHat & bit) != 0);
 		}
 	}
-
 	// save hat state
 	stick_state.oldhats = hats;
 
@@ -989,14 +958,14 @@ static void IN_JoyMove( void )
 
 				if ( axis != stick_state.oldaaxes[i] )
 				{
-					Com_QueueEvent( in_eventTime, SE_JOYSTICK_AXIS, i, axis, 0, NULL );
+					IN_JoyAxis(i, axis);
 					stick_state.oldaaxes[i] = axis;
 				}
 			}
 		}
 		else
 		{
-			if (total > 16) total = 16;
+			if (total > ARRAY_LEN(joy_keys) / 2) total = ARRAY_LEN(joy_keys) / 2;
 			for (i = 0; i < total; i++)
 			{
 				Sint16 axis = SDL_JoystickGetAxis(stick, i);
@@ -1015,11 +984,11 @@ static void IN_JoyMove( void )
 	{
 		for( i = 0; i < 16; i++ ) {
 			if( ( axes & ( 1 << i ) ) && !( stick_state.oldaxes & ( 1 << i ) ) ) {
-				Com_QueueEvent( in_eventTime, SE_KEY, joy_keys[i], qtrue, 0, NULL );
+				IN_JoyKey(joy_keys[i], qtrue);
 			}
 
 			if( !( axes & ( 1 << i ) ) && ( stick_state.oldaxes & ( 1 << i ) ) ) {
-				Com_QueueEvent( in_eventTime, SE_KEY, joy_keys[i], qfalse, 0, NULL );
+				IN_JoyKey(joy_keys[i], qfalse);
 			}
 		}
 	}
@@ -1044,6 +1013,7 @@ static void IN_ProcessEvents( void )
 
 	while( SDL_PollEvent( &e ) )
 	{
+		in_eventTime = (int)(e.common.timestamp + eventClockOffset);
 		switch( e.type )
 		{
 			case SDL_KEYDOWN:
@@ -1133,6 +1103,11 @@ static void IN_ProcessEvents( void )
 			case SDL_MOUSEBUTTONUP:
 				{
 					int b;
+					int buttonValue = e.type == SDL_MOUSEBUTTONDOWN ? qtrue : qfalse;
+
+					if( com_unfocused->integer )
+						break;
+
 					switch( e.button.button )
 					{
 						case SDL_BUTTON_LEFT:   b = K_MOUSE1;     break;
@@ -1142,26 +1117,36 @@ static void IN_ProcessEvents( void )
 						case SDL_BUTTON_X2:     b = K_MOUSE5;     break;
 						default:                b = K_AUX1 + ( e.button.button - SDL_BUTTON_X2 + 1 ) % 16; break;
 					}
-					Com_QueueEvent( in_eventTime, SE_KEY, b,
-						( e.type == SDL_MOUSEBUTTONDOWN ? qtrue : qfalse ), 0, NULL );
+					if( b >= K_MOUSE1 && b <= K_MOUSE5 && !SDL_GetRelativeMouseMode() )
+					{
+						int x = e.button.x, y = e.button.y;
+						IN_MouseToPixels(&x, &y);
+						x = Q_clamp_int( x, -KEY_MOUSE_COORD_BIAS, KEY_MOUSE_COORD_BIAS - 1 );
+						y = Q_clamp_int( y, -KEY_MOUSE_COORD_BIAS, KEY_MOUSE_COORD_BIAS - 1 );
+
+						// A negative value carries position and button state in the journal.
+						int coords = ((x + KEY_MOUSE_COORD_BIAS) << KEY_MOUSE_COORD_BITS)
+							| (y + KEY_MOUSE_COORD_BIAS);
+						buttonValue = -1 - ((coords << 1) | buttonValue);
+					}
+					Com_QueueEvent( in_eventTime, SE_KEY, b, buttonValue, 0, NULL );
 				}
 				break;
 
-			case SDL_MOUSEWHEEL:
-				if( e.wheel.y > 0 )
-				{
-					Com_QueueEvent( in_eventTime, SE_KEY, K_MWHEELUP, qtrue, 0, NULL );
-					Com_QueueEvent( in_eventTime, SE_KEY, K_MWHEELUP, qfalse, 0, NULL );
-				}
-				else if( e.wheel.y < 0 )
-				{
-					Com_QueueEvent( in_eventTime, SE_KEY, K_MWHEELDOWN, qtrue, 0, NULL );
-					Com_QueueEvent( in_eventTime, SE_KEY, K_MWHEELDOWN, qfalse, 0, NULL );
+			case SDL_MOUSEWHEEL: {
+				int steps = e.wheel.y;
+				int wheelKey = steps > 0 ? K_MWHEELUP : K_MWHEELDOWN;
+				while (steps != 0) {
+					Com_QueueEvent(in_eventTime, SE_KEY, wheelKey, qtrue, 0, NULL);
+					Com_QueueEvent(in_eventTime, SE_KEY, wheelKey, qfalse, 0, NULL);
+					steps += steps > 0 ? -1 : 1;
 				}
 				break;
+			}
 
-			case SDL_CONTROLLERDEVICEADDED:
-			case SDL_CONTROLLERDEVICEREMOVED:
+			// SDL sends joystick device events for game controllers as well.
+			case SDL_JOYDEVICEADDED:
+			case SDL_JOYDEVICEREMOVED:
 				if (in_joystick->integer)
 					IN_InitJoystick();
 				break;
@@ -1173,40 +1158,25 @@ static void IN_ProcessEvents( void )
 			case SDL_WINDOWEVENT:
 				switch( e.window.event )
 				{
+					case SDL_WINDOWEVENT_MOVED:
+					case SDL_WINDOWEVENT_SIZE_CHANGED:
 					case SDL_WINDOWEVENT_RESIZED:
-						{
-							int width, height;
-
-							width = e.window.data1;
-							height = e.window.data2;
-
-							// ignore this event on fullscreen
-							if( cls.glconfig.isFullscreen )
-							{
-								break;
-							}
-
-							// check if size actually changed
-							if( cls.glconfig.vidWidth == width && cls.glconfig.vidHeight == height )
-							{
-								break;
-							}
-
-							Cvar_SetValue( "r_customwidth", width );
-							Cvar_SetValue( "r_customheight", height );
-							Cvar_Set( "r_mode", "-1" );
-
-							// Wait until user stops dragging for 1 second, so
-							// we aren't constantly recreating the GL context while
-							// he tries to drag...
-							vidRestartTime = Sys_Milliseconds( ) + 1000;
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+					case SDL_WINDOWEVENT_DISPLAY_CHANGED:
+#endif
+						if (e.window.windowID == SDL_GetWindowID(SDL_window)) {
+							windowChangeTime = SDL_GetTicks();
+							windowChangePending = qtrue;
 						}
 						break;
 
 					case SDL_WINDOWEVENT_MINIMIZED:    Cvar_SetValue( "com_minimized", 1 ); break;
 					case SDL_WINDOWEVENT_RESTORED:
 					case SDL_WINDOWEVENT_MAXIMIZED:    Cvar_SetValue( "com_minimized", 0 ); break;
-					case SDL_WINDOWEVENT_FOCUS_LOST:   Cvar_SetValue( "com_unfocused", 1 ); break;
+					case SDL_WINDOWEVENT_FOCUS_LOST:
+						Cvar_SetValue( "com_unfocused", 1 );
+						Com_QueueEvent( in_eventTime, SE_KEY, KEY_CLEAR_STATES_EVENT, qfalse, 0, NULL );
+						break;
 					case SDL_WINDOWEVENT_FOCUS_GAINED: Cvar_SetValue( "com_unfocused", 0 ); break;
 				}
 				break;
@@ -1248,8 +1218,6 @@ void IN_Frame( void )
 {
 	qboolean loading;
 
-	IN_JoyMove( );
-
 	// If not DISCONNECTED (main menu) or ACTIVE (in game), we're loading
 	loading = ( clc.state != CA_DISCONNECTED && clc.state != CA_ACTIVE );
 
@@ -1276,14 +1244,32 @@ void IN_Frame( void )
 
 	IN_ProcessEvents( );
 
-	// Set event time for next frame to earliest possible time an event could happen
+	// Polled controller state is sampled now, after processing queued SDL events.
 	in_eventTime = Sys_Milliseconds( );
+	IN_JoyMove();
 
-	// In case we had to delay actual restart of video system
-	if( ( vidRestartTime != 0 ) && ( vidRestartTime < Sys_Milliseconds( ) ) )
-	{
-		vidRestartTime = 0;
-		Cbuf_AddText( "vid_restart\n" );
+	// Rebuild once the window settles, including moves between monitors of different density.
+	if (windowChangePending && SDL_GetTicks() - windowChangeTime >= 1000) {
+		int width, height, pixelWidth, pixelHeight;
+		windowChangePending = qfalse;
+		SDL_GetWindowSize(SDL_window, &width, &height);
+		// GL registers drawable pixels; renderer-wgpu registers logical window dimensions.
+		if (SDL_GetWindowFlags(SDL_window) & SDL_WINDOW_OPENGL) {
+			SDL_GL_GetDrawableSize(SDL_window, &pixelWidth, &pixelHeight);
+		} else {
+			pixelWidth = width;
+			pixelHeight = height;
+		}
+		if (width <= 0 || height <= 0 || pixelWidth <= 0 || pixelHeight <= 0)
+			return;
+		if (!cls.glconfig.isFullscreen && (width != initialWindowWidth || height != initialWindowHeight)) {
+			Cvar_SetValue("r_customwidth", width);
+			Cvar_SetValue("r_customheight", height);
+			Cvar_Set("r_mode", "-1");
+		} else if (cls.glconfig.vidWidth == pixelWidth && cls.glconfig.vidHeight == pixelHeight) {
+			return;
+		}
+		Cbuf_AddText("vid_restart\n");
 	}
 }
 
@@ -1303,6 +1289,9 @@ void IN_Init( void *windowData )
 	}
 
 	SDL_window = (SDL_Window *)windowData;
+	windowChangePending = qfalse;
+	eventClockOffset = (Uint32)Sys_Milliseconds() - SDL_GetTicks();
+	SDL_GetWindowSize(SDL_window, &initialWindowWidth, &initialWindowHeight);
 
 	Com_DPrintf( "\n------- Input Initialization -------\n" );
 

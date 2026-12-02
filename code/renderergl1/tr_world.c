@@ -20,6 +20,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 #include "tr_local.h"
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_render.h"
+#endif
 
 
 
@@ -174,14 +177,14 @@ static int R_FastDlightFace( srfSurfaceFace_t *face, int dlightBits ) {
 	dlight_t	*dl;
 
 	for ( i = 0 ; i < tr.refdef.num_dlights ; i++ ) {
-		if ( ! ( dlightBits & ( 1 << i ) ) ) {
+		if ( ! ( dlightBits & ( 1u << i ) ) ) {
 			continue;
 		}
 		dl = &tr.refdef.dlights[i];
 		d = DotProduct( dl->transformed, face->plane.normal ) - face->plane.dist;
 		if ( d < -dl->radius || d > dl->radius ) {
 			// dlight doesn't reach the plane
-			dlightBits &= ~( 1 << i );
+			dlightBits &= ~( 1u << i );
 		}
 	}
 
@@ -203,7 +206,7 @@ static int R_FastDlightGrid( srfGridMesh_t *grid, int dlightBits ) {
 	dlight_t	*dl;
 
 	for ( i = 0 ; i < tr.refdef.num_dlights ; i++ ) {
-		if ( ! ( dlightBits & ( 1 << i ) ) ) {
+		if ( ! ( dlightBits & ( 1u << i ) ) ) {
 			continue;
 		}
 		dl = &tr.refdef.dlights[i];
@@ -214,7 +217,7 @@ static int R_FastDlightGrid( srfGridMesh_t *grid, int dlightBits ) {
 			|| dl->origin[2] - dl->radius > grid->meshBounds[1][2]
 			|| dl->origin[2] + dl->radius < grid->meshBounds[0][2] ) {
 			// dlight doesn't reach the bounds
-			dlightBits &= ~( 1 << i );
+			dlightBits &= ~( 1u << i );
 		}
 	}
 
@@ -248,7 +251,7 @@ static int R_FastDlightTerrain(cTerraPatchUnpacked_t* srf, int dlightBits) {
             || srf->z0 - origin[2] < -srf->zmax - dl->radius
             ) {
             // dlight doesn't reach the bounds
-            dlightBits &= ~(1 << i);
+            dlightBits &= ~(1u << i);
         }
     }
 
@@ -274,7 +277,7 @@ static int R_DlightTrisurf( srfTriangles_t *surf, int dlightBits ) {
 	dlight_t	*dl;
 
 	for ( i = 0 ; i < tr.refdef.num_dlights ; i++ ) {
-		if ( ! ( dlightBits & ( 1 << i ) ) ) {
+		if ( ! ( dlightBits & ( 1u << i ) ) ) {
 			continue;
 		}
 		dl = &tr.refdef.dlights[i];
@@ -285,7 +288,7 @@ static int R_DlightTrisurf( srfTriangles_t *surf, int dlightBits ) {
 			|| dl->origin[2] - dl->radius > grid->meshBounds[1][2]
 			|| dl->origin[2] + dl->radius < grid->meshBounds[0][2] ) {
 			// dlight doesn't reach the bounds
-			dlightBits &= ~( 1 << i );
+			dlightBits &= ~( 1u << i );
 		}
 	}
 
@@ -458,7 +461,29 @@ static void R_AddWorldSurface( msurface_t *surf, int dlightBits ) {
 	}
 
 	// check for dlighting
-	dlightBits = R_CheckDlightSurface(surf, dlightBits);
+	#ifdef USE_RUST_CORE
+    if (tr.currentEntityNum == ENTITYNUM_WORLD && tr.refdef.num_dlights) {
+        // The sort key is per view, but the backend light data is per SMP frame.
+        // Keep previously submitted views valid when a portal revisits a face.
+        if (dlightBits && r_fastdlights->integer) {
+            if (surf->frameCount == tr.frameCount) {
+                if (*surf->data == SF_FACE)
+                    dlightBits |= ((srfSurfaceFace_t *)surf->data)->dlightBits[tr.smpFrame];
+                else if (*surf->data == SF_GRID)
+                    dlightBits |= ((srfGridMesh_t *)surf->data)->dlightBits[tr.smpFrame];
+            }
+            surf->frameCount = tr.frameCount;
+            dlightBits = R_DlightSurface(surf, dlightBits);
+        } else if (dlightBits) {
+            dlightBits = R_CheckDlightSurface(surf, dlightBits);
+        } else if (surf->frameCount != tr.frameCount) {
+            R_CheckDlightSurface(surf, 0);
+        }
+    } else
+#endif
+    {
+        dlightBits = R_CheckDlightSurface(surf, dlightBits);
+    }
 	if (surf->shader && surf->shader->isPortalSky) {
 		// Sky portal
 		R_Sky_AddSurf(surf);
@@ -527,6 +552,9 @@ void R_GetInlineModelBounds(int iIndex, vec3_t vMins, vec3_t vMaxs)
 R_RecursiveWorldNode
 ================
 */
+#ifdef USE_RUST_CORE
+static mohaa_render_light worldLights[MAX_DLIGHTS];
+#endif
 static void R_RecursiveWorldNode( mnode_t *node, int planeBits, int dlightBits ) {
 
 	do {
@@ -600,7 +628,17 @@ static void R_RecursiveWorldNode( mnode_t *node, int planeBits, int dlightBits )
 		}
 
 		// recurse down the children, front side first
+#ifdef USE_RUST_CORE
+        uint32_t children[2] = {0, 0};
+        if (dlightBits) {
+            mohaa_render_light_split(worldLights, tr.refdef.num_dlights, (uint32_t)dlightBits,
+                                     node->plane->normal, node->plane->dist, children);
+        }
+        R_RecursiveWorldNode(node->children[0], planeBits, children[0]);
+        dlightBits = children[1];
+#else
 		R_RecursiveWorldNode (node->children[0], planeBits, dlightBits);
+#endif
 
 		// tail recurse
 		node = node->children[1];
@@ -644,7 +682,12 @@ static void R_RecursiveWorldNode( mnode_t *node, int planeBits, int dlightBits )
 				// the surface may have already been added if it
 				// spans multiple leafs
 				surf = *mark;
-				if (surf->viewCount != tr.viewCount) {
+#ifdef USE_RUST_CORE
+                if (tr.refdef.num_dlights) {
+                    mohaa_render_face_mark(surf - tr.world->surfaces, (uintptr_t)node, (uint32_t)dlightBits);
+                } else
+#endif
+                if (surf->viewCount != tr.viewCount) {
 					R_AddWorldSurface(surf, dlightBits);
 				}
 				mark++;
@@ -669,8 +712,16 @@ static void R_RecursiveWorldNode( mnode_t *node, int planeBits, int dlightBits )
 		if (r_drawstaticmodels->integer) {
 			int i;
 
+#ifdef USE_RUST_CORE
+			if (node->firstStaticModel >= 0 && node->numStaticModels >= 0 &&
+			    node->firstStaticModel <= tr.world->numVisStaticModels - node->numStaticModels)
+#endif
 			for (i = 0; i < node->numStaticModels; i++) {
+#ifdef USE_RUST_CORE
+				mohaa_render_prop_mark(tr.world->visStaticModels[node->firstStaticModel + i] - tr.world->staticModels);
+#else
 				tr.world->visStaticModels[node->firstStaticModel + i]->visCount = tr.visCount;
+#endif
 			}
 		}
 	}
@@ -898,7 +949,30 @@ void R_AddWorldSurfaces (void) {
 		tr.refdef.num_dlights = 32;
 	}
 	R_TransformDlights(tr.refdef.num_dlights, tr.refdef.dlights, &tr.viewParms.world);
-	R_RecursiveWorldNode(tr.world->nodes, tr.viewParms.fog.extrafrustums ? 31 : 15, (1 << tr.refdef.num_dlights) - 1);
+#ifdef USE_RUST_CORE
+    if (tr.refdef.num_dlights) {
+        mohaa_render_faces_prepare((uintptr_t)tr.world->surfaces, sizeof(msurface_t), tr.world->numsurfaces);
+    }
+    mohaa_render_view_begin();
+    for (int i = 0; i < tr.refdef.num_dlights; ++i) {
+        VectorCopy(tr.refdef.dlights[i].origin, worldLights[i].origin);
+        worldLights[i].radius = tr.refdef.dlights[i].radius;
+    }
+#endif
+	R_RecursiveWorldNode(tr.world->nodes, tr.viewParms.fog.extrafrustums ? 31 : 15, (int)((1ULL << tr.refdef.num_dlights) - 1));
+#ifdef USE_RUST_CORE
+    if (tr.refdef.num_dlights) {
+        size_t count;
+        uint32_t atlasMask = r_fastdlights->integer ? 0 : (uint32_t)((1ULL << tr.refdef.num_dlights) - 1);
+        const mohaa_render_face *faces = mohaa_render_faces(&count, atlasMask);
+        mnode_t *lastNode = tr.portalsky.cntNode;
+        for (size_t i = 0; i < count; ++i) {
+            tr.portalsky.cntNode = (mnode_t *)faces[i].leaf;
+            R_AddWorldSurface(&tr.world->surfaces[faces[i].surface_index], faces[i].mask);
+        }
+        tr.portalsky.cntNode = lastNode;
+    }
+#endif
 
 	if (r_drawterrain->integer && tr.refdef.render_terrain && !tr.viewParms.isPortalSky) {
 		R_AddTerrainSurfaces();

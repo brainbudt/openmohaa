@@ -911,7 +911,7 @@ CLASS_DECLARATION(VehicleBase, Vehicle, "script_vehicle") {
     {&EV_Vehicle_QueryPassengerSlotAngles,   &Vehicle::QueryPassengerSlotAngles  },
     {&EV_Vehicle_BounceForwardsVelocity,     &Vehicle::BounceForwardsVelocity    },
     {&EV_Vehicle_BounceBackwardsVelocity,    &Vehicle::BounceBackwardsVelocity   },
-    {&EV_Vehicle_StopBackwardsVelocity,      &Vehicle::StopBackwardsVelocity     },
+    {&EV_Vehicle_StopForwardsVelocity,       &Vehicle::StopForwardsVelocity      },
     {&EV_Vehicle_StopBackwardsVelocity,      &Vehicle::StopBackwardsVelocity     },
     {&EV_Vehicle_QueryTurretSlotAngles,      &Vehicle::QueryTurretSlotAngles     },
     {&EV_Vehicle_AttachPassengerSlot,        &Vehicle::AttachPassengerSlot       },

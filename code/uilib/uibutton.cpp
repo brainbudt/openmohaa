@@ -62,6 +62,7 @@ Event W_Button_MouseAwayCommand
 CLASS_DECLARATION(UIWidget, UIButtonBase, NULL) {
     {&W_LeftMouseDown,           &UIButtonBase::Pressed              },
     {&W_LeftMouseUp,             &UIButtonBase::Released             },
+    {&W_MouseCanceled,            &UIButtonBase::CancelPress          },
     {&W_LeftMouseDragged,        &UIButtonBase::Dragged              },
     {&W_MouseEntered,            &UIButtonBase::MouseEntered         },
     {&W_MouseExited,             &UIButtonBase::MouseExited          },
@@ -116,6 +117,12 @@ void UIButtonBase::Released(Event *ev)
             SendSignal(W_Button_Pressed);
         }
     }
+}
+
+void UIButtonBase::CancelPress(Event *ev)
+{
+    m_mouseState             = M_NONE;
+    m_pressedmaterial_active = qfalse;
 }
 
 void UIButtonBase::MouseEntered(Event *ev)

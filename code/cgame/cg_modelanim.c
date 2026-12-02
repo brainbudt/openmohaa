@@ -25,6 +25,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "cg_local.h"
 #include "../corepp/tiki.h"
+#ifdef USE_RUST_CORE
+extern qboolean CG_HasEntityEmitterWork(dtiki_t *model, int entnum);
+#endif
 
 static qboolean cg_forceModelAllowed = qfalse;
 
@@ -1196,45 +1199,49 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
             return;
         }
 
-        if (s1->parent != cg.snap->ps.clientNum || bThirdPerson) {
-            // attach the model to the world model
+        if (s1->tag_num < 0) {
+            return;
+        }
+        iTagNum = s1->tag_num & TAG_MASK;
 
-            // Fixed in OPM
-            //  Added checks to make sure the old model's tiki is valid
-            if (parent->hOldModel && (tiki = cgi.R_Model_GetHandle(parent->hOldModel))) {
-                szTagName = cgi.Tag_NameForNum(tiki, s1->tag_num & TAG_MASK);
-                // Fixed in OPM
-                //  Added checks to make sure the tag name is valid
-                if (szTagName) {
-                    tiki    = cgi.R_Model_GetHandle(parent->hModel);
-                    iTagNum = cgi.Tag_NumForName(tiki, szTagName);
-                } else {
-                    iTagNum = 0;
-                }
-            } else {
-                tiki    = cgi.R_Model_GetHandle(parent->hModel);
-                iTagNum = s1->tag_num;
+        if (s1->parent != cg.snap->ps.clientNum || bThirdPerson) {
+            dtiki_t *oldTiki = parent->hOldModel ? cgi.R_Model_GetHandle(parent->hOldModel) : NULL;
+            tiki = cgi.R_Model_GetHandle(parent->hModel);
+            if (!tiki) {
+                return;
             }
 
-            CG_AttachEntity(&model, parent, tiki, iTagNum & TAG_MASK, s1->attach_use_angles, s1->attach_offset);
+            if (oldTiki) {
+                szTagName = cgi.Tag_NameForNum(oldTiki, iTagNum);
+                if (!szTagName) {
+                    return;
+                }
+                iTagNum = cgi.Tag_NumForName(tiki, szTagName);
+            }
+
+            if (iTagNum < 0 || iTagNum >= tiki->m_boneList.m_numChannels) {
+                return;
+            }
+            CG_AttachEntity(&model, parent, tiki, iTagNum, s1->attach_use_angles, s1->attach_offset);
         } else {
             tiki = cg.pPlayerFPSModel;
-
-            // attach to the first person model
-            if (cg.pLastPlayerWorldModel) {
-                szTagName = cgi.Tag_NameForNum(cg.pLastPlayerWorldModel, s1->tag_num & TAG_MASK);
-            } else {
-                szTagName = cgi.Tag_NameForNum(tiki, s1->tag_num & TAG_MASK);
+            if (!tiki) {
+                return;
+            }
+            szTagName = cgi.Tag_NameForNum(cg.pLastPlayerWorldModel ? cg.pLastPlayerWorldModel : tiki, iTagNum);
+            if (!szTagName) {
+                return;
+            }
+            iTagNum = cgi.Tag_NumForName(tiki, szTagName);
+            if (iTagNum < 0) {
+                return;
             }
 
             if (!Q_stricmp(szTagName, "eyes bone")) {
-                iTagNum = cgi.Tag_NumForName(tiki, szTagName);
-                CG_AttachEyeEntity(&model, parent, tiki, iTagNum & TAG_MASK, s1->attach_use_angles, s1->attach_offset);
+                CG_AttachEyeEntity(&model, parent, tiki, iTagNum, s1->attach_use_angles, s1->attach_offset);
             } else if (!Q_stricmp(szTagName, "tag_weapon_right") || !Q_stricmp(szTagName, "tag_weapon_left")) {
-                iTagNum = cgi.Tag_NumForName(tiki, szTagName);
-                CG_AttachEntity(&model, parent, tiki, iTagNum & TAG_MASK, s1->attach_use_angles, s1->attach_offset);
+                CG_AttachEntity(&model, parent, tiki, iTagNum, s1->attach_use_angles, s1->attach_offset);
             } else {
-                // Don't show the model at all
                 return;
             }
         }
@@ -1522,7 +1529,10 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
         cgi.R_AddRefEntityToScene(&model, s1->parent);
     }
 
-    CG_UpdateEntityEmitters(s1->number, &model, cent);
+#ifdef USE_RUST_CORE
+    if (CG_HasEntityEmitterWork(model.tiki, s1->number))
+#endif
+        CG_UpdateEntityEmitters(s1->number, &model, cent);
 
     if (s1->usageIndex == cent->usageIndexLast) {
         // process the exit commands of the last animations

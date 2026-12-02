@@ -57,12 +57,19 @@ QGL_EXT_direct_state_access_PROCS;
 extern "C" {
 #endif
 
+#ifdef USE_RUST_CORE
+// The GL draw offset is relative to the uploaded tess batch (sky also uses it
+// as a CPU array index). Translate only at the GL2 indexed draw boundary.
+void RB_DrawBufferedElements(GLenum mode, GLsizei count, GLenum type, const void *indices);
+#define qglDrawElements(mode, count, type, indices) RB_DrawBufferedElements(mode, count, type, indices)
+#endif
+
 #define GL_INDEX_TYPE		GL_UNSIGNED_SHORT
 typedef unsigned short glIndex_t;
 
 typedef unsigned int vaoCacheGlIndex_t;
 
-#define BUFFER_OFFSET(i) ((char *)NULL + (i))
+#define BUFFER_OFFSET(i) ((const void *)(uintptr_t)(i))
 
 // 14 bits
 // can't be increased without changing bit packing for drawsurfs
@@ -124,6 +131,9 @@ typedef struct dlight_s {
 // the client game, as well as some locally derived info
 typedef struct {
 	refEntity_t	e;
+#ifdef USE_RUST_CORE
+	int         morphCount;
+#endif
 
 	float		axisLength;		// compensate for non-normalized axis
 
@@ -486,6 +496,7 @@ typedef struct {
 	qboolean		active;
 	
 	textureBundle_t	bundle[NUM_TEXTURE_BUNDLES];
+	int multitextureEnv; // explicit nextBundle texture environment
 
 	waveForm_t		rgbWave;
 	colorGen_t		rgbGen;
@@ -587,6 +598,7 @@ typedef struct shader_s {
 	qboolean	entityMergable;			// merge across entites optimizable (smoke, blood)
 
 	qboolean	isSky;
+	qboolean	isPortalSky;
 	skyParms_t	sky;
 	fogParms_t	fogParms;
 
@@ -689,8 +701,9 @@ enum
 	GENERICDEF_USE_FOG              = 0x0008,
 	GENERICDEF_USE_RGBAGEN          = 0x0010,
 	GENERICDEF_USE_BONE_ANIMATION   = 0x0020,
-	GENERICDEF_ALL                  = 0x003F,
-	GENERICDEF_COUNT                = 0x0040,
+	GENERICDEF_USE_NEXTBUNDLE       = 0x0040,
+	GENERICDEF_ALL                  = 0x007F,
+	GENERICDEF_COUNT                = 0x0080,
 };
 
 enum
@@ -837,6 +850,19 @@ typedef enum
 	UNIFORM_CUBEMAPINFO,
 
 	UNIFORM_ALPHATEST,
+	UNIFORM_ALPHATHRESHOLD,
+	UNIFORM_BUNDLEADD,
+	UNIFORM_TCGEN1,
+	UNIFORM_TCGEN1VECTOR0,
+	UNIFORM_TCGEN1VECTOR1,
+	UNIFORM_BUNDLETEXMATRIX0,
+	UNIFORM_BUNDLETEXMATRIX1,
+	UNIFORM_BUNDLETEXMATRIX2,
+	UNIFORM_BUNDLETEXMATRIX3,
+	UNIFORM_BUNDLETEXMATRIX4,
+	UNIFORM_BUNDLETEXMATRIX5,
+	UNIFORM_BUNDLETEXMATRIX6,
+	UNIFORM_BUNDLETEXMATRIX7,
 
 	UNIFORM_BONEMATRIX,
 
@@ -1345,6 +1371,8 @@ typedef union varnodeUnpacked_u {
 } varnodeUnpacked_t;
 
 typedef unsigned short terraInt;
+// Two triangle slots per requested triangle, plus the sentinel and free-list links.
+#define MAX_TERRAIN_TRIS 32766
 
 typedef struct terrainVert_s {
     vec3_t xyz;
@@ -1403,8 +1431,7 @@ typedef struct cTerraPatchUnpacked_s {
     int visCountDraw;
     int frameCount;
     unsigned int uiDistRecalc;
-    float s;
-    float t;
+    vec2_t staticLmMin, staticLmMax;
     vec2_t texCoord[2][2];
     float x0;
     float y0;
@@ -1610,6 +1637,8 @@ typedef struct {
 	int			numsurfaces;
 	msurface_t	*surfaces;
 	int         *surfacesViewCount;
+	int         *visibleSurfaces;
+	int         numVisibleSurfaces;
 	int         *surfacesDlightBits;
 	int			*surfacesPshadowBits;
 
@@ -1980,6 +2009,7 @@ typedef struct {
 	viewParms_t	viewParms;
 	orientationr_t	ori;
 	backEndCounters_t	pc;
+	int pendingListMsec; // accumulated until the list containing RC_SWAP_BUFFERS
 	qboolean	isHyperspace;
 	trRefEntity_t	*currentEntity;
 	qboolean	skyRenderedThisView;	// flag for drawing sun
@@ -2412,6 +2442,8 @@ extern cvar_t* r_maxtermarks;
 extern int		max_termarks;
 
 extern cvar_t* r_skyportal;
+extern cvar_t* r_alpha_foliage1;
+extern cvar_t* r_alpha_foliage2;
 extern cvar_t* r_skyportal_origin;
 extern cvar_t* r_farplane;
 extern cvar_t* r_farplane_bias;
@@ -2601,7 +2633,11 @@ void	GL_Cull( int cullType );
 
 #define GLS_ATEST_GT_0							0x10000000
 #define GLS_ATEST_LT_80							0x20000000
-#define GLS_ATEST_GE_80							0x40000000
+#define GLS_ATEST_GE_80							0x30000000
+#define GLS_ATEST_LT_FOLIAGE1					0x40000000
+#define GLS_ATEST_GE_FOLIAGE1					0x50000000
+#define GLS_ATEST_LT_FOLIAGE2					0x60000000
+#define GLS_ATEST_GE_FOLIAGE2					0x70000000
 #define		GLS_ATEST_BITS						0x70000000
 
 #define GLS_DEFAULT			GLS_DEPTHMASK_TRUE
@@ -3186,6 +3222,7 @@ TERRAIN
 =============================================================
 */
 
+extern size_t g_nTris, g_nVerts;
 extern terraTri_t* g_pTris;
 extern terrainVert_t* g_pVert;
 
@@ -3387,11 +3424,9 @@ typedef struct {
 
 typedef struct {
 	int commandId;
-	int x;
-	int y;
-	int width;
-	int height;
-	char *fileName;
+	int width, height;
+	int outputWidth, outputHeight;
+	char fileName[MAX_OSPATH];
 	qboolean jpeg;
 } screenshotCommand_t;
 

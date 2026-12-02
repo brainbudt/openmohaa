@@ -273,6 +273,29 @@ ActorEnemySet::ActorEnemySet()
     m_fCurrentVisibility = 0.0;
 }
 
+ActorEnemy *ActorEnemySet::FindEnemy(Sentient *enemy)
+{
+#ifdef USE_RUST_CORE
+    // SafePtr fixups run at archive close, and deletion can null a slot at any time.
+    if (enemy && !LoadingSavegame && MOHAA_SIM_AVAILABLE()) {
+        if (!enemySlots.index) {
+            enemySlots.index = mohaa_sim_index_new();
+            for (int i = 1; i <= m_Enemies.NumObjects(); ++i) {
+                mohaa_sim_index_intern(enemySlots.index, (uintptr_t)m_Enemies.ObjectAt(i).GetEnemy(), i);
+            }
+        }
+        int slot = mohaa_sim_index_get(enemySlots.index, (uintptr_t)enemy);
+        if (slot && m_Enemies.ObjectAt(slot).GetEnemy() == enemy)
+            return m_Enemies.AddressOfObjectAt(slot);
+        return nullptr;
+    }
+#endif
+    for (int i = 1; i <= m_Enemies.NumObjects(); ++i) {
+        if (m_Enemies.ObjectAt(i).GetEnemy() == enemy) return m_Enemies.AddressOfObjectAt(i);
+    }
+    return nullptr;
+}
+
 ActorEnemy *ActorEnemySet::AddPotentialEnemy(Sentient *pEnemy)
 {
     ActorEnemy NewEnemy;
@@ -281,12 +304,9 @@ ActorEnemy *ActorEnemySet::AddPotentialEnemy(Sentient *pEnemy)
         return NULL;
     }
 
-    for (int i = 0; i < m_Enemies.NumObjects(); i++) {
-        ActorEnemy *pActorEnemy = &m_Enemies[i];
-        if (pActorEnemy->m_pEnemy == pEnemy) {
-            pActorEnemy->m_iAddTime = level.inttime;
-            return pActorEnemy;
-        }
+    if (ActorEnemy *known = FindEnemy(pEnemy)) {
+        known->m_iAddTime = level.inttime;
+        return known;
     }
 
     NewEnemy.m_iAddTime             = level.inttime;
@@ -302,19 +322,15 @@ ActorEnemy *ActorEnemySet::AddPotentialEnemy(Sentient *pEnemy)
     NewEnemy.m_bVisible             = false;
 
     int index = m_Enemies.AddObject(NewEnemy);
+#ifdef USE_RUST_CORE
+    if (enemySlots.index) mohaa_sim_index_set(enemySlots.index, (uintptr_t)pEnemy, index);
+#endif
     return m_Enemies.AddressOfObjectAt(index);
 }
 
 void ActorEnemySet::FlagBadEnemy(Sentient *pEnemy)
 {
-    ActorEnemy *pActorEnemy = NULL;
-
-    for (int i = 1; i <= m_Enemies.NumObjects(); i++) {
-        if (m_Enemies.ObjectAt(i).m_pEnemy == pEnemy) {
-            pActorEnemy = m_Enemies.AddressOfObjectAt(i);
-            break;
-        }
-    }
+    ActorEnemy *pActorEnemy = FindEnemy(pEnemy);
 
     if (!pActorEnemy) {
         return;
@@ -350,14 +366,27 @@ void ActorEnemySet::CheckEnemies(Actor *pSelf)
 
     ActorEnemy *pActorEnemy;
 
-    for (i = 1; i <= m_Enemies.NumObjects();) {
+    int kept = 0;
+    for (i = 1; i <= m_Enemies.NumObjects(); ++i) {
         pActorEnemy = &m_Enemies[i - 1];
         if (!pActorEnemy->GetEnemy() || pActorEnemy->GetEnemy()->m_Team == pSelf->m_Team
             || pActorEnemy->GetEnemy()->IsDead() || level.inttime > pActorEnemy->m_iAddTime + 10000
             || pActorEnemy->GetEnemy()->m_iThreatBias == THREATBIAS_IGNOREME || pActorEnemy->GetEnemy()->IsDisabled()) {
-            m_Enemies.RemoveObjectAt(i);
-        } else {
-            i++;
+            continue;
+        }
+        ++kept;
+        if (kept != i) {
+            m_Enemies.ObjectAt(kept) = std::move(*pActorEnemy);
+        }
+    }
+
+    if (kept != m_Enemies.NumObjects()) {
+#ifdef USE_RUST_CORE
+        // FindEnemy rebuilds the slot index once, from the compacted list.
+        enemySlots.Reset();
+#endif
+        while (kept < m_Enemies.NumObjects()) {
+            m_Enemies.RemoveObjectAt(m_Enemies.NumObjects());
         }
     }
 
@@ -427,14 +456,9 @@ void ActorEnemySet::CheckEnemies(Actor *pSelf)
             pActorEnemy->UpdateThreat(pSelf);
             iThreat = pActorEnemy->GetThreat();
 
-            if (m_iCurrentThreat >= iThreat) {
-                if (m_iCheckCount != iThreat) {
-                    continue;
-                }
-
-                if (pActorEnemy->GetRangeSquared() < fRangeSquared) {
-                    continue;
-                }
+            if (iThreat < m_iCurrentThreat
+                || (iThreat == m_iCurrentThreat && pActorEnemy->GetRangeSquared() >= fRangeSquared)) {
+                continue;
             }
 
             m_iCurrentThreat = pActorEnemy->GetThreat();
@@ -464,6 +488,9 @@ bool ActorEnemySet::HasAlternateEnemy(void) const
 
 void ActorEnemySet::RemoveAll(void)
 {
+#ifdef USE_RUST_CORE
+    enemySlots.Reset();
+#endif
     m_Enemies.ClearObjectList();
     m_iCheckCount        = 0;
     m_pCurrentEnemy      = NULL;

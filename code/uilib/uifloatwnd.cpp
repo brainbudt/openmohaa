@@ -44,6 +44,7 @@ CLASS_DECLARATION(UIWidget, UIFloatingWindow, NULL) {
     {&W_LeftMouseDown,                     &UIFloatingWindow::Pressed        },
     {&W_LeftMouseDragged,                  &UIFloatingWindow::Dragged        },
     {&W_LeftMouseUp,                       &UIFloatingWindow::Released       },
+    {&W_MouseCanceled,                     &UIFloatingWindow::Released       },
     {&UIFloatingWindow::W_ClosePressed,    &UIFloatingWindow::ClosePressed   },
     {&UIFloatingWindow::W_MinimizePressed, &UIFloatingWindow::MinimizePressed},
     {&W_SizeChanged,                       &UIFloatingWindow::SizeChanged    },

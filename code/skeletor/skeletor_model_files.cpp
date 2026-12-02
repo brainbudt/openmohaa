@@ -190,6 +190,13 @@ int CreateAvRotBoneFileData(
     return 0;
 }
 
+// Shared mesh geometry needs the same renderer slot in every TIKI using it.
+int skeletor_c::MorphSlot(const char *name)
+{
+    static ChannelNameTable morphNames;
+    return morphNames.RegisterChannel(name) + 1; // Slot zero is always inactive.
+}
+
 void skeletor_c::LoadMorphTargetNames(skelHeaderGame_t *modelHeader)
 {
     int   numTargets;
@@ -203,17 +210,25 @@ void skeletor_c::LoadMorphTargetNames(skelHeaderGame_t *modelHeader)
 
     for (i = 0; i < numTargets; i++) {
         newChannel       = m_channelNames.RegisterChannel(newTargetName);
-        morphTargetIndex = m_morphTargetList.AddChannel(newChannel);
+        morphTargetIndex = modelHeader->morphSlots[i];
+        if (static_cast<size_t>(morphTargetIndex) >= m_morphChannels.size()) {
+            m_morphChannels.resize(morphTargetIndex + 1, -1);
+        }
+        if (morphTargetIndex == 0) {
+            newTargetName += strlen(newTargetName) + 1;
+            continue;
+        }
+        m_morphChannels[morphTargetIndex] = newChannel;
 
-        if (!strncmp(newTargetName, "EYES_left", 9)) {
+        if (!Q_stricmpn(newTargetName, "EYES_left", 9)) {
             m_targetLookLeft = morphTargetIndex;
-        } else if (!strncmp(newTargetName, "EYES_right", 10)) {
+        } else if (!Q_stricmpn(newTargetName, "EYES_right", 10)) {
             m_targetLookRight = morphTargetIndex;
-        } else if (!strncmp(newTargetName, "EYES_up", 7)) {
+        } else if (!Q_stricmpn(newTargetName, "EYES_up", 7)) {
             m_targetLookUp = morphTargetIndex;
-        } else if (!strncmp(newTargetName, "EYES_down", 9)) {
+        } else if (!Q_stricmpn(newTargetName, "EYES_down", 9)) {
             m_targetLookDown = morphTargetIndex;
-        } else if (!strncmp(newTargetName, "EYES_blink", 9)) {
+        } else if (!Q_stricmpn(newTargetName, "EYES_blink", 9)) {
             m_targetBlink = morphTargetIndex;
         }
 

@@ -32,6 +32,15 @@ public:
 
 class UIWindowManager : public UIWidget
 {
+    struct MouseButtonEvent {
+        int          x, y;
+        unsigned int buttons;
+    };
+
+    MouseButtonEvent              m_mouseEvents[64];
+    unsigned int                  m_firstMouseEvent = 0;
+    unsigned int                  m_numMouseEvents = 0;
+    bool                          m_mouseEventsOverflowed = false;
     unsigned int                  m_lastbuttons;
     UIPoint2D                     m_oldpos;
     SafePtr<UIWidget>             m_oldview;
@@ -52,6 +61,7 @@ public:
 private:
     void      ViewEvent(UIWidget *view, Event& event, UIPoint2D& pos, int buttons);
     UIWidget *getResponder(UIPoint2D& pos);
+    void      ServiceMouseState(void);
 
 public:
     UIWindowManager();
@@ -61,6 +71,9 @@ public:
     void              setBackgroundWidget(UIWidget *widget);
     void              UpdateViews(void);
     void              ServiceEvents(void);
+    void              QueueMouseButtonEvent(int x, int y, unsigned int buttons);
+    void              FlushMouseEvents(void);
+    void              ClearMouseEvents(void);
     void              setFirstResponder(UIWidget *responder);
     UIWidget         *getFirstResponder(void);
     UIWidget         *ActiveControl(void);
@@ -96,6 +109,7 @@ private:
 
 extern Event W_MouseExited;
 extern Event W_MouseEntered;
+extern Event W_MouseCanceled;
 extern Event W_LeftMouseDragged;
 extern Event W_RightMouseDragged;
 extern Event W_CenterMouseDragged;

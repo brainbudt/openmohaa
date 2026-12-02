@@ -1577,6 +1577,10 @@ qboolean G_ArchiveLevel(
             gi.Printf(HUD_MESSAGE_YELLOW "%s\n", gi.LV_ConvertString("Game Loaded"));
         } else {
             arc.Close();
+            if (!arc.NoErrors()) {
+                gi.Printf(HUD_MESSAGE_YELLOW "Failed to save %s\n", filename);
+                return qfalse;
+            }
             gi.Printf(HUD_MESSAGE_YELLOW "%s\n", gi.LV_ConvertString("Game Saved"));
         }
 

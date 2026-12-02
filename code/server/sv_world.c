@@ -22,7 +22,43 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // world.c -- world query functions
 
 #include "server.h"
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_sim.h"
+#endif
 #include "../corepp/tiki.h"
+
+#if defined(USE_RUST_CORE) && defined(__APPLE__)
+__attribute__((used, visibility("default"))) const MohaaSimApi MohaaSimHostApiV1 = {
+    .index_new = mohaa_sim_index_new,
+    .index_free = mohaa_sim_index_free,
+    .frontier_new = mohaa_sim_frontier_new,
+    .frontier_free = mohaa_sim_frontier_free,
+    .emitters_new = mohaa_sim_emitters_new,
+    .emitters_free = mohaa_sim_emitters_free,
+    .effects_new = mohaa_sim_effects_new,
+    .effects_free = mohaa_sim_effects_free,
+    .index_get = mohaa_sim_index_get,
+    .index_intern = mohaa_sim_index_intern,
+    .index_set = mohaa_sim_index_set,
+    .index_remove_slot = mohaa_sim_index_remove_slot,
+    .frontier_put = mohaa_sim_frontier_put,
+    .frontier_pop = mohaa_sim_frontier_pop,
+    .frontier_remove = mohaa_sim_frontier_remove,
+    .frontier_clear = mohaa_sim_frontier_clear,
+    .emitters_register = mohaa_sim_emitters_register,
+    .emitters_clear = mohaa_sim_emitters_clear,
+    .emitters_next = mohaa_sim_emitters_next,
+    .effects_post = mohaa_sim_effects_post,
+    .effects_pop = mohaa_sim_effects_pop,
+    .effects_due = mohaa_sim_effects_due,
+    .archive_intern = mohaa_sim_archive_intern,
+    .archive_get = mohaa_sim_archive_get,
+    .archive_close = mohaa_sim_archive_close,
+    .listener_after_tail = mohaa_sim_listener_after_tail,
+    .visible = mohaa_sim_visible,
+    .trace_bounds = mohaa_sim_trace_bounds,
+};
+#endif
 
 /*
 ================
@@ -798,7 +834,6 @@ passEntityNum and entities owned by passEntityNum are explicitly not checked.
 */
 void SV_Trace( trace_t *results, const vec3_t start, const vec3_t mins, const vec3_t maxs, const vec3_t end, int passEntityNum, int contentmask, qboolean cylinder, qboolean traceDeep ) {
 	moveclip_t	clip;
-	int			i;
 
 	Com_Memset ( &clip, 0, sizeof ( moveclip_t ) );
 
@@ -824,7 +859,11 @@ void SV_Trace( trace_t *results, const vec3_t start, const vec3_t mins, const ve
 	// we can limit it to the part of the move not
 	// already clipped off by the world, which can be
 	// a significant savings for line of sight and shot traces
-	for ( i=0 ; i<3 ; i++ ) {
+#ifdef USE_RUST_CORE
+    mohaa_sim_trace_bounds(start, end, mins, maxs, clip.trace.endpos, clip.trace.fraction,
+                           clip.trace.startsolid, clip.trace.allsolid, traceDeep, clip.boxmins, clip.boxmaxs);
+#else
+	for ( int i=0 ; i<3 ; i++ ) {
 		if ( end[i] > start[i] ) {
 			clip.boxmins[i] = clip.start[i] + clip.mins[i] - 1;
 			clip.boxmaxs[i] = clip.end[i] + clip.maxs[i] + 1;
@@ -833,6 +872,7 @@ void SV_Trace( trace_t *results, const vec3_t start, const vec3_t mins, const ve
 			clip.boxmaxs[i] = clip.start[i] + clip.maxs[i] + 1;
 		}
 	}
+#endif
 
 	// clip to other solid entities
 	SV_ClipMoveToEntities( &clip );

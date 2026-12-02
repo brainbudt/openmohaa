@@ -767,6 +767,11 @@ void SV_SpawnServer( const char *server, qboolean loadgame, qboolean restart, qb
 		ge->Precache();
 	}
 
+	// Dedicated single-player has no client game to register global sound aliases.
+	if( differentmap && com_dedicated->integer && g_gametype->integer == GT_SINGLE_PLAYER ) {
+		ge->RegisterSounds();
+	}
+
 	UI_LoadResource( "*138" );
 
 	if( loadgame )
@@ -1295,37 +1300,13 @@ int SV_PVSSoundIndex( const char *name, qboolean streamed )
 
 /*
 =======================
-SV_CacheNonPVSSound
-=======================
-*/
-void SV_CacheNonPVSSound(void)
-{
-	gentity_t* ent;
-	nonpvs_sound_t* npvs;
-	int i, j;
-
-	for (i = 0; i < sv.num_entities; i++) {
-		ent = SV_GentityNum(i);
-
-		for (j = 0; j < ent->r.num_nonpvs_sounds; j++) {
-			npvs = &ent->r.nonpvs_sounds[j];
-			if (npvs->index) {
-				svs.nonpvs_sound_cache[npvs->index].inUse = qtrue;
-				svs.nonpvs_sound_cache[npvs->index].deleteTime = svs.time + 200;
-			}
-		}
-	}
-}
-
-/*
-=======================
 SV_CleanupNonPVSSound
 =======================
 */
 void SV_CleanupNonPVSSound(void)
 {
 	nonpvs_sound_cache_t* cache;
-	int i, j, k, l;
+	int i;
 
 	for (i = 1; i < MAX_SOUNDS; i++) {
 		cache = &svs.nonpvs_sound_cache[i];
@@ -1352,13 +1333,22 @@ SV_HandleNonPVSSound
 */
 void SV_HandleNonPVSSound()
 {
-	gentity_t *ent;
-	int i;
-
-	SV_CacheNonPVSSound();
+	gentity_t* ent;
+	nonpvs_sound_t* npvs;
+	int i, j;
 
 	for (i = 0; i < sv.num_entities; i++) {
 		ent = SV_GentityNum(i);
+		if (!ent->r.num_nonpvs_sounds)
+			continue;
+
+		for (j = 0; j < ent->r.num_nonpvs_sounds; j++) {
+			npvs = &ent->r.nonpvs_sounds[j];
+			if (npvs->index) {
+				svs.nonpvs_sound_cache[npvs->index].inUse = qtrue;
+				svs.nonpvs_sound_cache[npvs->index].deleteTime = svs.time + 200;
+			}
+		}
 		ent->r.num_nonpvs_sounds = 0;
 	}
 

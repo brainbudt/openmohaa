@@ -2306,7 +2306,7 @@ void Level::DoEarthquakes(void)
 
             num_earthquakes--;
 
-            for (j = 0; j < num_earthquakes; j++) {
+            for (j = i - 1; j < num_earthquakes; j++) {
                 earthquakes[j] = earthquakes[j + 1];
             }
         } else {
@@ -2442,10 +2442,11 @@ void Level::EventAddBadPlace(Event *ev)
     }
 
     if (ev->NumArgs() >= 5) {
-        bp.m_fLifespan = ev->GetFloat(5);
-        if (bp.m_fLifespan <= 0) {
+        const float duration = ev->GetFloat(5);
+        if (duration <= 0) {
             throw ScriptException("life span must be greater than 0");
         }
+        bp.m_fLifespan = level.time + duration;
     }
 
     if (ev->NumArgs() >= 4) {

@@ -79,6 +79,21 @@ const char *TIKI_Anim_NameForNum(dtiki_t *pmdl, int animnum)
     return panimdef->alias;
 }
 
+// Clamp the end of the draw to the last eligible animation. The all-zero
+// case has no weighted choice and consistently falls back to the first.
+static int ChooseWeightedAnimation(const float *weights, int count, float total)
+{
+    float draw = randweight() * total;
+    int last = 0;
+    for (int i = 0; i < count; ++i) {
+        if (weights[i] <= 0.0f) continue;
+        last = i;
+        if (draw < weights[i]) return i;
+        draw -= weights[i];
+    }
+    return last;
+}
+
 /*
 ===============
 TIKI_Anim_NumForName
@@ -92,12 +107,12 @@ int TIKI_Anim_NumForName(dtiki_t *pmdl, const char *name)
     int             iComp;
     dtikianimdef_t *panimdef;
     float           fAnimWeights[MAX_FRAMEINFOS];
-    float           fWeight;
+    int             candidates[MAX_FRAMEINFOS];
     float           fTotalWeight;
     int             iAnimCount;
     int             i;
 
-    if (!pmdl) {
+    if (!pmdl || !pmdl->a || !name) {
         return -1;
     }
 
@@ -132,7 +147,7 @@ int TIKI_Anim_NumForName(dtiki_t *pmdl, const char *name)
             fTotalWeight = 0.0f;
             iAnimCount   = 0;
 
-            for (i = iTop; i <= iBottom; i++) {
+            for (i = iTop; i <= iBottom && iAnimCount < MAX_FRAMEINFOS; i++) {
                 panimdef = pmdl->a->animdefs[i];
                 if (!panimdef) {
                     continue;
@@ -146,23 +161,19 @@ int TIKI_Anim_NumForName(dtiki_t *pmdl, const char *name)
                     fTotalWeight += panimdef->weight;
                 }
 
-                iAnimCount++;
+                candidates[iAnimCount++] = i;
             }
 
-            fWeight = randweight() * fTotalWeight;
-            for (i = 0; i < iAnimCount; i++) {
-                fWeight -= fAnimWeights[i];
-                if (fWeight <= 0) {
-                    break;
-                }
+            if (!iAnimCount) {
+                return -1;
             }
-
-            panimdef = pmdl->a->animdefs[iTop + i];
+            i = ChooseWeightedAnimation(fAnimWeights, iAnimCount, fTotalWeight);
+            panimdef = pmdl->a->animdefs[candidates[i]];
             if (panimdef && panimdef->flags & TAF_NOREPEAT) {
                 panimdef->flags |= TAF_AUTOSTEPS;
             }
 
-            return iTop + i;
+            return candidates[i];
         }
 
         if (iComp > 0) {
@@ -190,13 +201,12 @@ int TIKI_Anim_Random(dtiki_t *pmdl, const char *name)
     int             num;
     size_t          len;
     int             diff;
-    float           weight;
 
-    len = strlen(name);
-    if (!len || !pmdl) {
+    if (!pmdl || !pmdl->a || !name || !*name) {
         return -1;
     }
 
+    len         = strlen(name);
     num         = 0;
     totalweight = 0.0f;
     for (i = 0; i < pmdl->a->num_anims; i++) {
@@ -224,17 +234,7 @@ int TIKI_Anim_Random(dtiki_t *pmdl, const char *name)
         return -1;
     }
 
-    // find a random animation based on the weight
-    weight = randweight() * totalweight;
-    for (i = 0; i < num; i++) {
-        if (weight < weights[i]) {
-            break;
-        }
-
-        weight -= weights[i];
-    }
-
-    return anim[i];
+    return anim[ChooseWeightedAnimation(weights, num, totalweight)];
 }
 
 /*
@@ -370,6 +370,8 @@ void TIKI_Anim_DeltaOverTime(dtiki_t *pTiki, int iAnimnum, float fTime1, float f
     skelAnimDataGameHeader_t *animData;
     SkelVec3                  absDelta;
 
+    VectorClear(vDelta);
+
     if (!pTiki || !pTiki->a) {
         return;
     }
@@ -385,6 +387,7 @@ void TIKI_Anim_DeltaOverTime(dtiki_t *pTiki, int iAnimnum, float fTime1, float f
     realAnimIndex = pTiki->a->m_aliases[iAnimnum];
     if (realAnimIndex != -1) {
         animData = SkeletorCacheGetData(realAnimIndex);
+        if (!animData) return;
         absDelta = animData->GetDeltaOverTime(fTime1, fTime2);
         VectorScale(absDelta, pTiki->load_scale, vDelta);
     } else {
@@ -420,6 +423,7 @@ void TIKI_Anim_AngularDeltaOverTime(dtiki_t *pTiki, int iAnimnum, float fTime1, 
     realAnimIndex = pTiki->a->m_aliases[iAnimnum];
     if (realAnimIndex != -1) {
         animData = SkeletorCacheGetData(realAnimIndex);
+        if (!animData) return;
         *fDelta  = animData->GetAngularDeltaOverTime(fTime1, fTime2);
     } else {
         TIKI_Error("Skeletor GetAngularDeltaOverTime: Couldn't find animation with index %i\n", iAnimnum);

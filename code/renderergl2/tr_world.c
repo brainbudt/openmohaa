@@ -20,6 +20,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 #include "tr_local.h"
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_render.h"
+#endif
 
 
 
@@ -323,7 +326,13 @@ static void R_AddWorldSurface( msurface_t *surf, int dlightBits, int pshadowBits
 	// FIXME: bmodel fog?
 
 	// try to cull before dlighting or adding
-	if ( R_CullSurface( surf ) ) {
+	if ( !surf->shader || R_CullSurface( surf ) ) {
+		return;
+	}
+
+	if (surf->shader->isPortalSky) {
+		if (!tr.viewParms.isPortalSky && !(tr.viewParms.flags & (VPF_SHADOWMAP | VPF_DEPTHSHADOW)))
+			R_Sky_AddSurf(surf);
 		return;
 	}
 
@@ -571,6 +580,9 @@ static void R_RecursiveWorldNode( mnode_t *node, uint32_t planeBits, uint32_t dl
 			if (tr.world->surfacesViewCount[surf] != tr.viewCount)
 			{
 				tr.world->surfacesViewCount[surf] = tr.viewCount;
+				if (surf < tr.world->numWorldSurfaces) {
+					tr.world->visibleSurfaces[tr.world->numVisibleSurfaces++] = surf;
+				}
 				tr.world->surfacesDlightBits[surf] = dlightBits;
 				tr.world->surfacesPshadowBits[surf] = pshadowBits;
 			}
@@ -606,8 +618,16 @@ static void R_RecursiveWorldNode( mnode_t *node, uint32_t planeBits, uint32_t dl
 	if (r_drawstaticmodels->integer) {
 		int i;
 
+#ifdef USE_RUST_CORE
+		if (node->firstStaticModel >= 0 && node->numStaticModels >= 0 &&
+		    node->firstStaticModel <= tr.world->numVisStaticModels - node->numStaticModels)
+#endif
 		for (i = 0; i < node->numStaticModels; i++) {
+#ifdef USE_RUST_CORE
+			mohaa_render_prop_mark(tr.world->visStaticModels[node->firstStaticModel + i] - tr.world->staticModels);
+#else
 			tr.world->visStaticModels[node->firstStaticModel + i]->visCount = tr.visCounts[tr.visIndex];
+#endif
 		}
     }
 
@@ -764,6 +784,13 @@ static void R_MarkLeaves (void) {
 }
 
 
+static int R_CompareSurfaceIndex(const void *a, const void *b)
+{
+	const int left = *(const int *)a;
+	const int right = *(const int *)b;
+	return (left > right) - (left < right);
+}
+
 /*
 =============
 R_AddWorldSurfaces
@@ -825,6 +852,10 @@ void R_AddWorldSurfaces (void) {
 		pshadowBits = 0;
 	}
 
+#ifdef USE_RUST_CORE
+	mohaa_render_view_begin();
+#endif
+	tr.world->numVisibleSurfaces = 0;
 	R_RecursiveWorldNode( tr.world->nodes, planeBits, dlightBits, pshadowBits);
 
 	// now add all the potentially visible surfaces
@@ -834,13 +865,15 @@ void R_AddWorldSurfaces (void) {
 
 		tr.refdef.dlightMask = 0;
 
-		for (i = 0; i < tr.world->numWorldSurfaces; i++)
+		// Keep the ascending BSP surface order used by the original submission loop.
+		if (tr.world->numVisibleSurfaces > 1) {
+			qsort(tr.world->visibleSurfaces, tr.world->numVisibleSurfaces, sizeof(int), R_CompareSurfaceIndex);
+		}
+		for (i = 0; i < tr.world->numVisibleSurfaces; i++)
 		{
-			if (tr.world->surfacesViewCount[i] != tr.viewCount)
-				continue;
-
-			R_AddWorldSurface( tr.world->surfaces + i, tr.world->surfacesDlightBits[i], tr.world->surfacesPshadowBits[i] );
-			tr.refdef.dlightMask |= tr.world->surfacesDlightBits[i];
+			int surf = tr.world->visibleSurfaces[i];
+			R_AddWorldSurface( tr.world->surfaces + surf, tr.world->surfacesDlightBits[surf], tr.world->surfacesPshadowBits[surf] );
+			tr.refdef.dlightMask |= tr.world->surfacesDlightBits[surf];
 		}
 
 		tr.refdef.dlightMask = ~tr.refdef.dlightMask;

@@ -19,6 +19,7 @@ option(BUILD_GAME_LIBRARIES "Build game module libraries" ON)
 option(BUILD_GAME_QVMS "Build game module qvms" ON)
 option(BUILD_STANDALONE "Build binaries for standalone games" OFF)
 
+option(USE_RUST_CORE "Use accelerated Rust core subsystems via mohaa-ffi" ON)
 option(USE_RENDERER_DLOPEN "Dynamically load the renderer(s)" ON)
 option(USE_OPENAL "OpenAL audio" ON)
 option(USE_OPENAL_DLOPEN "Dynamically load OpenAL" ON)
@@ -44,10 +45,13 @@ if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# Try to enable LTO by default
+# Try to enable LTO by default.
+# On Linux with Clang + USE_RUST_CORE, Rust staticlibs embed LLVM bitcode from
+# rustc's LLVM version, which system Clang's LLVM linker plugin cannot read when
+# system LLVM is older. Disable IPO before third-party static libraries are defined.
 include(CheckIPOSupported)
 check_ipo_supported(RESULT IPO_SUPPORTED)
-if(IPO_SUPPORTED)
+if(IPO_SUPPORTED AND NOT (USE_RUST_CORE AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_C_COMPILER_ID MATCHES "Clang"))
     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION_DEBUG FALSE)
 endif()
@@ -73,6 +77,10 @@ include(platforms/all)
 include(libraries/all)
 include(deploy/all)
 
+if(USE_RUST_CORE)
+    include(rust)
+endif()
+
 include(version)
 
 include(server)
@@ -82,6 +90,10 @@ include(client)
 include(basegame)
 #include(missionpack)
 include(launcher)
+
+if(BUILD_TESTING)
+    include(tests/all)
+endif()
 
 include(post_configure)
 #include(installer)

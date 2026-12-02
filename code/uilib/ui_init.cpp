@@ -134,6 +134,8 @@ void UI_Init(void)
 
 void UI_Shutdown(void)
 {
+    uWinMan.ClearMouseEvents();
+
     if (ui.globalFont) {
         delete ui.globalFont;
         ui.globalFont = NULL;

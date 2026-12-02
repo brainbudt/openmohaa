@@ -9,6 +9,8 @@ add_executable(test_lz77
     ${SOURCE_DIR}/qcommon/common_light.c
 )
 
-target_link_libraries(test_lz77 INTERFACE testing)
+if(USE_RUST_CORE)
+    target_link_libraries(test_lz77 PRIVATE mohaa_ffi)
+endif()
 add_test(NAME test_lz77 COMMAND test_lz77)
 set_tests_properties(test_lz77 PROPERTIES TIMEOUT 15)

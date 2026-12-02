@@ -527,115 +527,60 @@ NET_GetPacket
 Receive one packet
 ==================
 */
-qboolean NET_GetPacket(netadr_t *net_from, msg_t *net_message, fd_set *fdr)
+typedef enum { NET_EMPTY, NET_DISCARDED, NET_RECEIVED } packetResult_t;
+
+static packetResult_t NET_GetPacket(netadr_t *net_from, msg_t *msg, fd_set *fdr)
 {
-	int 	ret;
-	struct sockaddr_storage from;
-	socklen_t	fromlen;
-	int		err;
-	
-	if(ip_socket != INVALID_SOCKET && FD_ISSET(ip_socket, fdr))
-	{
-		fromlen = sizeof(from);
-		ret = recvfrom( ip_socket, (void *)net_message->data, net_message->maxsize, 0, (struct sockaddr *) &from, &fromlen );
-		
-		if (ret == SOCKET_ERROR)
-		{
-			err = socketError;
+	static unsigned nextSocket;
+	const SOCKET sockets[] = { ip_socket, ip6_socket, multicast6_socket };
+	for (unsigned n = 0; n < ARRAY_LEN(sockets); ++n) {
+		unsigned index = (nextSocket + n) % ARRAY_LEN(sockets);
+		SOCKET sock = sockets[index];
+		struct sockaddr_storage from;
+		socklen_t fromlen = sizeof(from);
+		if (sock == INVALID_SOCKET || (index == 2 && sock == ip6_socket) || !FD_ISSET(sock, fdr))
+			continue;
 
-			if( err != EAGAIN && err != ECONNRESET )
-				Com_Printf( "NET_GetPacket: %s\n", NET_ErrorString() );
+		int received = (int)recvfrom(sock, (void *)msg->data, (int)msg->maxsize, 0,
+		                        (struct sockaddr *)&from, &fromlen);
+		if (received == SOCKET_ERROR) {
+			int err = socketError;
+			if (err == ECONNRESET
+#ifdef _WIN32
+			    || err == WSAEMSGSIZE
+#endif
+			) {
+				nextSocket = (index + 1) % ARRAY_LEN(sockets);
+				return NET_DISCARDED;
+			}
+			if (err != EAGAIN)
+				Com_Printf("NET_GetPacket: %s\n", NET_ErrorString());
+			FD_CLR(sock, fdr);
+			continue;
 		}
-		else
-		{
+		nextSocket = (index + 1) % ARRAY_LEN(sockets);
+		SockadrToNetadr((struct sockaddr *)&from, net_from);
+		if ((size_t)received >= msg->maxsize) {
+			Com_Printf("Oversize packet from %s\n", NET_AdrToString(*net_from));
+			return NET_DISCARDED;
+		}
 
-			memset( ((struct sockaddr_in *)&from)->sin_zero, 0, 8 );
-		
-			if ( usingSocks && memcmp( &from, &socksRelayAddr, fromlen ) == 0 ) {
-				if ( ret < 10 || net_message->data[0] != 0 || net_message->data[1] != 0 || net_message->data[2] != 0 || net_message->data[3] != 1 ) {
-					return qfalse;
-				}
-				net_from->type = NA_IP;
-				net_from->ip[0] = net_message->data[4];
-				net_from->ip[1] = net_message->data[5];
-				net_from->ip[2] = net_message->data[6];
-				net_from->ip[3] = net_message->data[7];
-				net_from->port = *(short *)&net_message->data[8];
-				net_message->readcount = 10;
+		if (index == 0 && usingSocks) {
+			memset(((struct sockaddr_in *)&from)->sin_zero, 0, 8);
+			if (memcmp(&from, &socksRelayAddr, fromlen) == 0) {
+				if (received < 10 || memcmp(msg->data, "\0\0\0\1", 4))
+					return NET_DISCARDED;
+				memcpy(net_from->ip, msg->data + 4, 4);
+				memcpy(&net_from->port, msg->data + 8, 2);
+				received -= 10;
+				memmove(msg->data, msg->data + 10, received);
 			}
-			else {
-				SockadrToNetadr( (struct sockaddr *) &from, net_from );
-				net_message->readcount = 0;
-			}
-		
-			if( ret >= net_message->maxsize ) {
-				Com_Printf( "Oversize packet from %s\n", NET_AdrToString (*net_from) );
-				return qfalse;
-			}
-			
-			net_message->cursize = ret;
-			return qtrue;
 		}
+		msg->readcount = 0;
+		msg->cursize = received;
+		return NET_RECEIVED;
 	}
-	
-	if(ip6_socket != INVALID_SOCKET && FD_ISSET(ip6_socket, fdr))
-	{
-		fromlen = sizeof(from);
-		ret = recvfrom(ip6_socket, (void *)net_message->data, net_message->maxsize, 0, (struct sockaddr *) &from, &fromlen);
-		
-		if (ret == SOCKET_ERROR)
-		{
-			err = socketError;
-
-			if( err != EAGAIN && err != ECONNRESET )
-				Com_Printf( "NET_GetPacket: %s\n", NET_ErrorString() );
-		}
-		else
-		{
-			SockadrToNetadr((struct sockaddr *) &from, net_from);
-			net_message->readcount = 0;
-		
-			if(ret >= net_message->maxsize)
-			{
-				Com_Printf( "Oversize packet from %s\n", NET_AdrToString (*net_from) );
-				return qfalse;
-			}
-			
-			net_message->cursize = ret;
-			return qtrue;
-		}
-	}
-
-	if(multicast6_socket != INVALID_SOCKET && multicast6_socket != ip6_socket && FD_ISSET(multicast6_socket, fdr))
-	{
-		fromlen = sizeof(from);
-		ret = recvfrom(multicast6_socket, (void *)net_message->data, net_message->maxsize, 0, (struct sockaddr *) &from, &fromlen);
-		
-		if (ret == SOCKET_ERROR)
-		{
-			err = socketError;
-
-			if( err != EAGAIN && err != ECONNRESET )
-				Com_Printf( "NET_GetPacket: %s\n", NET_ErrorString() );
-		}
-		else
-		{
-			SockadrToNetadr((struct sockaddr *) &from, net_from);
-			net_message->readcount = 0;
-		
-			if(ret >= net_message->maxsize)
-			{
-				Com_Printf( "Oversize packet from %s\n", NET_AdrToString (*net_from) );
-				return qfalse;
-			}
-			
-			net_message->cursize = ret;
-			return qtrue;
-		}
-	}
-	
-	
-	return qfalse;
+	return NET_EMPTY;
 }
 
 //=============================================================================
@@ -1629,26 +1574,26 @@ void NET_Event(fd_set *fdr)
 	netadr_t from = {0};
 	msg_t netmsg;
 	
-	while(1)
-	{
+	// Yield to simulation and queued sends even when sockets stay readable.
+	for (int n = 0; n < 64; ++n) {
 		MSG_Init(&netmsg, bufData, sizeof(bufData));
-
-		if(NET_GetPacket(&from, &netmsg, fdr))
-		{
-			if(net_dropsim->value > 0.0f && net_dropsim->value <= 100.0f)
-			{
-				// com_dropsim->value percent of incoming packets get dropped.
-				if(rand() < (int) (((double) RAND_MAX) / 100.0 * (double) net_dropsim->value))
-					continue;          // drop this packet
-			}
-
-			if(com_sv_running->integer)
-				Com_RunAndTimeServerPacket(&from, &netmsg);
-			else
-				CL_PacketEvent(from, &netmsg);
-		}
-		else
+		packetResult_t result = NET_GetPacket(&from, &netmsg, fdr);
+		if (result == NET_EMPTY)
 			break;
+		if (result == NET_DISCARDED)
+			continue;
+		netmsg.maxsize = MAX_MSGLEN;
+		if(net_dropsim->value > 0.0f && net_dropsim->value <= 100.0f)
+		{
+			// com_dropsim->value percent of incoming packets get dropped.
+			if(rand() < (int) (((double) RAND_MAX) / 100.0 * (double) net_dropsim->value))
+				continue;          // drop this packet
+		}
+
+		if(com_sv_running->integer)
+			Com_RunAndTimeServerPacket(&from, &netmsg);
+		else
+			CL_PacketEvent(from, &netmsg);
 	}
 }
 
@@ -1683,6 +1628,12 @@ void NET_Sleep(int msec)
 
 		if(highestfd == INVALID_SOCKET || ip6_socket > highestfd)
 			highestfd = ip6_socket;
+	}
+
+	if (multicast6_socket != INVALID_SOCKET && multicast6_socket != ip6_socket) {
+		FD_SET(multicast6_socket, &fdr);
+		if (highestfd == INVALID_SOCKET || multicast6_socket > highestfd)
+			highestfd = multicast6_socket;
 	}
 
 #ifdef _WIN32

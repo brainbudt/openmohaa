@@ -61,6 +61,7 @@ char *Sys_BinaryPathRelative( const char *relative );
 char *Sys_StripAppBundle( char *pwd );
 #endif
 
+int64_t Sys_Microseconds(void);
 void Sys_GLimpSafeInit( void );
 void Sys_GLimpInit( void );
 void Sys_PlatformInit( void );

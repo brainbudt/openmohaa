@@ -24,6 +24,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "snd_openal_new.h"
 #include "client.h"
 #include "cl_ui.h"
+#ifdef USE_RUST_CORE
+#    include "mohaa_rust_audio.h"
+#endif
 
 typedef struct {
     vec3_t origin;
@@ -126,6 +129,9 @@ void S_Init(qboolean full_startup)
 
             if (full_startup) {
                 s_numSfx = 0;
+#ifdef USE_RUST_CORE
+                mohaa_audio_reset();
+#endif
                 S_StopAllSounds(true);
             }
 
@@ -180,6 +186,9 @@ void S_Shutdown(qboolean full_shutdown)
         }
 
         s_numSfx = 0;
+#ifdef USE_RUST_CORE
+        mohaa_audio_reset();
+#endif
     }
 
     Com_Printf("------- Sound Shutdown Complete -------\n");
@@ -192,20 +201,22 @@ S_NameExists
 */
 qboolean S_NameExists(const char *name)
 {
-    int i;
-
     if (strlen(name) >= MAX_RES_NAME) {
         Com_DPrintf("Sound name too long: %s", name);
         return qfalse;
     }
 
-    for (i = 0; i < s_numSfx; i++) {
+#ifdef USE_RUST_CORE
+    return mohaa_audio_contains(name) == 0 ? qtrue : qfalse;
+#else
+    for (int i = 0; i < s_numSfx; i++) {
         if (!strcmp(s_knownSfx[i].name, name)) {
             return qtrue;
         }
     }
 
     return qfalse;
+#endif
 }
 
 /*
@@ -233,6 +244,23 @@ sfx_t *S_FindName(const char *name, int sequenceNumber)
         return NULL;
     }
 
+#ifdef USE_RUST_CORE
+    int fresh;
+    if (mohaa_audio_acquire(name, MAX_SFX, &i, &fresh) != 0) {
+        Com_Error(ERR_FATAL, "S_FindName: out of sfx_t");
+        return NULL;
+    }
+    sfx = &s_knownSfx[i];
+    if (!fresh) {
+        if (sfx->registration_sequence != -1) {
+            sfx->registration_sequence = sequenceNumber;
+        }
+        return sfx;
+    }
+    if (i == s_numSfx) {
+        s_numSfx++;
+    }
+#else
     for (i = 0; i < s_numSfx; i++) {
         sfx = &s_knownSfx[i];
 
@@ -263,6 +291,7 @@ sfx_t *S_FindName(const char *name, int sequenceNumber)
         s_numSfx++;
     }
 
+#endif
     *sfx = {};
     // Fixed in OPM
     //  strcpy was used before
@@ -312,6 +341,23 @@ void S_DefaultSound(sfx_t *sfx)
     sfx->iFlags |= SFX_FLAG_DEFAULT_SOUND;
 }
 
+static bool S_NormalizeSoundName(const char *name, char (&out)[MAX_QPATH])
+{
+#ifdef USE_RUST_CORE
+    return mohaa_audio_normalize(name, out, sizeof(out)) == 0;
+#else
+    size_t i = 0;
+    for (; i < sizeof(out) && name[i]; ++i) {
+        out[i] = tolower((unsigned char)name[i]);
+    }
+    if (i == sizeof(out)) {
+        return false;
+    }
+    out[i] = 0;
+    return true;
+#endif
+}
+
 /*
 ==============
 S_IsSoundRegistered
@@ -320,18 +366,12 @@ S_IsSoundRegistered
 qboolean S_IsSoundRegistered(const char *name)
 {
     char szCacheName[MAX_QPATH];
-    int  i;
 
     if (!s_bSoundStarted) {
         return qfalse;
     }
 
-    for (i = 0; name[i] && i < MAX_QPATH; i++) {
-        szCacheName[i] = tolower(name[i]);
-    }
-    szCacheName[i] = 0;
-
-    if (i >= MAX_QPATH) {
+    if (!S_NormalizeSoundName(name, szCacheName)) {
         Com_Printf("Sound name exceeds MAX_QPATH\n");
         return qfalse;
     }
@@ -359,12 +399,7 @@ sfxHandle_t S_RegisterSound(const char *name, int streamed, qboolean force_load)
         return 0;
     }
 
-    for (i = 0; name[i] && i < MAX_QPATH; i++) {
-        szCacheName[i] = tolower(name[i]);
-    }
-    szCacheName[i] = 0;
-
-    if (i >= MAX_QPATH) {
+    if (!S_NormalizeSoundName(name, szCacheName)) {
         Com_Printf("Sound name exceeds MAX_QPATH\n");
         return 0;
     }
@@ -428,7 +463,12 @@ void S_EndRegistration()
             continue;
         }
 
+#ifdef USE_RUST_CORE
+        if (mohaa_audio_evict(sfx->name, sfx->registration_sequence, s_registrationSequence) == 0) {
+#else
         if (sfx->registration_sequence && sfx->registration_sequence != s_registrationSequence) {
+#endif
+            S_OPENAL_ReleaseSfx(sfx);
             if (sfx->data) {
                 Z_Free(sfx->data);
             }
@@ -447,7 +487,7 @@ S_UpdateEntity
 */
 void S_UpdateEntity(int entityNum, const vec3_t origin, const vec3_t vel, qboolean use_listener)
 {
-    if (entityNum > MAX_GENTITIES) {
+    if (entityNum < 0 || entityNum >= MAX_GENTITIES) {
         Com_Error(ERR_DROP, "S_UpdateEntityPosition: bad entitynum %i", entityNum);
     }
 

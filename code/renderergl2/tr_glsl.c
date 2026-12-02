@@ -156,6 +156,19 @@ static uniformInfo_t uniformsInfo[] =
 	{ "u_CubeMapInfo", GLSL_VEC4 },
 
 	{ "u_AlphaTest", GLSL_INT },
+	{ "u_AlphaThreshold", GLSL_FLOAT },
+	{ "u_BundleAdd", GLSL_INT },
+	{ "u_TCGen1", GLSL_INT },
+	{ "u_TCGen1Vector0", GLSL_VEC3 },
+	{ "u_TCGen1Vector1", GLSL_VEC3 },
+	{ "u_BundleTexMatrix[0]", GLSL_VEC4 },
+	{ "u_BundleTexMatrix[1]", GLSL_VEC4 },
+	{ "u_BundleTexMatrix[2]", GLSL_VEC4 },
+	{ "u_BundleTexMatrix[3]", GLSL_VEC4 },
+	{ "u_BundleTexMatrix[4]", GLSL_VEC4 },
+	{ "u_BundleTexMatrix[5]", GLSL_VEC4 },
+	{ "u_BundleTexMatrix[6]", GLSL_VEC4 },
+	{ "u_BundleTexMatrix[7]", GLSL_VEC4 },
 
 	{ "u_BoneMatrix", GLSL_MAT16_BONEMATRIX },
 	{ "u_Greyscale", GLSL_FLOAT }
@@ -991,6 +1004,12 @@ void GLSL_InitGPUShaders(void)
 		attribs = ATTR_POSITION | ATTR_TEXCOORD | ATTR_LIGHTCOORD | ATTR_NORMAL | ATTR_COLOR;
 		extradefines[0] = '\0';
 
+		if (i & GENERICDEF_USE_NEXTBUNDLE) {
+			if (!(i & GENERICDEF_USE_TCGEN_AND_TCMOD))
+				continue;
+			Q_strcat(extradefines, 1024, "#define USE_NEXTBUNDLE\n");
+		}
+
 		if (i & GENERICDEF_USE_DEFORM_VERTEXES)
 			Q_strcat(extradefines, 1024, "#define USE_DEFORM_VERTEXES\n");
 
@@ -1665,6 +1684,9 @@ shaderProgram_t *GLSL_GetGenericShaderProgram(int stage)
 	{
 		shaderAttribs |= GENERICDEF_USE_TCGEN_AND_TCMOD;
 	}
+
+	if (pStage->multitextureEnv)
+		shaderAttribs |= GENERICDEF_USE_NEXTBUNDLE | GENERICDEF_USE_TCGEN_AND_TCMOD;
 
 	return &tr.genericShader[shaderAttribs];
 }

@@ -58,6 +58,8 @@ R_InitNextFrame
 */
 void R_InitNextFrame( void ) {
 	backEndData->commands.used = 0;
+	// All queued views have finished reading their bone and morph ranges.
+	TIKI_Reset_Caches();
 
 	r_firstSceneDrawSurf = 0;
 
@@ -462,7 +464,6 @@ void RE_BeginScene(const refdef_t *fd)
 	//
 	// OPENMOHAA-specific stuff
     //=========================
-    TIKI_Reset_Caches();
 
     // copy the sky data
     tr.refdef.sky_alpha = fd->sky_alpha;

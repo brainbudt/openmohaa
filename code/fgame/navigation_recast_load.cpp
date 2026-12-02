@@ -40,6 +40,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "debuglines.h"
 #include "level.h"
 
+#include <memory>
+#include <vector>
+
 #include "Recast.h"
 #include "DetourNavMesh.h"
 #include "DetourNavMeshBuilder.h"
@@ -84,10 +87,9 @@ void NavigationMap::GatherOffMeshPoints(Container<offMeshNavigationPoint>& point
 NavigationMap::InitializeNavMesh
 ============
 */
-void NavigationMap::InitializeNavMesh(RecastBuildContext& buildContext, const navMap_t& navMap)
+void NavigationMap::InitializeNavMesh()
 {
     dtNavMeshParams params;
-    dtStatus        status;
 
     params.orig[0]    = MIN_MAP_BOUNDS;
     params.orig[1]    = MIN_MAP_BOUNDS;
@@ -98,22 +100,16 @@ void NavigationMap::InitializeNavMesh(RecastBuildContext& buildContext, const na
     params.maxPolys   = 32768;
 
     navMeshDt = dtAllocNavMesh();
-    status    = navMeshDt->init(&params);
-
-    if (dtStatusFailed(status)) {
-        buildContext.log(RC_LOG_ERROR, "Failed to initialize the navigation mesh");
-        return;
+    if (!navMeshDt || dtStatusFailed(navMeshDt->init(&params))) {
+        throw ScriptException("Failed to initialize the navigation mesh");
     }
 
     //
     // Create the nav mesh query
     //
     navMeshQuery = dtAllocNavMeshQuery();
-    status       = navMeshQuery->init(navMeshDt, MAX_PATHNODES);
-
-    if (dtStatusFailed(status)) {
-        buildContext.log(RC_LOG_ERROR, "Could not init Detour navmesh query");
-        return;
+    if (!navMeshQuery || dtStatusFailed(navMeshQuery->init(navMeshDt, MAX_PATHNODES))) {
+        throw ScriptException("Could not initialize Detour navmesh query");
     }
 }
 
@@ -178,7 +174,6 @@ NavigationMap::BuildDetourData
 ============
 */
 void NavigationMap::BuildDetourData(
-    RecastBuildContext&                      buildContext,
     rcPolyMesh                              *polyMesh,
     rcPolyMeshDetail                        *polyMeshDetail,
     int                                      index,
@@ -190,8 +185,7 @@ void NavigationMap::BuildDetourData(
     dtStatus       status;
 
     if (polyMesh->npolys < 2) {
-        // Useless mesh
-        return;
+        throw ScriptException("No usable navigation tile");
     }
 
     dtNavMeshCreateParams dtParams {0};
@@ -220,51 +214,39 @@ void NavigationMap::BuildDetourData(
     dtParams.tileLayer   = index;
     dtParams.buildBvTree = true;
 
-    if (points.NumObjects()) {
-        dtParams.offMeshConCount = offMeshConCount = points.NumObjects();
+    dtParams.offMeshConCount = points.NumObjects();
+    std::vector<float> verts(static_cast<size_t>(dtParams.offMeshConCount) * 6);
+    std::vector<float> radii(dtParams.offMeshConCount);
+    std::vector<unsigned short> flags(dtParams.offMeshConCount);
+    std::vector<unsigned char> areas(dtParams.offMeshConCount), directions(dtParams.offMeshConCount);
+    std::vector<unsigned int> ids(dtParams.offMeshConCount);
 
-        offMeshConVerts  = new float[6 * dtParams.offMeshConCount];
-        offMeshConRad    = new float[dtParams.offMeshConCount];
-        offMeshConFlags  = new unsigned short[dtParams.offMeshConCount];
-        offMeshConAreas  = new unsigned char[dtParams.offMeshConCount];
-        offMeshConDir    = new unsigned char[dtParams.offMeshConCount];
-        offMeshConUserID = new unsigned int[dtParams.offMeshConCount];
+    for (int i = 0; i < dtParams.offMeshConCount; i++) {
+        const offMeshNavigationPoint& point = points.ObjectAt(i + 1);
 
-        for (int i = 0; i < dtParams.offMeshConCount; i++) {
-            const offMeshNavigationPoint& point = points.ObjectAt(i + 1);
+        ConvertGameToRecastCoord(point.start, &verts[i * 6]);
+        ConvertGameToRecastCoord(point.end, &verts[i * 6 + 3]);
 
-            ConvertGameToRecastCoord(point.start, &offMeshConVerts[i * 6]);
-            ConvertGameToRecastCoord(point.end, &offMeshConVerts[i * 6 + 3]);
-
-            offMeshConRad[i]    = point.radius;
-            offMeshConFlags[i]  = point.flags;
-            offMeshConAreas[i]  = point.area;
-            offMeshConDir[i]    = point.bidirectional ? DT_OFFMESH_CON_BIDIR : 0;
-            offMeshConUserID[i] = i;
-        }
-
-        dtParams.offMeshConVerts  = offMeshConVerts;
-        dtParams.offMeshConRad    = offMeshConRad;
-        dtParams.offMeshConFlags  = offMeshConFlags;
-        dtParams.offMeshConAreas  = offMeshConAreas;
-        dtParams.offMeshConDir    = offMeshConDir;
-        dtParams.offMeshConUserID = offMeshConUserID;
+        radii[i]      = point.radius;
+        flags[i]      = point.flags;
+        areas[i]      = point.area;
+        directions[i] = point.bidirectional ? DT_OFFMESH_CON_BIDIR : 0;
+        ids[i]        = i;
     }
 
-    dtCreateNavMeshData(&dtParams, &navData, &navDataSize);
-
-    if (points.NumObjects()) {
-        delete[] offMeshConVerts;
-        delete[] offMeshConRad;
-        delete[] offMeshConFlags;
-        delete[] offMeshConAreas;
-        delete[] offMeshConDir;
-        delete[] offMeshConUserID;
+    dtParams.offMeshConVerts  = verts.data();
+    dtParams.offMeshConRad    = radii.data();
+    dtParams.offMeshConFlags  = flags.data();
+    dtParams.offMeshConAreas  = areas.data();
+    dtParams.offMeshConDir    = directions.data();
+    dtParams.offMeshConUserID = ids.data();
+    if (!dtCreateNavMeshData(&dtParams, &navData, &navDataSize)) {
+        throw ScriptException("Failed to build Detour tile data");
     }
-
     status = navMeshDt->addTile(navData, navDataSize, DT_TILE_FREE_DATA, 0, NULL);
-    if (!dtStatusSucceed(status)) {
-        buildContext.log(RC_LOG_ERROR, "Failed to create tile for navigation mesh");
+    if (dtStatusFailed(status)) {
+        dtFree(navData);
+        throw ScriptException("Failed to add navigation mesh tile");
     }
 }
 
@@ -301,110 +283,59 @@ void NavigationMap::GeneratePolyMesh(
     rcCalcBounds(vertsBuffer, numVertices, minBounds, maxBounds);
     rcCalcGridSize(minBounds, maxBounds, NavigationMapConfiguration::recastCellSize, &gridSizeX, &gridSizeZ);
 
-    rcHeightfield *heightfield = rcAllocHeightfield();
+    std::unique_ptr<rcHeightfield, decltype(&rcFreeHeightField)> heightfield(rcAllocHeightfield(), rcFreeHeightField);
+    if (!heightfield || !rcCreateHeightfield(&buildContext, *heightfield, gridSizeX, gridSizeZ, minBounds, maxBounds,
+            NavigationMapConfiguration::recastCellSize, NavigationMapConfiguration::recastCellHeight)) {
+        throw ScriptException("Could not create Recast heightfield");
+    }
 
-    //
-    // Rasterize polygons
-    //
-
-    rcCreateHeightfield(
-        &buildContext,
-        *heightfield,
-        gridSizeX,
-        gridSizeZ,
-        minBounds,
-        maxBounds,
-        NavigationMapConfiguration::recastCellSize,
-        NavigationMapConfiguration::recastCellHeight
-    );
-
-    unsigned char *triAreas = new unsigned char[numTris];
-    memset(triAreas, 0, sizeof(unsigned char) * numTris);
-
-    rcMarkWalkableTriangles(
-        &buildContext,
-        NavigationMapConfiguration::agentMaxSlope,
-        vertsBuffer,
-        numVertices,
-        indexesBuffer,
-        numTris,
-        triAreas
-    );
-    rcRasterizeTriangles(
-        &buildContext, vertsBuffer, numVertices, indexesBuffer, triAreas, numTris, *heightfield, walkableClimb
-    );
-
-    delete[] triAreas;
-
-    //
-    // Filter walkable surfaces
-    //
-
+    {
+        std::vector<unsigned char> triAreas(numTris);
+        rcMarkWalkableTriangles(&buildContext, NavigationMapConfiguration::agentMaxSlope, vertsBuffer,
+                                numVertices, indexesBuffer, numTris, triAreas.data());
+        if (!rcRasterizeTriangles(&buildContext, vertsBuffer, numVertices, indexesBuffer, triAreas.data(),
+                                  numTris, *heightfield, walkableClimb)) {
+            throw ScriptException("Could not rasterize navigation triangles");
+        }
+    }
     rcFilterLowHangingWalkableObstacles(&buildContext, walkableClimb, *heightfield);
-
-    //rcFilterLedgeSpans(&buildContext, walkableHeight, walkableClimb, *heightfield);
     rcFilterWalkableLowHeightSpans(&buildContext, walkableHeight, *heightfield);
 
-    // Partition walkable surfaces
+    std::unique_ptr<rcCompactHeightfield, decltype(&rcFreeCompactHeightfield)> compact(
+        rcAllocCompactHeightfield(), rcFreeCompactHeightfield);
+    if (!compact || !rcBuildCompactHeightfield(&buildContext, walkableHeight, walkableClimb, *heightfield, *compact)) {
+        throw ScriptException("Could not build compact navigation heightfield");
+    }
+    heightfield.reset();
 
-    rcCompactHeightfield *compactedHeightfield = rcAllocCompactHeightfield();
+    if (!rcErodeWalkableArea(&buildContext, walkableRadius, *compact)
+        || !rcBuildDistanceField(&buildContext, *compact)
+        || !rcBuildRegions(&buildContext, *compact, 0, Square(NavigationMapConfiguration::regionMinSize),
+                           Square(NavigationMapConfiguration::regionMergeSize))) {
+        throw ScriptException("Could not build navigation regions");
+    }
 
-    rcBuildCompactHeightfield(&buildContext, walkableHeight, walkableClimb, *heightfield, *compactedHeightfield);
+    std::unique_ptr<rcContourSet, decltype(&rcFreeContourSet)> contours(rcAllocContourSet(), rcFreeContourSet);
+    if (!contours || !rcBuildContours(&buildContext, *compact, NavigationMapConfiguration::edgeMaxError,
+                                      maxEdgeLen, *contours)) {
+        throw ScriptException("Could not build navigation contours");
+    }
 
-    // The heightfield is not needed anymore
-    rcFreeHeightField(heightfield);
+    std::unique_ptr<rcPolyMesh, decltype(&rcFreePolyMesh)> mesh(rcAllocPolyMesh(), rcFreePolyMesh);
+    if (!mesh || !rcBuildPolyMesh(&buildContext, *contours, NavigationMapConfiguration::vertsPerPoly, *mesh)
+        || !mesh->npolys) {
+        throw ScriptException("Could not build navigation polygons");
+    }
 
-    rcErodeWalkableArea(&buildContext, walkableRadius, *compactedHeightfield);
+    std::unique_ptr<rcPolyMeshDetail, decltype(&rcFreePolyMeshDetail)> detail(rcAllocPolyMeshDetail(), rcFreePolyMeshDetail);
+    if (!detail || !rcBuildPolyMeshDetail(&buildContext, *mesh, *compact,
+            NavigationMapConfiguration::recastCellSize * NavigationMapConfiguration::detailSampleDist,
+            NavigationMapConfiguration::detailSampleMaxError, *detail)) {
+        throw ScriptException("Could not build navigation detail mesh");
+    }
 
-    rcBuildDistanceField(&buildContext, *compactedHeightfield);
-    rcBuildRegions(
-        &buildContext,
-        *compactedHeightfield,
-        0,
-        Square(NavigationMapConfiguration::regionMinSize),
-        Square(NavigationMapConfiguration::regionMergeSize)
-    );
-
-    //rcBuildRegionsMonotone(&buildContext, *compactedHeightfield, 0, Square(NavigationMapConfiguration::regionMinSize), Square(NavigationMapConfiguration::regionMergeSize));
-
-    //
-    // Simplify region contours
-    //
-
-    rcContourSet *contourSet = rcAllocContourSet();
-
-    rcBuildContours(
-        &buildContext, *compactedHeightfield, NavigationMapConfiguration::edgeMaxError, maxEdgeLen, *contourSet
-    );
-
-    //
-    // Build polygon mesh from contours
-    //
-
-    rcPolyMesh *polyMesh = rcAllocPolyMesh();
-
-    rcBuildPolyMesh(&buildContext, *contourSet, NavigationMapConfiguration::vertsPerPoly, *polyMesh);
-
-    //
-    // Create detail mesh to access approximate height for each polygon
-    //
-
-    rcPolyMeshDetail *polyMeshDetail = rcAllocPolyMeshDetail();
-
-    rcBuildPolyMeshDetail(
-        &buildContext,
-        *polyMesh,
-        *compactedHeightfield,
-        NavigationMapConfiguration::recastCellSize * NavigationMapConfiguration::detailSampleDist,
-        NavigationMapConfiguration::detailSampleMaxError,
-        *polyMeshDetail
-    );
-
-    rcFreeCompactHeightfield(compactedHeightfield);
-    rcFreeContourSet(contourSet);
-
-    outPolyMesh       = polyMesh;
-    outPolyMeshDetail = polyMeshDetail;
+    outPolyMesh = mesh.release();
+    outPolyMeshDetail = detail.release();
 }
 
 /*
@@ -436,7 +367,10 @@ void NavigationMap::BuildRecastMesh(
     //
     // Recreate the vertice buffer so it's compatible
     // with Recast's right-handed Y-up coordinate system
-    float *vertsBuffer = new float[numVertices * 3];
+    if (!numVertices || numIndexes < 3) {
+        throw ScriptException("Empty navigation geometry");
+    }
+    std::vector<float> vertsBuffer(static_cast<size_t>(numVertices) * 3);
 
     baseIndice  = 0;
     baseVertice = 0;
@@ -478,7 +412,7 @@ void NavigationMap::BuildRecastMesh(
     baseIndice  = 0;
     baseVertice = 0;
 
-    int *indexesBuffer = new int[numIndexes];
+    std::vector<int> indexesBuffer(numIndexes);
     for (i = 1; i <= model.surfaces.NumObjects(); i++) {
         const navSurface_t& surface = model.surfaces.ObjectAt(i);
 
@@ -501,7 +435,7 @@ void NavigationMap::BuildRecastMesh(
     rcPolyMesh       *polyMesh;
     rcPolyMeshDetail *polyMeshDetail;
 
-    GeneratePolyMesh(buildContext, vertsBuffer, numVertices, indexesBuffer, numIndexes, polyMesh, polyMeshDetail);
+    GeneratePolyMesh(buildContext, vertsBuffer.data(), numVertices, indexesBuffer.data(), numIndexes, polyMesh, polyMeshDetail);
 
     // Update poly flags from areas.
     for (int i = 0; i < polyMesh->npolys; ++i) {
@@ -509,9 +443,6 @@ void NavigationMap::BuildRecastMesh(
             polyMesh->flags[i] = RECAST_POLYFLAG_WALKABLE;
         }
     }
-
-    delete[] indexesBuffer;
-    delete[] vertsBuffer;
 
     outPolyMesh       = polyMesh;
     outPolyMeshDetail = polyMeshDetail;
@@ -634,7 +565,7 @@ void NavigationMap::ClearNavigation()
 
 bool NavigationMap::IsValid() const
 {
-    return navMeshDt != NULL;
+    return validNavigation;
 }
 
 /*
@@ -649,6 +580,9 @@ void NavigationMap::BuildWorldMesh(RecastBuildContext& buildContext, const navMa
 
     BuildRecastMesh(buildContext, navigationMap.GetWorldMap(), vec_origin, vec_zero, polyMesh, polyMeshDetail);
 
+    std::unique_ptr<rcPolyMesh, decltype(&rcFreePolyMesh)> mesh(polyMesh, rcFreePolyMesh);
+    std::unique_ptr<rcPolyMeshDetail, decltype(&rcFreePolyMeshDetail)> detail(polyMeshDetail, rcFreePolyMeshDetail);
+
     //
     // Create detour data
     //
@@ -656,10 +590,7 @@ void NavigationMap::BuildWorldMesh(RecastBuildContext& buildContext, const navMa
     Container<offMeshNavigationPoint> points;
     GatherOffMeshPoints(points, polyMesh);
 
-    BuildDetourData(buildContext, polyMesh, polyMeshDetail, 0, points);
-
-    rcFreePolyMeshDetail(polyMeshDetail);
-    rcFreePolyMesh(polyMesh);
+    BuildDetourData(polyMesh, polyMeshDetail, 0, points);
 }
 
 /*
@@ -698,10 +629,9 @@ void NavigationMap::BuildMeshesForEntities(RecastBuildContext& buildContext, con
 
         BuildRecastMesh(buildContext, submodel, edict->entity->origin, edict->entity->angles, polyMesh, polyMeshDetail);
 
-        BuildDetourData(buildContext, polyMesh, polyMeshDetail, edict->s.modelindex, {});
-
-        rcFreePolyMeshDetail(polyMeshDetail);
-        rcFreePolyMesh(polyMesh);
+        std::unique_ptr<rcPolyMesh, decltype(&rcFreePolyMesh)> mesh(polyMesh, rcFreePolyMesh);
+        std::unique_ptr<rcPolyMeshDetail, decltype(&rcFreePolyMeshDetail)> detail(polyMeshDetail, rcFreePolyMeshDetail);
+        BuildDetourData(polyMesh, polyMeshDetail, edict->s.modelindex, {});
     }
 }
 
@@ -757,16 +687,14 @@ void NavigationMap::LoadWorldMap(const char *mapname)
     // Build and create the navigation mesh
     //
 
-    InitializeExtensions();
-
-    InitializeNavMesh(buildContext, navigationData.navMap);
-    InitializeFilter();
-
     gi.Printf("Building the navigation mesh...\n");
 
     try {
         start = gi.Milliseconds();
 
+        InitializeExtensions();
+        InitializeNavMesh();
+        InitializeFilter();
         gi.Printf("  Building the world mesh...\n");
         BuildWorldMesh(buildContext, navigationData.navMap);
 
@@ -775,14 +703,17 @@ void NavigationMap::LoadWorldMap(const char *mapname)
         //  Split everything into chunks and use a tile-based approach
         //BuildMeshesForEntities(buildContext, navigationData.navMap);
 
+        pathMaster.PostLoadNavigation(*this);
+        navigationObstacleMap.Init();
+    } catch (const std::bad_alloc&) {
+        gi.Printf("Insufficient memory for navigation mesh\n");
+        ClearNavigation();
+        return;
     } catch (const ScriptException& e) {
         gi.Printf("Couldn't build recast navigation mesh: %s\n", e.string.c_str());
         ClearNavigation();
         return;
     }
-
-    pathMaster.PostLoadNavigation(*this);
-    navigationObstacleMap.Init();
 
     // Finished processing the map with extensions
     ClearExtensions();

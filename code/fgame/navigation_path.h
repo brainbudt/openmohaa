@@ -50,6 +50,7 @@ public:
      * @return IPather*
      */
     static IPather *CreatePather();
+    static bool UseLegacyNavigation();
 
     /**
      * @brief Find and set the path from start to end

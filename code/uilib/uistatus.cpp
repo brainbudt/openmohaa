@@ -26,6 +26,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 CLASS_DECLARATION(UIWidget, UIWindowSizer, NULL) {
     {&W_LeftMouseDown,    &UIWindowSizer::MouseDown   },
     {&W_LeftMouseUp,      &UIWindowSizer::MouseUp     },
+    {&W_MouseCanceled,    &UIWindowSizer::MouseUp     },
     {&W_LeftMouseDragged, &UIWindowSizer::MouseDragged},
     {NULL,                NULL                        }
 };

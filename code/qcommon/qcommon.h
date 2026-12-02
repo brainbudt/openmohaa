@@ -1207,6 +1207,7 @@ void CL_Shutdown(const char *finalmsg, qboolean disconnect, qboolean quit);
 qboolean CL_FinishedIntro(void);
 void CL_FinishedStartStage(void);
 void CL_SetFrameNumber(int frameNumber);
+void CL_FlushUIEvents( void );
 void CL_Frame( int msec );
 qboolean CL_GameCommand( void );
 void CL_KeyEvent (int key, qboolean down, unsigned time);

@@ -110,7 +110,7 @@ static void SV_Netchan_Decode( client_t *client, msg_t *msg ) {
 	msg->bit = sbit;
 	msg->readcount = srdc;
 
-	string = (byte *)client->reliableCommands[ reliableAcknowledge & (MAX_RELIABLE_COMMANDS-1) ];
+	string = (byte *)client->reliableCommands[ SV_RELIABLE_SLOT(reliableAcknowledge) ];
 	index = 0;
 	//
 	key = client->challenge ^ serverId ^ messageAcknowledge;
@@ -224,6 +224,8 @@ then buffer them and make sure they get sent in correct order
 void SV_Netchan_Transmit( client_t *client, msg_t *msg)
 {
 	MSG_WriteByte( msg, svc_EOF );
+	if (msg->overflowed)
+		return;
 
 	if(client->netchan.unsentFragments || client->netchan_start_queue)
 	{

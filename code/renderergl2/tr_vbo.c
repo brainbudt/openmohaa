@@ -22,6 +22,63 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // tr_vbo.c
 #include "tr_local.h"
 
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_render.h"
+#include <SDL_video.h>
+
+static PFNGLMAPBUFFERRANGEPROC qglMapBufferRange;
+static PFNGLUNMAPBUFFERPROC qglUnmapBuffer;
+static size_t vertexCursor, indexCursor, tessIndexOffset;
+
+void RB_DrawBufferedElements(GLenum mode, GLsizei count, GLenum type, const void *indices)
+{
+    uintptr_t offset = (uintptr_t)indices;
+    if (glState.currentVao && glState.currentVao == tess.vao)
+        offset += tessIndexOffset;
+    (qglDrawElements)(mode, count, type, (const void *)offset);
+}
+
+typedef struct {
+    const void *source;
+    size_t bytes;
+} streamPart_t;
+
+// Each allocation is contiguous, including the attribute planes of a vertex batch.
+static size_t RB_StreamParts(GLenum target, size_t capacity, size_t *cursor,
+                             const streamPart_t *parts, int count, size_t bytes)
+{
+    size_t base, pos = 0;
+    int wrapped = mohaa_render_ring_reserve(cursor, capacity, bytes, 16, &base);
+    if (wrapped < 0) {
+        ri.Error(ERR_DROP, "Invalid tess stream allocation (%zu of %zu bytes)", bytes, capacity);
+        return 0;
+    }
+    if (wrapped)
+        qglBufferData(target, capacity, NULL, GL_STREAM_DRAW);
+
+    if (qglMapBufferRange && qglUnmapBuffer) {
+        byte *mapped = qglMapBufferRange(target, base, bytes, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+        if (mapped) {
+            for (int i = 0; i < count; ++i) {
+                memcpy(mapped + pos, parts[i].source, parts[i].bytes);
+                pos += parts[i].bytes;
+            }
+            if (qglUnmapBuffer(target))
+                return base;
+            // A failed unmap invalidates the store. Replay this batch in a fresh one.
+            qglBufferData(target, capacity, NULL, GL_STREAM_DRAW);
+        }
+    }
+
+    pos = base;
+    for (int i = 0; i < count; ++i) {
+        qglBufferSubData(target, pos, parts[i].bytes, parts[i].source);
+        pos += parts[i].bytes;
+    }
+    return base;
+}
+#endif
+
 
 void R_VaoPackTangent(int16_t *out, vec4_t v)
 {
@@ -435,7 +492,19 @@ void R_InitVaos(void)
 
 	indexesSize = sizeof(tess.indexes[0]) * SHADER_MAX_INDEXES;
 
-	tess.vao = R_CreateVao("tessVertexArray_VAO", NULL, vertexesSize, NULL, indexesSize, VAO_USAGE_DYNAMIC);
+#ifdef USE_RUST_CORE
+    vertexesSize = MAX(vertexesSize, 32 * 1024 * 1024);
+    indexesSize = MAX(indexesSize, 8 * 1024 * 1024);
+    vertexCursor = indexCursor = tessIndexOffset = 0;
+    qglMapBufferRange = NULL;
+    qglUnmapBuffer = NULL;
+    if (QGL_VERSION_ATLEAST(3, 0) || qglesMajorVersion >= 3 ||
+        (r_allowExtensions->integer && SDL_GL_ExtensionSupported("GL_ARB_map_buffer_range"))) {
+        qglMapBufferRange = (PFNGLMAPBUFFERRANGEPROC)SDL_GL_GetProcAddress("glMapBufferRange");
+        qglUnmapBuffer = (PFNGLUNMAPBUFFERPROC)SDL_GL_GetProcAddress("glUnmapBuffer");
+    }
+#endif
+    tess.vao = R_CreateVao("tessVertexArray_VAO", NULL, vertexesSize, NULL, indexesSize, VAO_USAGE_DYNAMIC);
 
 	offset = 0;
 
@@ -601,34 +670,47 @@ void RB_UpdateTessVao(unsigned int attribBits)
 	if(tess.numVertexes > 0 && tess.numVertexes <= SHADER_MAX_VERTEXES && tess.numIndexes > 0 && tess.numIndexes <= SHADER_MAX_INDEXES)
 	{
 		int attribIndex;
-		int attribUpload;
 
-		R_BindVao(tess.vao);
+        R_BindVao(tess.vao);
+        if (!(attribBits & ATTR_BITS))
+            attribBits = ATTR_BITS;
 
-		// orphan old vertex buffer so we don't stall on it
-		qglBufferData(GL_ARRAY_BUFFER, tess.vao->vertexesSize, NULL, GL_DYNAMIC_DRAW);
-
-		// if nothing to set, set everything
-		if(!(attribBits & ATTR_BITS))
-			attribBits = ATTR_BITS;
-
-		attribUpload = attribBits;
-
-		for (attribIndex = 0; attribIndex < ATTR_INDEX_COUNT; attribIndex++)
-		{
-			uint32_t attribBit = 1 << attribIndex;
-			vaoAttrib_t *vAtb = &tess.vao->attribs[attribIndex];
-
-			if (attribUpload & attribBit)
-			{
-				// note: tess has a VBO where stride == size
-				qglBufferSubData(GL_ARRAY_BUFFER, vAtb->offset, tess.numVertexes * vAtb->stride, tess.attribPointers[attribIndex]);
-			}
-
-			if (attribBits & attribBit)
-			{
-				if (!glRefConfig.vertexArrayObject)
-					qglVertexAttribPointer(attribIndex, vAtb->count, vAtb->type, vAtb->normalized, vAtb->stride, BUFFER_OFFSET(vAtb->offset));
+#ifdef USE_RUST_CORE
+        streamPart_t parts[ATTR_INDEX_COUNT];
+        int count = 0;
+        size_t bytes = 0;
+        for (attribIndex = 0; attribIndex < ATTR_INDEX_COUNT; ++attribIndex) {
+            vaoAttrib_t *attrib = &tess.vao->attribs[attribIndex];
+            if (!attrib->enabled) {
+                attribBits &= ~(1u << attribIndex);
+                continue;
+            }
+            if (attribBits & (1u << attribIndex)) {
+                size_t length = tess.numVertexes * attrib->stride;
+                attrib->offset = bytes;
+                parts[count++] = (streamPart_t){tess.attribPointers[attribIndex], length};
+                bytes += length;
+            }
+        }
+        size_t base = bytes ? RB_StreamParts(GL_ARRAY_BUFFER, tess.vao->vertexesSize,
+                                             &vertexCursor, parts, count, bytes) : 0;
+#else
+        qglBufferData(GL_ARRAY_BUFFER, tess.vao->vertexesSize, NULL, GL_DYNAMIC_DRAW);
+#endif
+        for (attribIndex = 0; attribIndex < ATTR_INDEX_COUNT; attribIndex++)
+        {
+            uint32_t attribBit = 1u << attribIndex;
+            vaoAttrib_t *vAtb = &tess.vao->attribs[attribIndex];
+            if (attribBits & attribBit)
+            {
+#ifdef USE_RUST_CORE
+                qglVertexAttribPointer(attribIndex, vAtb->count, vAtb->type, vAtb->normalized, vAtb->stride,
+                                       BUFFER_OFFSET(base + vAtb->offset));
+#else
+                qglBufferSubData(GL_ARRAY_BUFFER, vAtb->offset, tess.numVertexes * vAtb->stride, tess.attribPointers[attribIndex]);
+                if (!glRefConfig.vertexArrayObject)
+                    qglVertexAttribPointer(attribIndex, vAtb->count, vAtb->type, vAtb->normalized, vAtb->stride, BUFFER_OFFSET(vAtb->offset));
+#endif
 
 				if (!(glState.vertexAttribsEnabled & attribBit))
 				{
@@ -646,10 +728,16 @@ void RB_UpdateTessVao(unsigned int attribBits)
 			}
 		}
 
+#ifdef USE_RUST_CORE
+        streamPart_t indexes = {tess.indexes, tess.numIndexes * sizeof(tess.indexes[0])};
+        tessIndexOffset = RB_StreamParts(GL_ELEMENT_ARRAY_BUFFER, tess.vao->indexesSize,
+                                         &indexCursor, &indexes, 1, indexes.bytes);
+#else
 		// orphan old index buffer so we don't stall on it
 		qglBufferData(GL_ELEMENT_ARRAY_BUFFER, tess.vao->indexesSize, NULL, GL_DYNAMIC_DRAW);
 
 		qglBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, tess.numIndexes * sizeof(tess.indexes[0]), tess.indexes);
+#endif
 	}
 }
 

@@ -22,59 +22,69 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "../lz77.h"
 
-#include <cstdio>
-#include <cstring>
+#include <algorithm>
+#include <cstdint>
 #include <iostream>
+#include <vector>
 
-static unsigned char in[0x40000];
-static unsigned char out[0x41013];
-static size_t        out_len;
+using Buffer = std::vector<unsigned char>;
 
-bool test_compression()
+static bool round_trip(const Buffer& expected)
 {
-    cLZ77 lz77;
+    Buffer input = expected; // The legacy encoder takes a mutable pointer.
+    cLZ77 codec;
+    Buffer encoded(input.size() * 2 + 64);
+    size_t written = 0;
+    if (codec.Compress(input.data(), input.size(), encoded.data(), encoded.size(), &written)
+        || written == 0 || written > encoded.size()) {
+        return false;
+    }
+    encoded.resize(written);
 
-    memset(&in, 0, 0x40000);
-
-    if (lz77.Compress(in, sizeof(in), out, &out_len)) {
+    Buffer decoded(input.size());
+    if (codec.Decompress(encoded.data(), encoded.size(), decoded.data(), decoded.size(), &written)
+        || written != input.size() || decoded != expected) {
         return false;
     }
 
-    std::cout << "Compressed " << sizeof(in) << " bytes into " << out_len << " bytes" << std::endl;
-    return true;
-}
-
-bool test_decompression()
-{
-    size_t in_len;
-    size_t new_len;
-    cLZ77  lz77;
-
-    in_len = 0;
-    lz77.Decompress(out, out_len, in, &in_len);
-    new_len = in_len;
-
-    if (in_len != 0x40000) {
-        std::cerr << "Decompression got FuBar'd... " << sizeof(in) << " != " << new_len << std::endl;
+    // Keep a guard after the advertised capacity to detect writes on error.
+    static constexpr unsigned char guard = 0xa5;
+    Buffer scratch(std::max(encoded.size(), input.size()) + 16, guard);
+#ifdef USE_RUST_CORE
+    // The legacy encoder still requires a worst-case-sized destination.
+    const size_t capacity = 4;
+    if (!codec.Compress(input.data(), input.size(), scratch.data(), capacity, &written)
+        || written != 0 || !std::all_of(scratch.begin() + capacity, scratch.end(),
+                                        [](unsigned char b) { return b == guard; })) {
         return false;
     }
 
-    std::cout << "Decompressed " << out_len << " bytes into " << sizeof(in) << " bytes" << std::endl;
-
+    std::fill(scratch.begin(), scratch.end(), guard);
+#endif
+    if (!codec.Decompress(encoded.data(), encoded.size(), scratch.data(), input.size() - 1, &written)
+        || written != 0 || !std::all_of(scratch.begin() + input.size() - 1, scratch.end(),
+                                        [](unsigned char b) { return b == guard; })) {
+        return false;
+    }
     return true;
 }
 
-int main(int argc, char *argv[])
+int main()
 {
-    if (!test_compression()) {
-        std::cerr << "Compression Failed!" << std::endl;
+    const unsigned char record[] = {0x00, 0x2a, 0x00, 0xff, 0xfe, 0x10, 0x10, 0x80, 0x02};
+    Buffer repetitive(256 * 1024);
+    Buffer random(repetitive.size());
+    uint32_t state = 0x12345678u;
+    for (size_t i = 0; i < repetitive.size(); ++i) {
+        repetitive[i] = record[i % sizeof(record)];
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        random[i] = static_cast<unsigned char>(state);
+    }
+    if (!round_trip(repetitive) || !round_trip(random)) {
+        std::cerr << "LZ77 round-trip or output capacity check failed\n";
         return 1;
     }
-
-    if (!test_decompression()) {
-        std::cerr << "Decompression Failed!" << std::endl;
-        return 2;
-    }
-
     return 0;
 }

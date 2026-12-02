@@ -22,10 +22,15 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 // archive.cpp: OpenMoHAA Archiver
 
+#include <climits>
+
 #include "glb_local.h"
 #include "archive.h"
 #include "level.h"
 #include "../corepp/lz77.h"
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_sim.h"
+#endif
 
 #ifdef GAME_DLL
 #    include "../fgame/entity.h"
@@ -70,6 +75,8 @@ static const char *typenames[] = {
 #define ArchiveVersion 14                             // This must be changed any time the format changes!
 #define ArchiveInfo    "OPENMOHAA Archive Version 14" // This must be changed any time the format changes!
 
+static constexpr size_t MaxDecodedSaveSize = 256u * 1024 * 1024;
+
 ArchiveFile::ArchiveFile()
 {
     length       = 0;
@@ -85,10 +92,12 @@ ArchiveFile::~ArchiveFile()
     Close();
 }
 
-void ArchiveFile::Close()
+bool ArchiveFile::Close(bool commit)
 {
-    if (writing) {
-        gi.FS_WriteFile(filename.c_str(), buffer, length);
+    bool success = true;
+    if (writing && commit) {
+        success = length <= INT_MAX
+               && gi.FS_WriteFile(filename.c_str(), buffer, static_cast<int>(length)) == static_cast<int>(length);
     }
 
     if (buffer) {
@@ -100,6 +109,7 @@ void ArchiveFile::Close()
     filename = "";
     length   = 0;
     pos      = 0;
+    return success;
 }
 
 const char *ArchiveFile::Filename(void)
@@ -113,7 +123,15 @@ qboolean ArchiveFile::Compress()
     size_t out_len;
     size_t tempbuf_len;
 
+    // Large legitimate archives can still use the supported uncompressed format.
+    if (length > MaxDecodedSaveSize) return true;
+
+#ifdef USE_RUST_CORE
+    // Include the encoder's worst-case output bound and the CSVG header.
+    tempbuf_len = length + length / 4 + 4 + 8;
+#else
     tempbuf_len = (length >> 6) + length + 27;
+#endif
     tempbuf     = (byte *)gi.Malloc(tempbuf_len);
 
     // Set the signature
@@ -126,7 +144,8 @@ qboolean ArchiveFile::Compress()
     CopyLittleLong(tempbuf + 4, &temp);
 
     // Compress the data
-    if (g_lz77.Compress(buffer, length, tempbuf + 8, &out_len)) {
+    if (g_lz77.Compress(buffer, length, tempbuf + 8, tempbuf_len - 8, &out_len)) {
+        gi.Free(tempbuf);
         gi.Error(ERR_DROP, "Compression of SaveGame Failed!\n");
         return false;
     }
@@ -171,61 +190,55 @@ qboolean ArchiveFile::Seek(size_t newpos)
 
 qboolean ArchiveFile::OpenRead(const char *name)
 {
-    byte *tempbuf;
+    byte *file = NULL;
     assert(name);
-
     assert(!buffer);
     Close();
-
     if (!name) {
         return false;
     }
 
-    length = gi.FS_ReadFile(name, (void **)&tempbuf, qtrue);
-    if (length == (size_t)(-1) || length == 0) {
+    length = gi.FS_ReadFile(name, (void **)&file, qtrue);
+    if (length == (size_t)-1 || length == 0) {
+        if (file) gi.FS_FreeFile(file);
         return false;
     }
-    // create our own space
-    buffer       = (byte *)gi.Malloc(length);
-    bufferlength = length;
-    // copy the file over to our space
-    memcpy(buffer, tempbuf, length);
-    // free the file
-    gi.FS_FreeFile(tempbuf);
-    // set the file name
-    filename = name;
 
-    pos     = buffer;
-    writing = false;
-    opened  = true;
-
-    char FileHeader[4];
-    Read(FileHeader, sizeof(FileHeader));
-
-    if (FileHeader[0] != 'C' || FileHeader[1] != 'S' || FileHeader[2] != 'V' || FileHeader[3] != 'G') {
-        pos = buffer;
-    } else {
-        uint32_t new_len;
-        size_t   iCSVGLength;
-
-        new_len = 0;
-        Read(&new_len, sizeof(uint32_t));
-        new_len = LittleLong(new_len);
-        tempbuf = (byte *)gi.Malloc(new_len);
-
-        if (g_lz77.Decompress(pos, length - 8, tempbuf, &iCSVGLength) || iCSVGLength != new_len) {
+    if (length >= 4 && !memcmp(file, "CSVG", 4)) {
+        if (length <= 8) {
+            gi.FS_FreeFile(file);
+            gi.Error(ERR_DROP, "Truncated compressed save game header\n");
+            return false;
+        }
+        uint32_t size;
+        memcpy(&size, file + 4, sizeof(size));
+        size = LittleLong(size);
+        if (!size || size > MaxDecodedSaveSize) {
+            gi.FS_FreeFile(file);
+            return false;
+        }
+        byte *decoded = (byte *)gi.Malloc(size);
+        size_t written = 0;
+        int err = g_lz77.Decompress(file + 8, length - 8, decoded, size, &written);
+        gi.FS_FreeFile(file);
+        if (err || written != size) {
+            gi.Free(decoded);
             gi.Error(ERR_DROP, "Decompression of save game failed\n");
             return false;
         }
-
-        gi.Free(buffer);
-
-        buffer       = tempbuf;
-        length       = iCSVGLength;
-        bufferlength = length;
-        pos          = buffer;
+        buffer = decoded;
+        length = written;
+    } else {
+        buffer = (byte *)gi.Malloc(length);
+        memcpy(buffer, file, length);
+        gi.FS_FreeFile(file);
     }
 
+    bufferlength = length;
+    filename = name;
+    pos = buffer;
+    writing = false;
+    opened = true;
     return true;
 }
 
@@ -246,10 +259,10 @@ qboolean ArchiveFile::OpenWrite(const char *name)
 qboolean ArchiveFile::Read(void *dest, size_t size)
 {
     if (!size) {
-        return false;
+        return true;
     }
 
-    if ((pos + size) > (buffer + length)) {
+    if (!buffer || size > length - Pos()) {
         return false;
     }
 
@@ -315,15 +328,17 @@ void Archiver::FileError(const char *fmt, ...)
     Q_vsnprintf(text, sizeof(text), fmt, argptr);
     va_end(argptr);
 
+    if (fileerror) return;
     fileerror = true;
-    Close();
-    if (archivemode == ARCHIVE_READ) {
+    const int mode = archivemode;
+    if (harderror) Close();
+    if (mode == ARCHIVE_READ) {
         if (harderror) {
             gi.Error(ERR_DROP, "Error while loading %s : %s\n", filename.c_str(), text);
         } else if (!silent) {
             gi.Printf("Error while loading %s : %s\n", filename.c_str(), text);
         }
-    } else if (archivemode == ARCHIVE_WRITE) {
+    } else if (mode == ARCHIVE_WRITE) {
         if (harderror) {
             gi.Error(ERR_DROP, "Error while writing to %s : %s\n", filename.c_str(), text);
         } else if (!silent) {
@@ -340,12 +355,15 @@ void Archiver::FileError(const char *fmt, ...)
 
 void Archiver::Close(void)
 {
+#ifdef USE_RUST_CORE
+    if (MOHAA_SIM_AVAILABLE()) mohaa_sim_archive_close((uintptr_t)&classpointerList);
+#endif
     if (archivemode == ARCHIVE_NONE) {
         // nothing to process
         return;
     }
 
-    if (archivemode == ARCHIVE_WRITE) {
+    if (archivemode == ARCHIVE_WRITE && !fileerror) {
         int    numobjects;
         size_t pos;
 
@@ -359,7 +377,9 @@ void Archiver::Close(void)
         archivefile.Compress();
     }
 
-    archivefile.Close();
+    if (!archivefile.Close(!fileerror)) {
+        fileerror = true;
+    }
 
     if (archivemode == ARCHIVE_READ) {
         int              i, num;
@@ -368,6 +388,10 @@ void Archiver::Close(void)
         num = fixupList.NumObjects();
         for (i = 1; i <= num; i++) {
             fixup = fixupList.ObjectAt(i);
+            if (fileerror) {
+                delete fixup;
+                continue;
+            }
             if (fixup->type == pointer_fixup_ptr) {
                 LightClass **fixupptr;
                 fixupptr  = (LightClass **)fixup->ptr;
@@ -405,6 +429,7 @@ qboolean Archiver::Read(const char *name, qboolean harderror)
     int      i;
     Class   *null;
 
+    if (fileerror) Close();
     this->harderror   = harderror;
     this->fileerror   = false;
     this->archivemode = ARCHIVE_READ;
@@ -418,6 +443,7 @@ qboolean Archiver::Read(const char *name, qboolean harderror)
     }
 
     ArchiveUnsigned(&header);
+    if (fileerror) return false;
     if (header != ArchiveHeader) {
         archivefile.Close();
         FileError("Not a valid MOHAA archive.");
@@ -425,6 +451,7 @@ qboolean Archiver::Read(const char *name, qboolean harderror)
     }
 
     ArchiveUnsigned(&version);
+    if (fileerror) return false;
     if (version > ArchiveVersion) {
         archivefile.Close();
         FileError("Archive is from version %u.  Check http://www.x-null.net for an update.", version);
@@ -442,6 +469,12 @@ qboolean Archiver::Read(const char *name, qboolean harderror)
 
     // setup out class pointers
     ArchiveInteger(&num);
+    if (fileerror) return false;
+    if (num < 0 || static_cast<size_t>(num) > MaxDecodedSaveSize / sizeof(LightClass *)) {
+        FileError("Invalid archive object count %d", num);
+        return false;
+    }
+    classpointerList.FreeObjectList();
     classpointerList.Resize(num);
     null = NULL;
     for (i = 1; i <= num; i++) {
@@ -458,6 +491,7 @@ qboolean Archiver::Create(const char *name, qboolean harderror)
     str      info;
     int      numZero = 0;
 
+    if (fileerror) Close();
     this->harderror   = harderror;
     this->fileerror   = false;
     this->archivemode = ARCHIVE_WRITE;
@@ -468,6 +502,12 @@ qboolean Archiver::Create(const char *name, qboolean harderror)
         return false;
     }
 
+#ifdef USE_RUST_CORE
+    // A reused writer can retain its legacy pointer list across Close/Create.
+    for (int i = 1; MOHAA_SIM_AVAILABLE() && i <= classpointerList.NumObjects(); ++i) {
+        mohaa_sim_archive_intern((uintptr_t)&classpointerList, (uintptr_t)classpointerList.ObjectAt(i), i);
+    }
+#endif
     header = ArchiveHeader;
     ArchiveUnsigned(&header);
     version = ArchiveVersion;
@@ -524,8 +564,10 @@ void ArchiveSwapValue<Quat>(Quat* value) {
             ArchiveSwapValue(&nv);                      \
             ArchiveData(ARC_##func, &nv, sizeof(type)); \
         } else {                                        \
-            ArchiveData(ARC_##func, v, sizeof(type));   \
-            ArchiveSwapValue(v);                        \
+            type nv{};                                  \
+            ArchiveData(ARC_##func, &nv, sizeof(type)); \
+            ArchiveSwapValue(&nv);                      \
+            *v = nv;                                    \
         }                                               \
     }
 
@@ -549,7 +591,7 @@ void Archiver::ArchiveSvsTime(int *time)
 #ifdef GAME_DLL
     if (archivemode == ARCHIVE_READ) {
         ArchiveInteger(time);
-        gi.AddSvsTimeFixup(time);
+        if (!fileerror) gi.AddSvsTimeFixup(time);
     } else {
         *time -= level.svsTime;
         ArchiveInteger(time);
@@ -566,7 +608,7 @@ void Archiver::ArchiveVec2(vec2_t vec)
         ArchiveData(ARC_Vec2, nv, sizeof(vec2_t));
     } else {
         ArchiveData(ARC_Vec2, vec, sizeof(vec2_t));
-        ArchiveSwapValue(vec, 2);
+        if (!fileerror) ArchiveSwapValue(vec, 2);
     }
 }
 
@@ -578,7 +620,7 @@ void Archiver::ArchiveVec3(vec3_t vec)
         ArchiveData(ARC_Vec3, nv, sizeof(vec3_t));
     } else {
         ArchiveData(ARC_Vec3, vec, sizeof(vec3_t));
-        ArchiveSwapValue(vec, 3);
+        if (!fileerror) ArchiveSwapValue(vec, 3);
     }
 }
 
@@ -590,8 +632,21 @@ void Archiver::ArchiveVec4(vec4_t vec)
         ArchiveData(ARC_Vec4, nv, sizeof(vec4_t));
     } else {
         ArchiveData(ARC_Vec4, vec, sizeof(vec4_t));
-        ArchiveSwapValue(vec, 4);
+        if (!fileerror) ArchiveSwapValue(vec, 4);
     }
+}
+
+static int ArchivePointerIndex(Container<LightClass *>& list, LightClass *obj)
+{
+#ifdef USE_RUST_CORE
+    if (!MOHAA_SIM_AVAILABLE()) return list.AddUniqueObject(obj);
+    const int next = list.NumObjects() + 1;
+    const int slot = mohaa_sim_archive_intern((uintptr_t)&list, (uintptr_t)obj, next);
+    if (slot == next) list.AddObject(obj);
+    return slot;
+#else
+    return list.AddUniqueObject(obj);
+#endif
 }
 
 void Archiver::ArchiveObjectPointer(LightClass **ptr)
@@ -602,7 +657,11 @@ void Archiver::ArchiveObjectPointer(LightClass **ptr)
         pointer_fixup_t *fixup;
 
         ArchiveData(ARC_ObjectPointer, &index, sizeof(index));
+        if (fileerror) return;
         index = LittleLong(index);
+        if (index != ARCHIVE_NULL_POINTER && !ValidObjectIndex(index)) {
+            return;
+        }
 
         //
         // see if the variable was NULL
@@ -621,7 +680,7 @@ void Archiver::ArchiveObjectPointer(LightClass **ptr)
         }
     } else {
         if (*ptr) {
-            index = classpointerList.AddUniqueObject(*ptr);
+            index = ArchivePointerIndex(classpointerList, *ptr);
         } else {
             index = ARCHIVE_NULL_POINTER;
         }
@@ -639,7 +698,11 @@ void Archiver::ArchiveObjectPointer(Class **ptr)
         pointer_fixup_t *fixup;
 
         ArchiveData(ARC_ObjectPointer, &index, sizeof(index));
+        if (fileerror) return;
         index = LittleLong(index);
+        if (index != ARCHIVE_NULL_POINTER && !ValidObjectIndex(index)) {
+            return;
+        }
 
         //
         // see if the variable was NULL
@@ -658,7 +721,7 @@ void Archiver::ArchiveObjectPointer(Class **ptr)
         }
     } else {
         if (*ptr) {
-            index = classpointerList.AddUniqueObject(*ptr);
+            index = ArchivePointerIndex(classpointerList, *ptr);
         } else {
             index = ARCHIVE_NULL_POINTER;
         }
@@ -676,7 +739,11 @@ void Archiver::ArchiveSafePointer(SafePtrBase *ptr)
         pointer_fixup_t *fixup;
 
         ArchiveData(ARC_SafePointer, &index, sizeof(index));
+        if (fileerror) return;
         index = LittleLong(index);
+        if (index != ARCHIVE_NULL_POINTER && !ValidObjectIndex(index)) {
+            return;
+        }
 
         //
         // see if the variable was NULL
@@ -699,7 +766,7 @@ void Archiver::ArchiveSafePointer(SafePtrBase *ptr)
             Class *obj;
 
             obj   = ptr->Pointer();
-            index = classpointerList.AddUniqueObject(obj);
+            index = ArchivePointerIndex(classpointerList, obj);
         } else {
             index = ARCHIVE_NULL_POINTER;
         }
@@ -759,28 +826,21 @@ void Archiver::ArchiveString(str *string)
 #endif
 
     if (archivemode == ARCHIVE_READ) {
-        fileSize_t s;
-        char      *data;
-
-#ifndef NDEBUG
-        CheckRead();
-#endif
-        if (!fileerror) {
-            s = ReadSize();
-            if (!fileerror) {
-                data = new char[s + 1];
-                if (data) {
-                    if (s) {
-                        archivefile.Read(data, s);
-                    }
-                    data[s] = 0;
-
-                    *string = data;
-
-                    delete[] data;
-                }
-            }
+        const fileSize_t size = ReadSize();
+        if (fileerror) return;
+        if (size > RemainingReadBytes() || size == UINT32_MAX) {
+            FileError("Invalid archive string length %u", size);
+            return;
         }
+        char *data = new char[static_cast<size_t>(size) + 1];
+        if (!archivefile.Read(data, size)) {
+            delete[] data;
+            FileError("Truncated archive string");
+            return;
+        }
+        data[size] = 0;
+        *string = data;
+        delete[] data;
     } else {
 #ifndef NDEBUG
         CheckWrite();
@@ -807,6 +867,7 @@ Class *Archiver::ReadObject(void)
     type = ReadType();
     if ((type != ARC_Object) && (type != ARC_Entity)) {
         FileError("Expecting %s or %s", typenames[ARC_Object], typenames[ARC_Entity]);
+        return NULL;
     }
 
     size = ReadSize();
@@ -815,6 +876,7 @@ Class *Archiver::ReadObject(void)
     cls = getClass(classname.c_str());
     if (!cls) {
         FileError("Invalid class %s.", classname.c_str());
+        return NULL;
     }
 
 #if defined(GAME_DLL)
@@ -822,6 +884,7 @@ Class *Archiver::ReadObject(void)
     if (type == ARC_Entity) {
         if (!isent) {
             FileError("Non-Entity class object '%s' saved as an Entity based object.", classname.c_str());
+            return NULL;
         }
 
         ArchiveInteger(&level.spawn_entnum);
@@ -831,17 +894,20 @@ Class *Archiver::ReadObject(void)
         ArchiveInteger(&level.spawnflags);
     } else if (isent) {
         FileError("Entity class object '%s' saved as non-Entity based object.", classname.c_str());
+        return NULL;
     }
 #else
     isent = false;
 #endif
 
     ArchiveInteger(&index);
+    if (!ValidObjectIndex(index)) return NULL;
     objstart = archivefile.Pos();
 
     obj = (Class *)cls->newInstance();
     if (!obj) {
         FileError("Failed to on new instance of class %s.", classname.c_str());
+        return NULL;
     } else {
         obj->Archive(*this);
     }
@@ -850,15 +916,18 @@ Class *Archiver::ReadObject(void)
         endpos = archivefile.Pos();
         if ((endpos - objstart) > size) {
             FileError("Object read past end of object's data");
+            return NULL;
         } else if ((endpos - objstart) < size) {
             FileError("Object didn't read entire data from file");
+            return NULL;
         }
     }
 
     //
     // register this pointer with our list
     //
-    classpointerList.AddObjectAt(index, obj);
+    if (fileerror) return NULL;
+    classpointerList.SetObjectAt(index, obj);
 
     return obj;
 }
@@ -880,6 +949,7 @@ void Archiver::ArchiveObject(Class *obj)
         type = ReadType();
         if ((type != ARC_Object) && (type != ARC_Entity)) {
             FileError("Expecting %s or %s", typenames[ARC_Object], typenames[ARC_Entity]);
+            return;
         }
 
         size = ReadSize();
@@ -888,12 +958,14 @@ void Archiver::ArchiveObject(Class *obj)
         cls = getClass(classname.c_str());
         if (!cls) {
             FileError("Invalid class %s.", classname.c_str());
+            return;
         }
 
         if (obj->classinfo() != cls) {
             FileError(
                 "Archive has a '%s' object, but was expecting a '%s' object.", classname.c_str(), obj->getClassname()
             );
+            return;
         }
 
 #if defined(GAME_DLL)
@@ -902,6 +974,7 @@ void Archiver::ArchiveObject(Class *obj)
             int entnum;
             if (!isent) {
                 FileError("Non-Entity class object '%s' saved as an Entity based object.", classname.c_str());
+                return;
             }
 
             ArchiveInteger(&entnum);
@@ -912,12 +985,14 @@ void Archiver::ArchiveObject(Class *obj)
             ArchiveInteger(&level.spawnflags);
         } else if (isent) {
             FileError("Entity class object '%s' saved as non-Entity based object.", classname.c_str());
+            return;
         }
 #else
         isent = false;
 #endif
 
         ArchiveInteger(&index);
+        if (!ValidObjectIndex(index)) return;
         objstart = archivefile.Pos();
 
         obj->Archive(*this);
@@ -926,15 +1001,18 @@ void Archiver::ArchiveObject(Class *obj)
             endpos = archivefile.Pos();
             if ((endpos - objstart) > size) {
                 FileError("Object read past end of object's data");
+                return;
             } else if ((endpos - objstart) < size) {
                 FileError("Object didn't read entire data from file");
+                return;
             }
         }
 
         //
         // register this pointer with our list
         //
-        classpointerList.AddObjectAt(index, obj);
+        if (fileerror) return;
+        classpointerList.SetObjectAt(index, obj);
     } else {
         long sizepos;
         long objstart = 0;
@@ -977,7 +1055,7 @@ void Archiver::ArchiveObject(Class *obj)
 #endif
 
         // write out pointer index for this class pointer
-        index = classpointerList.AddUniqueObject(obj);
+        index = ArchivePointerIndex(classpointerList, obj);
         ArchiveInteger(&index);
 
         if (!fileerror) {
@@ -1009,15 +1087,19 @@ void Archiver::ArchiveObjectPosition(LightClass *obj)
 
     if (archivemode == ARCHIVE_READ) {
         ArchivePosition(&index);
-        classpointerList.AddObjectAt(index, (Class *)obj);
+        if (ValidObjectIndex(index)) classpointerList.SetObjectAt(index, obj);
     } else {
-        index = classpointerList.AddUniqueObject((Class *)obj);
+        index = ArchivePointerIndex(classpointerList, (Class *)obj);
         ArchivePosition(&index);
     }
 }
 
 qboolean Archiver::ObjectPositionExists(void *obj)
 {
+#ifdef USE_RUST_CORE
+    if (archivemode == ARCHIVE_WRITE && MOHAA_SIM_AVAILABLE())
+        return mohaa_sim_archive_get((uintptr_t)&classpointerList, (uintptr_t)obj) != 0;
+#endif
     return classpointerList.IndexOfObject((Class *)obj) != 0;
 }
 
@@ -1062,6 +1144,21 @@ qboolean Archiver::NoErrors(void)
     return fileerror ? qfalse : qtrue;
 }
 
+size_t Archiver::RemainingReadBytes(void)
+{
+    return Loading() && !fileerror ? archivefile.Length() - archivefile.Pos() : 0;
+}
+
+bool Archiver::ValidObjectIndex(int index)
+{
+    if (fileerror) return false;
+    if (index < 1 || index > classpointerList.NumObjects()) {
+        FileError("Invalid archive object index %d", index);
+        return false;
+    }
+    return true;
+}
+
 size_t Archiver::Counter() const
 {
     return m_iNumBytesIO;
@@ -1078,7 +1175,10 @@ fileSize_t Archiver::ReadSize(void)
 
     s = 0;
     if (!fileerror) {
-        archivefile.Read(&s, sizeof(s));
+        if (!archivefile.Read(&s, sizeof(s))) {
+            FileError("Truncated archive size");
+            return 0;
+        }
         LittleSwap(&s, sizeof(s));
     }
 
@@ -1109,7 +1209,10 @@ int Archiver::ReadType(void)
     int t;
 
     if (!fileerror) {
-        archivefile.Read(&t, sizeof(t));
+        if (!archivefile.Read(&t, sizeof(t))) {
+            FileError("Truncated archive type");
+            return ARC_NULL;
+        }
         t = LittleLong(t);
 
         return t;
@@ -1159,8 +1262,11 @@ void Archiver::ArchiveData(int type, void *data, size_t size)
         CheckRead();
 #endif
         if (!fileerror && size) {
+            if (!archivefile.Read(data, size)) {
+                FileError("Truncated archive data");
+                return;
+            }
             m_iNumBytesIO += size;
-            archivefile.Read(data, size);
         }
     } else {
 #ifndef NDEBUG

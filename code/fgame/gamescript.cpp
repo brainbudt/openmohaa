@@ -24,6 +24,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "glb_local.h"
 #include "gamescript.h"
+#include <climits>
 #include "scriptcompiler.h"
 #include "scriptmaster.h"
 #include "scriptthread.h"
@@ -672,15 +673,22 @@ void GameScript::ArchiveCodePos(Archiver& arc, unsigned char **codePos)
     int pos = 0;
     str filename;
 
-    if (arc.Saving()) {
-        GetCodePos(*codePos, filename, pos);
+    if (arc.Saving() && *codePos && !GetCodePos(*codePos, filename, pos)) {
+        arc.FileError("Invalid script instruction pointer");
+        return;
     }
 
     arc.ArchiveInteger(&pos);
     arc.ArchiveString(&filename);
 
-    if (arc.Loading()) {
-        SetCodePos(*codePos, filename, pos);
+    if (arc.Loading() && arc.NoErrors()) {
+        if (filename == "") {
+            // Older archives also use an empty filename for a null previous instruction.
+            *codePos = NULL;
+        } else if (!SetCodePos(*codePos, filename, pos)) {
+            *codePos = NULL;
+            arc.FileError("Invalid saved instruction offset %d for script %s", pos, filename.c_str());
+        }
     }
 }
 
@@ -697,6 +705,7 @@ void GameScript::Close(void)
         delete m_StateScripts.ObjectAt(i);
     }
 
+    m_StateScripts.FreeObjectList();
     m_CatchBlocks.FreeObjectList();
 
     if (m_ProgToSource) {
@@ -766,9 +775,9 @@ void GameScript::Load(const void *sourceBuffer, size_t sourceLength)
 
 bool GameScript::GetCodePos(unsigned char *codePos, str& filename, int& pos)
 {
-    pos = codePos - m_ProgBuffer;
-
-    if (pos >= 0 && pos < m_ProgLength) {
+    const uintptr_t offset = (uintptr_t)codePos - (uintptr_t)m_ProgBuffer;
+    if (m_ProgBuffer && offset < m_ProgLength && offset <= INT_MAX) {
+        pos = static_cast<int>(offset);
         filename = Filename();
         return true;
     } else {
@@ -778,7 +787,7 @@ bool GameScript::GetCodePos(unsigned char *codePos, str& filename, int& pos)
 
 bool GameScript::SetCodePos(unsigned char *& codePos, str& filename, int pos)
 {
-    if (Filename() == filename) {
+    if (Filename() == filename && m_ProgBuffer && pos >= 0 && static_cast<size_t>(pos) < m_ProgLength) {
         codePos = m_ProgBuffer + pos;
         return true;
     } else {

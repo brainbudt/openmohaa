@@ -21,8 +21,14 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 #include "q_shared.h"
 #include "qcommon.h"
+#ifdef USE_RUST_CORE
+#include "mohaa_rust.h"
+#include "mohaa_rust_net.h"
+#endif
 
+#ifndef USE_RUST_CORE
 huffman_t msgHuff;
+#endif
 
 qboolean msgInit = qfalse;
 
@@ -314,6 +320,35 @@ void MSG_WriteBits( msg_t *msg, int value, int bits ) {
 			bits = bits - nbits;
 		}
 		if (bits) {
+#ifdef USE_RUST_CORE
+			if ( msg->bit >= (msg->maxsize << 3) || msg->bit < 0 ) {
+				msg->overflowed = qtrue;
+				return;
+			}
+			const int rem = msg->bit & 7;
+			const int byteIdx = msg->bit >> 3;
+			if ( rem ) {
+				msg->data[byteIdx] &= static_cast<byte>((1u << rem) - 1u);
+			} else {
+				msg->data[byteIdx] = 0;
+			}
+			byte symbols[4];
+			const int count = bits / 8;
+			for ( i = 0; i < count; i++ ) {
+#if NET_MESSAGE_PROFILING
+				huffstats[static_cast<uint32_t>(value) % ARRAY_LEN(huffstats)]++;
+#endif
+				symbols[i] = static_cast<byte>(value & 0xff);
+				value >>= 8;
+			}
+			const auto status = count == 1
+				? mohaa_huff_encode_byte_at(msg->data, msg->maxsize, &msg->bit, symbols[0])
+				: mohaa_huff_encode_bytes_at(msg->data, msg->maxsize, &msg->bit, symbols, count);
+			if ( status != MOHAA_OK || msg->bit >= (msg->maxsize << 3) ) {
+				msg->overflowed = qtrue;
+				return;
+			}
+#else
 			for(i=0;i<bits;i+=8) {
 #if NET_MESSAGE_PROFILING
 				huffstats[value % ARRAY_LEN(huffstats)]++;
@@ -326,6 +361,10 @@ void MSG_WriteBits( msg_t *msg, int value, int bits ) {
 					return;
 				}
 			}
+#endif
+		}
+		if ( (msg->bit & 7) == 0 && (msg->bit >> 3) < msg->maxsize ) {
+			msg->data[msg->bit >> 3] = 0;
 		}
 		msg->cursize = (msg->bit>>3)+1;
 	}
@@ -333,11 +372,17 @@ void MSG_WriteBits( msg_t *msg, int value, int bits ) {
 
 int MSG_ReadBits( msg_t *msg, int bits ) {
 	int			value;
+#ifndef USE_RUST_CORE
 	int			get;
+#endif
 	qboolean	sgn;
 	int			i, nbits;
 
-	if ( msg->readcount > msg->cursize ) {
+	if ( bits < -32 || bits > 32 ) {
+		Com_Error( ERR_DROP, "MSG_ReadBits: bad bits %i", bits );
+	}
+
+	if ( bits == 0 || msg->readcount > msg->cursize ) {
 		return 0;
 	}
 
@@ -393,6 +438,21 @@ int MSG_ReadBits( msg_t *msg, int bits ) {
 			bits = bits - nbits;
 		}
 		if (bits) {
+#ifdef USE_RUST_CORE
+			byte symbols[4];
+			const int count = bits / 8;
+			const auto status = count == 1
+				? mohaa_huff_decode_byte_at(msg->data, msg->cursize, &msg->bit, symbols)
+				: mohaa_huff_decode_bytes_at(msg->data, msg->cursize, &msg->bit, symbols, count);
+			if (status != MOHAA_OK) {
+				msg->bit = (msg->cursize << 3) + 1;
+				msg->readcount = msg->cursize + 1;
+				return 0;
+			}
+			for (i = 0; i < count; i++) {
+				value |= static_cast<uint32_t>(symbols[i]) << (i * 8 + nbits);
+			}
+#else
 			for(i=0;i<bits;i+=8) {
 				Huff_offsetReceive (msgHuff.decompressor.tree, &get, msg->data, &msg->bit, msg->cursize<<3);
 				value |= (get<<(i+nbits));
@@ -402,6 +462,7 @@ int MSG_ReadBits( msg_t *msg, int bits ) {
 					return 0;
 				}
 			}
+#endif
 		}
 		msg->readcount = (msg->bit>>3)+1;
 	}
@@ -439,9 +500,30 @@ void MSG_WriteByte( msg_t *sb, int c ) {
 	MSG_WriteBits( sb, c, 8 );
 }
 
+#ifdef USE_RUST_CORE
+static bool MSG_TryWriteSpan(msg_t *msg, const void *src, size_t length, bool signedChars) {
+    if (msg->overflowed || !mohaa_msg_try_write_span(msg->data, msg->maxsize, &msg->cursize,
+        &msg->bit, msg->oob, static_cast<const byte *>(src), length, signedChars,
+#if NET_MESSAGE_PROFILING
+        huffstats
+#else
+        nullptr
+#endif
+        )) {
+        return false;
+    }
+    oldsize = static_cast<int>(static_cast<unsigned>(oldsize) + length * 8);
+    return true;
+}
+#endif
+
 void MSG_WriteData( msg_t *buf, const void *data, size_t length ) {
-	int i;
-	for(i=0;i<length;i++) {
+#ifdef USE_RUST_CORE
+    if (MSG_TryWriteSpan(buf, data, length, false)) {
+        return;
+    }
+#endif
+    for (size_t i = 0; i < length; ++i) {
 		MSG_WriteByte(buf, ((byte *)data)[i]);
 	}
 }
@@ -489,6 +571,11 @@ void MSG_WriteString( msg_t *sb, const char *s ) {
 		}
 		Q_strncpyz( string, s, sizeof( string ) );
 
+#ifdef USE_RUST_CORE
+        if (MSG_TryWriteSpan(sb, string, l + 1, true)) {
+            return;
+        }
+#endif
 		for ( i = 0 ; i <= l ; i++ ) {
 			MSG_WriteByte(sb, (signed char)string[i]);
 		}
@@ -511,6 +598,11 @@ void MSG_WriteBigString( msg_t *sb, const char *s ) {
 		}
 		Q_strncpyz( string, s, sizeof( string ) );
 
+#ifdef USE_RUST_CORE
+        if (MSG_TryWriteSpan(sb, string, l + 1, true)) {
+            return;
+        }
+#endif
 		for ( i = 0 ; i <= l ; i++ ) {
 			MSG_WriteByte(sb, (signed char)string[i]);
 		}
@@ -545,8 +637,15 @@ void MSG_WriteScrambledString_ver_15(msg_t* sb, const char* s) {
 #if NET_MESSAGE_PROFILING
 			strstats[c]++;
 #endif
+#ifdef USE_RUST_CORE
+            string[i] = static_cast<char>(StrCharToNetByte[c]);
+#else
 			MSG_WriteByte(sb, StrCharToNetByte[c]);
+#endif
 		}
+#ifdef USE_RUST_CORE
+        MSG_WriteData(sb, string, l + 1);
+#endif
 	}
 }
 
@@ -578,8 +677,15 @@ void MSG_WriteScrambledBigString_ver_15(msg_t* sb, const char* s) {
 #if NET_MESSAGE_PROFILING
 			strstats[c]++;
 #endif
+#ifdef USE_RUST_CORE
+            string[i] = static_cast<char>(StrCharToNetByte[c]);
+#else
 			MSG_WriteByte(sb, StrCharToNetByte[c]);
+#endif
 		}
+#ifdef USE_RUST_CORE
+        MSG_WriteData(sb, string, l + 1);
+#endif
 	}
 }
 
@@ -894,6 +1000,12 @@ float MSG_ReadAngle16( msg_t *msg ) {
 }
 
 void MSG_ReadData( msg_t *msg, void *data, int len ) {
+#ifdef USE_RUST_CORE
+    if (len > 0 && mohaa_msg_try_read_span(msg->data, msg->cursize, &msg->readcount,
+        &msg->bit, msg->oob, static_cast<byte *>(data), len)) {
+        return;
+    }
+#endif
 	int		i;
 
 	for (i=0 ; i<len ; i++) {
@@ -2302,6 +2414,19 @@ unsigned short MSG_ReadEntityNum(msg_t* sb)
 	}
 }
 
+#ifdef USE_RUST_CORE
+template <size_t N>
+static bool MSG_EntityLayoutMatches(int version, const netField_t (&fields)[N]) {
+    for (size_t i = 0; i < N; ++i) {
+        const auto &f = fields[i];
+        if (!mohaa_net_entity_field_matches(version, i, f.offset, f.size, f.bits, f.type)) {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
+
 /*
 ==================
 MSG_WriteDeltaEntity
@@ -2346,19 +2471,33 @@ void MSG_WriteDeltaEntity( msg_t *msg, struct entityState_s *from, struct entity
 
     entityStateFields = MSG_GetEntityStateFields(numFields);
 
-	lc = 0;
-	// build the change vector as bytes so it is endien independent
-	for ( i = 0, field = entityStateFields ; i < numFields; i++, field++ ) {
-		fromF = (int *)( (byte *)from + field->offset );
-		toF = (int *)( (byte *)to + field->offset );
-		deltasNeeded[i] = MSG_DeltaNeeded(fromF, toF, field->type, field->bits, field->size);
-		if (deltasNeeded[i]) {
-#if NET_MESSAGE_PROFILING
-			iEntityFieldChanges[i % ARRAY_LEN(iEntityFieldChanges)]++;
+#ifdef USE_RUST_CORE
+    static_assert(sizeof(entityState_t) == 612 && numEntityStateFields_ver_6 == 142
+        && numEntityStateFields_ver_8 == 146 && numEntityStateFields_ver_15 == 146,
+        "Update Rust entity field layouts");
+    mohaa_entity_delta_mask mask;
+    static const bool layoutMatches = MSG_EntityLayoutMatches(6, entityStateFields_ver_6)
+        && MSG_EntityLayoutMatches(8, entityStateFields_ver_8)
+        && MSG_EntityLayoutMatches(15, entityStateFields_ver_15);
+    const bool rustMask = layoutMatches && !force && mohaa_net_entity_delta(from, to, com_protocol->integer,
+        &mask, &lc) == MOHAA_OK;
+    if (!rustMask)
 #endif
-			lc = i+1;
+    {
+		lc = 0;
+		// build the change vector as bytes so it is endien independent
+		for ( i = 0, field = entityStateFields ; i < numFields; i++, field++ ) {
+			fromF = (int *)( (byte *)from + field->offset );
+			toF = (int *)( (byte *)to + field->offset );
+			deltasNeeded[i] = MSG_DeltaNeeded(fromF, toF, field->type, field->bits, field->size);
+			if (deltasNeeded[i]) {
+#if NET_MESSAGE_PROFILING
+				iEntityFieldChanges[i % ARRAY_LEN(iEntityFieldChanges)]++;
+#endif
+				lc = i+1;
+			}
 		}
-	}
+    }
 
 	if ( lc == 0 ) {
 		// nothing at all changed
@@ -2384,7 +2523,17 @@ void MSG_WriteDeltaEntity( msg_t *msg, struct entityState_s *from, struct entity
 		fromF = (int *)( (byte *)from + field->offset );
 		toF = (int *)( (byte *)to + field->offset );
 
-		if (!deltasNeeded[i]) {
+#ifdef USE_RUST_CORE
+        const bool changed = rustMask ? ((mask.bits[i / 64] >> (i % 64)) & 1) : deltasNeeded[i];
+#if NET_MESSAGE_PROFILING
+        if (rustMask && changed) {
+            iEntityFieldChanges[i % ARRAY_LEN(iEntityFieldChanges)]++;
+        }
+#endif
+        if (!changed) {
+#else
+        if (!deltasNeeded[i]) {
+#endif
 			// no change
 			MSG_WriteBits( msg, 0, 1 );
 			continue;
@@ -4239,9 +4388,9 @@ int msg_hData[256] = {
 };
 
 void MSG_initHuffman( void ) {
-	int i,j;
-
 	msgInit = qtrue;
+#ifndef USE_RUST_CORE
+	int i,j;
 	Huff_Init(&msgHuff);
 	for(i=0;i<256;i++) {
 		for (j=0;j<msg_hData[i];j++) {
@@ -4249,4 +4398,5 @@ void MSG_initHuffman( void ) {
 			Huff_addRef(&msgHuff.decompressor,	(byte)i);			// Do update
 		}
 	}
+#endif
 }

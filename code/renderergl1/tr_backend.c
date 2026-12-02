@@ -1014,8 +1014,9 @@ void RE_StretchRaw (int x, int y, int w, int h, int cols, int rows, int componen
 	}
 	R_IssuePendingRenderCommands();
 
-	// we definately want to sync every frame for the cinematics
-	qglFinish();
+	if (r_finish->integer) {
+		qglFinish();
+	}
 
 	start = end = 0;
 	if ( r_speeds->integer ) {

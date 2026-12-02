@@ -26,17 +26,17 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 CLASS_DECLARATION(UIWidget, UIList, NULL) {
     {&W_LeftMouseDown,       &UIList::Pressed          },
     {&W_LeftMouseUp,         &UIList::Released         },
+    {&W_MouseCanceled,       &UIList::Released         },
     {&EV_Layout_AddListItem, &UIList::LayoutAddListItem},
     {NULL,                   NULL                      }
 };
 
 UIList::UIList()
 {
+    m_prev_arrow_region    = {};
+    m_next_arrow_region    = {};
     m_arrow_width          = 15.0;
-    m_arrow_width          = 0.0;
     m_currentItem          = 0;
-    m_next_arrow_region    = 0;
-    m_prev_arrow_region    = 0;
     m_prev_arrow_depressed = 0;
     m_next_arrow_depressed = 0;
 
@@ -60,13 +60,6 @@ UIList::~UIList()
         m_itemlist.RemoveObjectAt(i);
         delete item;
     }
-
-    if (m_prev_arrow_region) {
-        delete m_prev_arrow_region;
-    }
-    if (m_next_arrow_region) {
-        delete m_next_arrow_region;
-    }
 }
 
 void UIList::Draw(void)
@@ -77,9 +70,9 @@ void UIList::Draw(void)
     if (m_currentItem) {
         str         itemText;
         UIListItem *item = m_itemlist.ObjectAt(m_currentItem);
-        if (item->itemalias) {
+        if (item->itemalias.length()) {
             itemText = item->itemalias;
-        } else if (item->itemname) {
+        } else if (item->itemname.length()) {
             itemText = item->itemname;
         }
 
@@ -112,14 +105,14 @@ qboolean UIList::KeyEvent(int key, unsigned int time)
     case K_RIGHTARROW:
         ScrollNext();
         UpdateData();
-        if (m_commandhandler) {
+        if (m_commandhandler && m_currentItem) {
             m_commandhandler(m_itemlist.ObjectAt(m_currentItem)->itemname.c_str(), NULL);
         }
         return qtrue;
     case K_LEFTARROW:
         ScrollPrev();
         UpdateData();
-        if (m_commandhandler) {
+        if (m_commandhandler && m_currentItem) {
             m_commandhandler(m_itemlist.ObjectAt(m_currentItem)->itemname.c_str(), NULL);
         }
         return qtrue;
@@ -137,12 +130,11 @@ void UIList::Pressed(Event *ev)
 
     float mouse_xpos = ev->GetFloat(1);
     float mouse_ypos = ev->GetFloat(2);
-    int   buttons    = ev->GetInteger(3); // unused
 
     FrameInitialized();
 
     // previous arrow is clicked
-    if (m_prev_arrow_region->contains(mouse_xpos, mouse_ypos)) {
+    if (m_prev_arrow_region.contains(mouse_xpos, mouse_ypos)) {
         m_prev_arrow_depressed = qtrue;
         ScrollPrev();
         UpdateData();
@@ -150,7 +142,7 @@ void UIList::Pressed(Event *ev)
     }
 
     // next arrow is clicked
-    if (m_next_arrow_region->contains(mouse_xpos, mouse_ypos)) {
+    if (m_next_arrow_region.contains(mouse_xpos, mouse_ypos)) {
         m_next_arrow_depressed = qtrue;
         ScrollNext();
         UpdateData();
@@ -176,15 +168,17 @@ void UIList::ScrollNext(void)
 void UIList::ScrollPrev(void)
 {
     m_currentItem--;
-    if (m_currentItem < 1) {
+    if (!m_itemlist.NumObjects()) {
+        m_currentItem = 0;
+    } else if (m_currentItem < 1) {
         m_currentItem = 1;
     }
 }
 
 void UIList::FrameInitialized(void)
 {
-    m_prev_arrow_region = new UIRect2D(m_clippedframe.pos.x, m_clippedframe.pos.y, m_arrow_width, m_frame.size.height);
-    m_next_arrow_region = new UIRect2D(
+    m_prev_arrow_region = UIRect2D(m_clippedframe.pos.x, m_clippedframe.pos.y, m_arrow_width, m_frame.size.height);
+    m_next_arrow_region = UIRect2D(
         m_clippedframe.size.width - m_arrow_width + m_clippedframe.pos.x,
         m_clippedframe.pos.y,
         m_arrow_width,
@@ -215,7 +209,7 @@ void UIList::AddItem(str item, str alias)
 
 void UIList::UpdateUIElement(void)
 {
-    if (!m_cvarname) {
+    if (!m_cvarname.length() || !m_itemlist.NumObjects()) {
         return;
     }
 
@@ -241,19 +235,17 @@ void UIList::UpdateData(void)
         return;
     }
 
-    if (m_cvarname) {
+    if (m_cvarname.length()) {
         UIListItem *item = m_itemlist.ObjectAt(m_currentItem);
-        if (item->itemname) {
+        if (item->itemname.length()) {
             uii.Cvar_Set(m_cvarname, item->itemname);
         }
     }
 
-    if (m_command) {
+    if (m_command.length()) {
         UIListItem *item = m_itemlist.ObjectAt(m_currentItem);
-        m_command.append(' ');
-        m_command.append(item->itemname);
-        m_command.append('\n');
-        Cbuf_AddText(m_command.c_str());
+        const str command = m_command + " " + item->itemname + "\n";
+        Cbuf_AddText(command.c_str());
     }
 }
 

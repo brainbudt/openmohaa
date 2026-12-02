@@ -25,6 +25,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // Some part of the code uses CopyLittleLong / LongNoSwapPtr, etc. because some CPUs can't read misaligned memory
 //
 
+#include <climits>
 #include "q_shared.h"
 #include "qcommon.h"
 #include "../skeletor/skeletor.h"
@@ -47,7 +48,7 @@ void LoadBoneFromBuffer2(boneFileData_t *fileData, boneData_t *boneData)
     boneData->boneType = fileData->boneType;
 
     if (boneData->boneType == SKELBONE_HOSEROT) {
-        i = LittleLongPtr(fileData->parent[fileData->ofsBaseData + 4]);
+        i = LittleLongPtr(((byte *)fileData)[fileData->ofsBaseData + 9 * sizeof(float)]);
 
         if (i == 1) {
             boneData->boneType = SKELBONE_HOSEROTPARENT;
@@ -155,9 +156,9 @@ void TIKI_CacheFileSkel(skelHeader_t *pHeader, skelcache_t *cache, int length)
     size_t             nMorphBytes;
     size_t             nVertBytes;
     size_t             nTriBytes;
-    byte              *start_gs_ptr;
-    byte              *max_gs_ptr;
     byte              *gs_ptr = NULL;
+
+    std::vector<int> morphRemap;
 
     pSurf      = (skelSurface_t *)((byte *)pHeader + pHeader->ofsSurfaces);
     nSurfBytes = 0;
@@ -194,6 +195,7 @@ void TIKI_CacheFileSkel(skelHeader_t *pHeader, skelcache_t *cache, int length)
             nSurfBytes += numVerts * sizeof(skelIndex_t);
         }
 
+        nSurfBytes = PAD(nSurfBytes, alignof(skelSurfaceGame_t));
         pSurf = (skelSurface_t *)((byte *)pSurf + LongNoSwapPtr(&pSurf->ofsEnd));
     }
 
@@ -202,20 +204,15 @@ void TIKI_CacheFileSkel(skelHeader_t *pHeader, skelcache_t *cache, int length)
     nMorphBytes = 0;
 
     if (pHeader->version > TIKI_SKB_HEADER_VERSION) {
-        char    *pMorphTargets;
-        intptr_t nLen;
-
-        nBoxBytes     = pHeader->numBoxes * sizeof(skelHitBox_t);
-        pMorphTargets = (char *)((byte *)pHeader + pHeader->ofsMorphTargets);
-
-        if (pHeader->ofsMorphTargets > 0 || (pHeader->ofsMorphTargets + pHeader->numMorphTargets) < length) {
-            for (i = 0; i < pHeader->numMorphTargets; i++) {
-                nLen = strlen(pMorphTargets) + 1;
-                nMorphBytes += nLen;
-                pMorphTargets += nLen;
+        nBoxBytes = pHeader->numBoxes * sizeof(skelHitBox_t);
+        if (pHeader->numMorphTargets) {
+            const char *name = (const char *)pHeader + pHeader->ofsMorphTargets;
+            for (i = 0; i < pHeader->numMorphTargets; ++i) {
+                morphRemap.push_back(skeletor_c::MorphSlot(name));
+                size_t bytes = strlen(name) + 1;
+                nMorphBytes += bytes;
+                name += bytes;
             }
-        } else {
-            nMorphBytes = pHeader->numMorphTargets;
         }
     } else if (pHeader->version == TIKI_SKB_HEADER_VERSION) {
         nBoxBytes = pHeader->numBoxes * sizeof(skelHitBox_t);
@@ -229,10 +226,11 @@ void TIKI_CacheFileSkel(skelHeader_t *pHeader, skelcache_t *cache, int length)
     cache->size += nBoxBytes;
     cache->size = PAD(cache->size, sizeof(void *));
     cache->size += nMorphBytes;
+    cache->size = PAD(cache->size, alignof(int));
+    cache->size += morphRemap.size() * sizeof(int);
 
     cache->skel = pSkel = (skelHeaderGame_t *)TIKI_Alloc(cache->size);
     byte *start_ptr     = (byte *)pSkel;
-    byte *max_ptr       = start_ptr + cache->size;
     byte *ptr           = start_ptr + sizeof(skelHeaderGame_t);
 
     pSkel->version     = pHeader->version;
@@ -254,35 +252,35 @@ void TIKI_CacheFileSkel(skelHeader_t *pHeader, skelcache_t *cache, int length)
     pSkel->pBones = (boneData_t *)ptr;
     ptr += nBoneBytes;
     ptr             = (byte *)PADP(ptr, sizeof(void *));
-    pSkel->numBoxes = pHeader->numBoxes;
+    pSkel->numBoxes = nBoxBytes ? pHeader->numBoxes : 0;
     pSkel->pBoxes   = (skelHitBox_t *)ptr;
     ptr += nBoxBytes;
     ptr                    = (byte *)PADP(ptr, sizeof(void *));
     pSkel->pLOD            = NULL;
-    pSkel->numMorphTargets = pHeader->numMorphTargets;
+    pSkel->numMorphTargets = nMorphBytes ? pHeader->numMorphTargets : 0;
     pSkel->pMorphTargets   = (char *)ptr;
     ptr += nMorphBytes;
-    ptr = (byte *)PADP(ptr, sizeof(void *));
+    pSkel->morphSlots = nullptr;
+    if (!morphRemap.empty()) {
+        ptr = (byte *)PADP(ptr, alignof(int));
+        memcpy(ptr, morphRemap.data(), morphRemap.size() * sizeof(int));
+        pSkel->morphSlots = (const int *)ptr;
+    }
     memcpy(pSkel->name, pHeader->name, sizeof(pSkel->name));
 
     for (i = 0; i < sizeof(pSkel->lodIndex) / sizeof(pSkel->lodIndex[0]); i++) {
-        pSkel->lodIndex[i] = LongNoSwapPtr(&pHeader->lodIndex[i]);
+        pSkel->lodIndex[i] = pHeader->version > TIKI_SKB_HEADER_VER_3 ? LongNoSwapPtr(&pHeader->lodIndex[i]) : 0;
     }
 
     pSurf     = (skelSurface_t *)((byte *)pHeader + pHeader->ofsSurfaces);
     pGameSurf = pSkel->pSurfaces;
 
     for (i = 0; i < pHeader->numSurfaces; i++) {
-        size_t            nBytesUsed;
         skeletorVertex_t *pVert;
         const int         numTriangles = LongNoSwapPtr(&pSurf->numTriangles);
         const int         numVerts     = LongNoSwapPtr(&pSurf->numVerts);
 
-        nTriBytes  = numTriangles * sizeof(skelIndex_t) * 3;
-        nSurfBytes = 0;
-        if (pHeader->version > TIKI_SKB_HEADER_VER_3) {
-            nSurfBytes = numVerts * sizeof(skelIndex_t);
-        }
+        nTriBytes = numTriangles * sizeof(skelIndex_t) * 3;
 
         pVert = (skeletorVertex_t *)((byte *)pSurf + LongNoSwapPtr(&pSurf->ofsVerts));
 
@@ -299,16 +297,7 @@ void TIKI_CacheFileSkel(skelHeader_t *pHeader, skelcache_t *cache, int length)
             pVert = (skeletorVertex_t *)((byte *)pVert + iOffset);
         }
 
-        nBytesUsed = sizeof(skelSurfaceGame_t);
-        nBytesUsed += nTriBytes;
-        nBytesUsed = PAD(nBytesUsed, sizeof(void *));
-        nBytesUsed += nVertBytes;
-        nBytesUsed = PAD(nBytesUsed, sizeof(void *));
-        nBytesUsed += nSurfBytes;
-
-        start_gs_ptr = (byte *)pGameSurf;
-        max_gs_ptr   = (byte *)pGameSurf + nBytesUsed;
-        gs_ptr       = start_gs_ptr + sizeof(skelSurfaceGame_t);
+        gs_ptr = (byte *)(pGameSurf + 1);
 
         pGameSurf->ident            = LongNoSwapPtr(&pSurf->ident);
         pGameSurf->numTriangles     = numTriangles;
@@ -320,6 +309,7 @@ void TIKI_CacheFileSkel(skelHeader_t *pHeader, skelcache_t *cache, int length)
         gs_ptr += nTriBytes;
         gs_ptr            = (byte *)PADP(gs_ptr, sizeof(void *));
         pGameSurf->pVerts = (skeletorVertex_t *)gs_ptr;
+        pGameSurf->vertexBytes = nVertBytes;
         gs_ptr += nVertBytes;
         gs_ptr               = (byte *)PADP(gs_ptr, sizeof(void *));
         pGameSurf->pCollapse = (skelIndex_t *)gs_ptr;
@@ -366,7 +356,7 @@ void TIKI_CacheFileSkel(skelHeader_t *pHeader, skelcache_t *cache, int length)
                 skeletorMorph_t *pMorph    = (skeletorMorph_t *)((byte *)pVert + sizeof(skeletorVertex_t));
                 skeletorMorph_t *skelMorph = (skeletorMorph_t *)((byte *)skelVert + sizeof(skeletorVertex_t));
                 for (k = 0; k < numMorphs; k++, pMorph++, skelMorph++) {
-                    skelMorph->morphIndex = LongNoSwapPtr(&pMorph->morphIndex);
+                    skelMorph->morphIndex = pSkel->morphSlots[LongNoSwapPtr(&pMorph->morphIndex)];
                     skelMorph->offset[0]  = FloatNoSwapPtr(&pMorph->offset[0]);
                     skelMorph->offset[1]  = FloatNoSwapPtr(&pMorph->offset[1]);
                     skelMorph->offset[2]  = FloatNoSwapPtr(&pMorph->offset[2]);
@@ -408,7 +398,7 @@ void TIKI_CacheFileSkel(skelHeader_t *pHeader, skelcache_t *cache, int length)
         }
 
         if (i != pHeader->numSurfaces - 1) {
-            pGameSurf->pNext = (skelSurfaceGame_t *)gs_ptr;
+            pGameSurf->pNext = (skelSurfaceGame_t *)PADP(gs_ptr, alignof(skelSurfaceGame_t));
             pGameSurf        = pGameSurf->pNext;
             pSurf            = (skelSurface_t *)((byte *)pSurf + LongNoSwapPtr(&pSurf->ofsEnd));
         }
@@ -422,16 +412,16 @@ void TIKI_CacheFileSkel(skelHeader_t *pHeader, skelcache_t *cache, int length)
         if (pHeader->version <= TIKI_SKB_HEADER_VERSION) {
             skelBoneName_t *TIKI_bones = (skelBoneName_t *)((byte *)pHeader + LongNoSwapPtr(&pHeader->ofsBones));
             for (i = 0; i < pSkel->numBones; i++) {
+                const skelBoneName_t& bone = TIKI_bones[i];
                 const char *boneName;
 
-                if (TIKI_bones->parent == -1) {
+                if (bone.parent == -1) {
                     boneName = SKEL_BONENAME_WORLD;
                 } else {
-                    boneName = TIKI_bones[TIKI_bones->parent].name;
+                    boneName = TIKI_bones[bone.parent].name;
                 }
 
-                CreatePosRotBoneData(TIKI_bones->name, boneName, &pSkel->pBones[i]);
-                TIKI_bones++;
+                CreatePosRotBoneData(bone.name, boneName, &pSkel->pBones[i]);
             }
         } else {
             boneFileData_t *boneBuffer = (boneFileData_t *)((byte *)pHeader + LongNoSwapPtr(&pHeader->ofsBones));
@@ -546,6 +536,175 @@ void TIKI_SortLOD(skelHeaderGame_t *skelmodel)
     }
 }
 
+// All offsets here are relative to a bounded file or surface. Disk records may be unaligned.
+static bool SkelSpan(int offset, int count, int stride, int end)
+{
+    return offset >= 0 && offset <= end && count >= 0 && count <= (end - offset) / stride;
+}
+
+static bool ValidSurface(const byte *bytes, int available, int version, int bones, int targets, int& length)
+{
+    const bool skb = version <= TIKI_SKB_HEADER_VERSION;
+    const bool hasCollapseIndex = version > TIKI_SKB_HEADER_VER_3;
+    const int header = hasCollapseIndex ? sizeof(skelSurface_t) : offsetof(skelSurface_t, ofsCollapseIndex);
+    if (available < header) {
+        return false;
+    }
+    skelSurface_t disk{};
+    memcpy(&disk, bytes, header);
+    const int verts = LittleLong(disk.numVerts);
+    const int tris = LittleLong(disk.numTriangles);
+    length = LittleLong(disk.ofsEnd);
+    if (length < header || length > available || verts < 0 || verts > TIKI_MAX_VERTEXES
+        || tris < 0 || tris > TIKI_MAX_TRIANGLES) {
+        return false;
+    }
+    const int offsets[] = {LittleLong(disk.ofsVerts), LittleLong(disk.ofsTriangles),
+                           LittleLong(disk.ofsCollapse), LittleLong(disk.ofsCollapseIndex)};
+    if (skb && offsets[0] < header) return false; // The SKB converter copies this prefix.
+    const int sections = hasCollapseIndex ? 4 : 3;
+    int ends[4];
+    const int counts[] = {verts, tris * 3, verts, verts};
+    for (int i = 0; i < sections; ++i) {
+        ends[i] = length;
+        if (!counts[i]) {
+            if (!SkelSpan(offsets[i], 0, 1, length)) return false;
+            continue;
+        }
+        if (offsets[i] < header || offsets[i] > length) return false;
+        for (int j = 0; j < sections; ++j) {
+            if (j != i && counts[j] && offsets[j] == offsets[i]) return false;
+            if (offsets[j] > offsets[i] && offsets[j] < ends[i]) ends[i] = offsets[j];
+        }
+        if (i && !SkelSpan(offsets[i], counts[i], sizeof(int), ends[i])) return false;
+    }
+    for (int i = 1; i <= 2; ++i) {
+        for (int j = 0; j < counts[i]; ++j) {
+            const int index = LittleLongPtr(bytes[offsets[i] + j * sizeof(int)]);
+            if (index < 0 || index >= verts) return false;
+        }
+    }
+    int pos = offsets[0];
+    const int prefix = skb ? offsetof(skelVertex_t, weights) : sizeof(skeletorVertex_t);
+    for (int i = 0; i < verts; ++i) {
+        if (!SkelSpan(pos, 1, prefix, ends[0])) return false;
+        const int weights = LittleLongPtr(bytes[pos + offsetof(skelVertex_t, numWeights)]);
+        const int morphs = skb ? 0 : LittleLongPtr(bytes[pos + offsetof(skeletorVertex_t, numMorphs)]);
+        pos += prefix;
+        if (!SkelSpan(pos, morphs, sizeof(skeletorMorph_t), ends[0])) return false;
+        for (int j = 0; j < morphs; ++j, pos += sizeof(skeletorMorph_t)) {
+            const int index = LittleLongPtr(bytes[pos]);
+            if (index < 0 || index >= targets) return false;
+        }
+        if (!weights || !SkelSpan(pos, weights, sizeof(skelWeight_t), ends[0])) return false;
+        for (int j = 0; j < weights; ++j, pos += sizeof(skelWeight_t)) {
+            const int index = LittleLongPtr(bytes[pos]);
+            if (index < 0 || index >= bones) return false;
+        }
+    }
+    return true;
+}
+
+static bool ValidModelLayout(skelHeader_t *h, int length, int version)
+{
+    const bool skb = version <= TIKI_SKB_HEADER_VERSION;
+    const int header = version == TIKI_SKB_HEADER_VER_3 ? offsetof(skelHeader_t, lodIndex)
+                     : skb ? offsetof(skelHeader_t, numMorphTargets)
+                     : version == TIKI_SKD_HEADER_OLD_VERSION ? offsetof(skelHeader_t, scale) : sizeof(*h);
+    if (length < header) return false;
+    int end = LittleLong(h->ofsEnd);
+    const int surfaces = LittleLong(h->numSurfaces);
+    const int bones = LittleLong(h->numBones);
+    int surface = LittleLong(h->ofsSurfaces);
+    int bone = LittleLong(h->ofsBones);
+    const int targets = skb ? 0 : LittleLong(h->numMorphTargets);
+    if (!skb && end > length) {
+        // Some shipped v5 files omit their final hitbox array but include any trailing morph names.
+        const int boxes = LittleLong(h->numBoxes);
+        const int missing = end - length;
+        const int boxOffset = LittleLong(h->ofsBoxes);
+        if (boxes <= 0 || missing % sizeof(skelHitBox_t) || missing / sizeof(skelHitBox_t) != (size_t)boxes
+            || boxOffset < header || boxOffset > length || LittleLong(h->ofsMorphTargets) - (int64_t)boxOffset != missing)
+            return false;
+        h->numBoxes = 0;
+        h->ofsMorphTargets = h->ofsBoxes;
+        h->ofsEnd = LittleLong(length);
+        end = length;
+    }
+    if (end > length || end < header || surface < header || surface > end || bone < header || bone > end
+        || surfaces <= 0 || bones < 0 || bones > TIKI_MAX_BONES || targets < 0) return false;
+
+    const int boxes = version > TIKI_SKB_HEADER_VER_3 ? LittleLong(h->numBoxes) : 0;
+    const int boxStart = boxes ? LittleLong(h->ofsBoxes) : 0;
+    const int morphStart = targets ? LittleLong(h->ofsMorphTargets) : 0;
+    const int starts[] = {surface, bones ? bone : 0, boxStart, morphStart};
+    int ends[4];
+    for (int i = 0; i < 4; ++i) {
+        ends[i] = end;
+        if (!starts[i]) continue;
+        if (starts[i] < header || starts[i] > end) return false;
+        for (int j = 0; j < 4; ++j) {
+            if (i != j && starts[i] == starts[j]) return false;
+            if (starts[j] > starts[i] && starts[j] < ends[i]) ends[i] = starts[j];
+        }
+    }
+    if (boxes && (!boxStart || !SkelSpan(boxStart, boxes, sizeof(skelHitBox_t), ends[2]))) return false;
+    if (targets) {
+        int pos = morphStart;
+        if (!pos) return false;
+        for (int i = 0; i < targets; ++i) {
+            const char *name = (const char *)h + pos;
+            const char *nul = (const char *)memchr(name, 0, ends[3] - pos);
+            if (!nul) return false;
+            pos += (int)(nul - name + 1);
+        }
+    }
+
+    for (int i = 0; i < surfaces; ++i) {
+        int span;
+        if (!ValidSurface((const byte *)h + surface, ends[0] - surface, version, bones, targets, span)) return false;
+        surface += span;
+    }
+    if (skb) {
+        if (!SkelSpan(bone, bones, sizeof(skelBoneName_t), ends[1])) return false;
+        for (int i = 0; i < bones; ++i) {
+            skelBoneName_t b;
+            memcpy(&b, (byte *)h + bone + i * sizeof(b), sizeof(b));
+            const int parent = LittleShort(b.parent);
+            if (parent < -1 || parent >= bones || !memchr(b.name, 0, sizeof(b.name))) return false;
+        }
+        return true;
+    }
+    for (int i = 0; i < bones; ++i) {
+        boneFileData_t b;
+        if (!SkelSpan(bone, 1, sizeof(b), ends[1])) return false;
+        memcpy(&b, (byte *)h + bone, sizeof(b));
+        const int length = LittleLong(b.ofsEnd);
+        const int base = LittleLong(b.ofsBaseData);
+        const int channels = LittleLong(b.ofsChannelNames);
+        const int refs = LittleLong(b.ofsBoneNames);
+        if (length < (int)sizeof(b) || length > ends[1] - bone || base < (int)sizeof(b)
+            || channels < base || refs < channels || refs > length || !memchr(b.name, 0, sizeof(b.name))
+            || !memchr(b.parent, 0, sizeof(b.parent))) return false;
+        const int kind = LittleLong(b.boneType);
+        const int baseSizes[] = {12, 0, 28, 12, 12, 40, 16, 0, -1, 0, 24, 24};
+        if ((unsigned)kind >= ARRAY_LEN(baseSizes) || baseSizes[kind] < 0 || baseSizes[kind] > channels - base) return false;
+        const int names[] = {skelBone_Base::GetNumChannels((boneType_t)kind), skelBone_Base::GetNumBoneRefs((boneType_t)kind)};
+        const int offsets[] = {channels, refs, length};
+        for (int group = 0; group < 2; ++group) {
+            int pos = offsets[group];
+            for (int n = 0; n < names[group]; ++n) {
+                const char *name = (const char *)h + bone + pos;
+                const char *nul = (const char *)memchr(name, 0, offsets[group + 1] - pos);
+                if (!nul) return false;
+                pos += (int)(nul - name + 1);
+            }
+        }
+        bone += length;
+    }
+    return true;
+}
+
 /*
 ===============
 TIKI_LoadSKB
@@ -572,11 +731,15 @@ qboolean TIKI_LoadSKB(const char *path, skelcache_t *cache)
         return qfalse;
     }
 
+    if (length < 8) {
+        TIKI_FreeFile(buf);
+        return qfalse;
+    }
     pheader = (skelHeader_t *)TIKI_Alloc(length);
     memcpy(pheader, buf, length);
     TIKI_FreeFile(buf);
     memset(cache, 0, sizeof(skelcache_t));
-    strncpy(cache->path, path, sizeof(cache->path));
+    Q_strncpyz(cache->path, path, sizeof(cache->path));
 
     header = pheader->ident;
     if (header != TIKI_SKB_HEADER_IDENT) {
@@ -598,42 +761,12 @@ qboolean TIKI_LoadSKB(const char *path, skelcache_t *cache)
         return qfalse;
     }
 
-    TIKI_SwapSkel(pheader);
-
-    surf = (skelSurface_t *)((char *)pheader + pheader->ofsSurfaces);
-    for (i = 0; i < pheader->numSurfaces; i++) {
-        int numSurfVerts, numSurfTriangles;
-
-        numSurfVerts     = LongNoSwapPtr(&surf->numVerts);
-        numSurfTriangles = LongNoSwapPtr(&surf->numTriangles);
-
-        if (numSurfVerts > TIKI_MAX_VERTEXES) {
-            TIKI_Error(
-                "TIKI_LoadSKB: %s has more than %i verts on a surface (%i)", path, TIKI_MAX_VERTEXES, numSurfVerts
-            );
-            TIKI_Free(pheader);
-            return qfalse;
-        }
-
-        if (numSurfTriangles > TIKI_MAX_TRIANGLES) {
-            TIKI_Error(
-                "TIKI_LoadSKB: %s has more than %i triangles on a surface (%i)",
-                path,
-                TIKI_MAX_TRIANGLES,
-                numSurfTriangles
-            );
-            TIKI_Free(pheader);
-            return qfalse;
-        }
-
-        surf = (skelSurface_t *)((char *)surf + LongNoSwapPtr(&surf->ofsEnd));
-    }
-
-    if (pheader->numBones > TIKI_MAX_BONES) {
-        TIKI_Error("TIKI_LoadSKB: %s has more than %i bones (%i)\n", path, TIKI_MAX_BONES, pheader->numBones);
+    if (!ValidModelLayout(pheader, length, version)) {
+        TIKI_Warning("TIKI_LoadSKB: invalid model layout in %s\n", path);
         TIKI_Free(pheader);
         return qfalse;
     }
+    TIKI_SwapSkel(pheader);
 
     totalVerts = 0;
     surf       = (skelSurface_t *)((byte *)pheader + pheader->ofsSurfaces);
@@ -642,6 +775,10 @@ qboolean TIKI_LoadSKB(const char *path, skelcache_t *cache)
         surf = (skelSurface_t *)((byte *)surf + LongNoSwapPtr(&surf->ofsEnd));
     }
 
+    if (totalVerts > (INT_MAX - length) / sizeof(unsigned int)) {
+        TIKI_Free(pheader);
+        return qfalse;
+    }
     newLength = totalVerts * sizeof(unsigned int);
     newHeader = (skelHeader_t *)TIKI_Alloc(length + newLength);
     memcpy(newHeader, pheader, pheader->ofsSurfaces);
@@ -649,7 +786,7 @@ qboolean TIKI_LoadSKB(const char *path, skelcache_t *cache)
     if (newHeader->ofsBones > newHeader->ofsSurfaces) {
         newHeader->ofsBones += newLength;
     }
-    if (newHeader->ofsBoxes > newHeader->ofsSurfaces) {
+    if (version >= TIKI_SKB_HEADER_VERSION && newHeader->ofsBoxes > newHeader->ofsSurfaces) {
         newHeader->ofsBoxes += newLength;
     }
     if (newHeader->ofsEnd > newHeader->ofsSurfaces) {
@@ -670,7 +807,7 @@ qboolean TIKI_LoadSKB(const char *path, skelcache_t *cache)
                 LongNoSwapPtr(&newSurf->ofsCollapse) + sizeof(unsigned int) * LongNoSwapPtr(&newSurf->numVerts);
             memcpy(&newSurf->ofsCollapse, &newOffset, sizeof(newSurf->ofsCollapse));
         }
-        if (newSurf->ofsCollapseIndex > LongNoSwapPtr(&newSurf->ofsVerts)) {
+        if (version >= TIKI_SKB_HEADER_VERSION && newSurf->ofsCollapseIndex > LongNoSwapPtr(&newSurf->ofsVerts)) {
             int newOffset =
                 LongNoSwapPtr(&newSurf->ofsCollapseIndex) + sizeof(unsigned int) * LongNoSwapPtr(&newSurf->numVerts);
             memcpy(&newSurf->ofsCollapseIndex, &newOffset, sizeof(newSurf->ofsCollapseIndex));
@@ -720,7 +857,7 @@ qboolean TIKI_LoadSKB(const char *path, skelcache_t *cache)
 
     memcpy(newSurf, oldSurf, pheader->ofsEnd - ((char *)oldSurf - (char *)pheader));
     TIKI_Free(pheader);
-    TIKI_CacheFileSkel(newHeader, cache, length);
+    TIKI_CacheFileSkel(newHeader, cache, length + newLength);
     TIKI_Free(newHeader);
     cache_numskel++;
 
@@ -762,7 +899,7 @@ void GetLODFile(skelcache_t *cache)
     pSurf = cache->skel->pSurfaces;
 
     for (i = 0; i < cache->skel->numSurfaces; i++) {
-        if (pSurf->pCollapseIndex[0] != pSurf->pCollapseIndex[pSurf->numVerts - 1]) {
+        if (pSurf->numVerts > 0 && pSurf->pCollapseIndex && pSurf->pCollapseIndex[0] != pSurf->pCollapseIndex[pSurf->numVerts - 1]) {
             bCanLod = true;
             break;
         }
@@ -775,13 +912,17 @@ void GetLODFile(skelcache_t *cache)
     }
 
     Q_strncpyz(pathLOD, cache->path, sizeof(pathLOD));
-    ext = strstr(pathLOD, "skd");
+    ext = strrchr(pathLOD, '.');
+    if (!ext || strlen(ext) != 4) {
+        return;
+    }
+    ++ext;
     strcpy(ext, "lod");
 
     length = TIKI_ReadFileEx(pathLOD, (void **)&buf, true);
-    if (length >= 0) {
+    if (length == sizeof(lodControl_t)) {
         LOD = (lodControl_t *)TIKI_Alloc(sizeof(lodControl_t));
-        memcpy(LOD, buf, length);
+        memcpy(LOD, buf, sizeof(*LOD));
         TIKI_FreeFile(buf);
 
         LOD->minMetric = LittleFloat(LOD->minMetric);
@@ -798,6 +939,9 @@ void GetLODFile(skelcache_t *cache)
             LOD->consts[i].cutoff = LittleFloat(LOD->consts[i].cutoff);
         }
     } else {
+        if (length >= 0) {
+            TIKI_FreeFile(buf);
+        }
         LOD               = (lodControl_t *)TIKI_Alloc(sizeof(lodControl_t));
         LOD->minMetric    = 1.0f;
         LOD->maxMetric    = 0.2f;
@@ -811,7 +955,7 @@ void GetLODFile(skelcache_t *cache)
         LOD->curve[3].val = (float)cache->skel->lodIndex[1];
         LOD->curve[4].pos = 1.0f;
 
-        for (i = TIKI_SKEL_LOD_INDEXES; cache->skel->lodIndex[i] > cache->skel->lodIndex[3]; i--) {
+        for (i = TIKI_SKEL_LOD_INDEXES - 1; cache->skel->lodIndex[i] > cache->skel->lodIndex[3]; i--) {
             if (i <= 2) {
                 break;
             }
@@ -857,9 +1001,7 @@ TIKI_LoadSKD
 */
 qboolean TIKI_LoadSKD(const char *path, skelcache_t *cache)
 {
-    int            i;
     skelHeader_t  *pheader;
-    skelSurface_t *surf;
     int            version;
     unsigned int   header;
     int            length;
@@ -870,15 +1012,13 @@ qboolean TIKI_LoadSKD(const char *path, skelcache_t *cache)
         return qfalse;
     }
 
-    // The SKD must have at least one surface
-    if (LittleLong(pheader->numSurfaces) <= 0) {
-        TIKI_Error("^~^~^ TIKI_LoadSKD: %s has no surfaces\n", path);
+    if (length < 8) {
         TIKI_FreeFile(pheader);
         return qfalse;
     }
 
     memset(cache, 0, sizeof(skelcache_t));
-    strncpy(cache->path, path, sizeof(cache->path));
+    Q_strncpyz(cache->path, path, sizeof(cache->path));
 
     // Check the signature
     header = pheader->ident;
@@ -896,38 +1036,12 @@ qboolean TIKI_LoadSKD(const char *path, skelcache_t *cache)
         return qfalse;
     }
 
-    TIKI_SwapSkel(pheader);
-
-    surf = (skelSurface_t *)((byte *)pheader + pheader->ofsSurfaces);
-
-    for (i = 0; i < pheader->numSurfaces; i++) {
-        if (surf->numVerts > TIKI_MAX_VERTEXES) {
-            TIKI_Error(
-                "TIKI_LoadSKD: %s has more than %i verts on a surface (%i)", path, TIKI_MAX_VERTEXES, surf->numVerts
-            );
-            TIKI_FreeFile(pheader);
-            return qfalse;
-        }
-
-        if (surf->numTriangles > TIKI_MAX_TRIANGLES) {
-            TIKI_Error(
-                "TIKI_LoadSKD: %s has more than %i triangles on a surface (%i)",
-                path,
-                TIKI_MAX_TRIANGLES,
-                surf->numTriangles
-            );
-            TIKI_FreeFile(pheader);
-            return qfalse;
-        }
-
-        surf = (skelSurface_t *)((byte *)surf + surf->ofsEnd);
-    }
-
-    if (pheader->numBones > TIKI_MAX_BONES) {
+    if (!ValidModelLayout(pheader, length, version)) {
+        TIKI_Warning("TIKI_LoadSKD: invalid model layout in %s\n", path);
         TIKI_FreeFile(pheader);
-        TIKI_Error("TIKI_LoadSKD: %s has more than %i bones (%i)\n", path, TIKI_MAX_BONES, pheader->numBones);
         return qfalse;
     }
+    TIKI_SwapSkel(pheader);
 
     // Cache the skeleton
     TIKI_CacheFileSkel(pheader, cache, length);

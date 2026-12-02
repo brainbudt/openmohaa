@@ -245,6 +245,7 @@ typedef struct skelSurfaceGame_s {
     vec2_t (*pStaticTexCoords)[2];
     skelIndex_t              *pTriangles;
     struct skeletorVertex_s  *pVerts;
+    size_t                    vertexBytes;
     skelIndex_t              *pCollapse;
     struct skelSurfaceGame_s *pNext;
     skelIndex_t              *pCollapseIndex;
@@ -268,6 +269,7 @@ typedef struct skelHeaderGame_s {
     int                  numMorphTargets;
     char                *pMorphTargets;
     float                scale;
+    const int           *morphSlots; // Mesh-local target to renderer weight slot.
 } skelHeaderGame_t;
 
 typedef struct boneData_s {

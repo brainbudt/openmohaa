@@ -21,6 +21,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
 #include "cm_local.h"
+#ifdef USE_RUST_CORE
+#include "mohaa_rust.h"
+#endif
 #include "cm_patch.h"
 
 /*
@@ -281,6 +284,8 @@ static void CM_SubdivideGridColumns( cGrid_t *grid, float subdivisions ) {
 		//
 		// we need to subdivide the curve
 		//
+		if (grid->width > MAX_GRID_SIZE - 2)
+			Com_Error(ERR_DROP, "CM_SubdivideGridColumns: patch exceeds grid limit");
 		for ( j = 0 ; j < grid->height ; j++ ) {
 			vec3_t	prev, mid, next;
 
@@ -1385,6 +1390,9 @@ void CM_TraceThroughPatchCollide( traceWork_t *tw, const struct patchCollide_s *
 	static cvar_t *cv;
 #endif //BSPC
 
+#ifdef USE_RUST_CORE
+	if (mohaa_cm_patch_bounds_reject(tw->bounds, pc->bounds)) return;
+#endif
 	if (tw->isPoint) {
 		CM_TracePointThroughPatchCollide( tw, pc );
 		return;

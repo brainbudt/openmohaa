@@ -21,6 +21,11 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 // tr_surf.c
 #include "tr_local.h"
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_render.h"
+#else
+#include "../renderercommon/tr_terrain_validate.h"
+#endif
 
 /*
 
@@ -809,14 +814,57 @@ void RB_SurfaceSkip( void *surf ) {
 }
 
 void RB_DrawTerrainTris(srfTerrain_t* p) {
+#ifndef USE_RUST_CORE
 	int i;
-	terraInt numv;
+#endif
 	int dlightBits;
 
+    if (p->nVerts < 0 || p->nVerts >= SHADER_MAX_VERTEXES ||
+        p->nTris < 0 || p->nTris > (SHADER_MAX_INDEXES - 1) / 3) {
+        ri.Error(ERR_DROP, "Invalid terrain patch counts: %d vertices, %d triangles", p->nVerts, p->nTris);
+        return;
+    }
 	RB_CHECKOVERFLOW(p->nVerts, p->nTris * 3);
 
 	dlightBits = p->dlightBits[backEnd.smpFrame];
 	tess.dlightBits |= dlightBits;
+#ifdef USE_RUST_CORE
+    static const mohaa_render_pool_layout layout = {
+        sizeof(terrainVert_t), offsetof(terrainVert_t, iNext), offsetof(terrainVert_t, xyz),
+        offsetof(terrainVert_t, texCoords), sizeof(terraTri_t), offsetof(terraTri_t, iNext),
+        offsetof(terraTri_t, iPt), offsetof(terraTri_t, byConstChecks)
+    };
+    int lightmap = p->dlightMap[backEnd.smpFrame];
+    mohaa_render_patch source = {
+        p->iVertHead, p->iTriHead, p->nVerts, p->nTris, lightmap,
+        lightmap ? (float)((1.0 / LIGHTMAP_SIZE) / p->lmapStep) : 0.f,
+        lightmap ? p->lmapX : 0.f, lightmap ? p->lmapY : 0.f
+    };
+    mohaa_render_geometry geometry;
+    if (!mohaa_render_terrain(&source, &layout, g_pVert, g_nVerts, g_pTris, g_nTris, &geometry)) {
+        ri.Error(ERR_DROP, "Invalid terrain patch geometry");
+        return;
+    }
+    int base = tess.numVertexes;
+    for (int n = 0; n < p->nVerts; ++n) {
+        const mohaa_render_vertex *v = &geometry.vertices[n];
+        int dst = base + n;
+        VectorCopy(v->xyz, tess.xyz[dst]);
+        VectorCopy2D(v->uv, tess.texCoords[dst][0]);
+        VectorCopy2D(v->lm, tess.texCoords[dst][1]);
+        VectorSet(tess.normal[dst], 0, 0, 1);
+        memset(tess.vertexColors[dst], 0xff, sizeof(tess.vertexColors[dst]));
+        if (!lightmap) tess.vertexDlightBits[dst] = dlightBits;
+    }
+    for (size_t n = 0; n < geometry.index_count; ++n) {
+        tess.indexes[tess.numIndexes++] = base + geometry.indices[n];
+    }
+    tess.numVertexes += p->nVerts;
+#else
+    if (!RB_ValidateTerrainPatch(p)) {
+        ri.Error(ERR_DROP, "Invalid terrain patch geometry");
+        return;
+    }
 	if (p->dlightMap[backEnd.smpFrame])
 	{
 		float lmScale = (1.0 / LIGHTMAP_SIZE) / p->lmapStep;
@@ -880,6 +928,7 @@ void RB_DrawTerrainTris(srfTerrain_t* p) {
 			tess.numIndexes += 3;
 		}
 	}
+#endif
 }
 
 void (*rb_surfaceTable[SF_NUM_SURFACE_TYPES])( void *) = {

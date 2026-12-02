@@ -837,7 +837,7 @@ void World::SetAnimatedFarplaneBias(Event *ev)
         animated_farplane_bias_end_z   = animated_farplane_bias_start_z;
         animated_farplane_bias_start_z = end_z;
 
-        float end                    = animated_farplane_end;
+        float end                    = animated_farplane_bias_end;
         animated_farplane_bias_end   = animated_farplane_bias_start;
         animated_farplane_bias_start = end;
     }

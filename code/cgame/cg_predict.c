@@ -504,10 +504,10 @@ void CG_PredictPlayerState(void)
         cg_pmove.tracemask = MASK_PLAYERSOLID;
     }
 
-    cg_pmove.noFootsteps = (cgs.dmflags & DF_NO_FOOTSTEPS) > 0;
+    cg_pmove.noFootsteps = cgs.gametype != GT_SINGLE_PLAYER && (cgs.dmflags & DF_NO_FOOTSTEPS);
     if (cg_protocol >= PROTOCOL_MOHTA_MIN) {
-        // Leaning while moving is allowed in mohta and mohtt only with a specific dm flag bit set
-        cg_pmove.alwaysAllowLean = (cgs.dmflags & DF_ALLOW_LEAN_MOVEMENT) ? qtrue : qfalse;
+        // The expansions only honor the moving-lean flag in multiplayer.
+        cg_pmove.alwaysAllowLean = cgs.gametype != GT_SINGLE_PLAYER && (cgs.dmflags & DF_ALLOW_LEAN_MOVEMENT);
 
         cg_pmove.leanMax = 45.f;
         cg_pmove.leanAdd = 6.f;
@@ -554,26 +554,14 @@ void CG_PredictPlayerState(void)
         cg.physicsTime            = cg.snap->serverTime;
     }
 
-    if (pmove_msec->integer >= 8) {
-        if (pmove_msec->integer > 33) {
-            cgi.Cvar_Set("pmove_msec", "33");
-        }
-    } else {
-        cgi.Cvar_Set("pmove_msec", "8");
-    }
-
     cg_pmove.pmove_fixed = pmove_fixed->integer;
-    cg_pmove.pmove_msec  = pmove_msec->integer;
+    cg_pmove.pmove_msec  = Q_clamp_int(pmove_msec->integer, 8, 33);
 
     // run cmds
     moved = qfalse;
     for (cmdNum = current - CMD_BACKUP + 1; cmdNum <= current; cmdNum++) {
         // get the command
         cgi.GetUserCmd(cmdNum, &cg_pmove.cmd);
-
-        if (cg_pmove.pmove_fixed) {
-            PM_UpdateViewAngles(cg_pmove.ps, &cg_pmove.cmd);
-        }
 
         // don't do anything if the time is before the snapshot player time
         if (cg_pmove.cmd.serverTime <= cg.predicted_player_state.commandTime) {
@@ -605,11 +593,6 @@ void CG_PredictPlayerState(void)
         if (cg_pmove.ps->feetfalling && (cg_pmove.waterlevel < 2)) {
             cg_pmove.cmd.forwardmove = 0;
             cg_pmove.cmd.rightmove   = 0;
-        }
-
-        if (cg_pmove.pmove_fixed) {
-            cg_pmove.cmd.serverTime =
-                pmove_msec->integer * ((cg_pmove.cmd.serverTime + pmove_msec->integer - 1) / pmove_msec->integer);
         }
 
         Pmove(&cg_pmove);

@@ -67,8 +67,8 @@ typedef char *charstar;
 
 int compare_strings(const void *pe1, const void *pe2)
 {
-    const char *psz1 = (const char *)pe1;
-    const char *psz2 = (const char *)pe2;
+    const char *psz1 = *static_cast<const char *const *>(pe1);
+    const char *psz2 = *static_cast<const char *const *>(pe2);
     return Q_stricmp(psz1, psz2);
 }
 

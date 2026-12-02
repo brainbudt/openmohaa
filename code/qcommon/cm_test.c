@@ -20,6 +20,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 #include "cm_local.h"
+#ifdef USE_RUST_CORE
+#include "mohaa_rust.h"
+extern mohaa_cm_t *cm_rustMap;
+#endif
 
 
 /*
@@ -246,6 +250,14 @@ int CM_PointContents( const vec3_t p, clipHandle_t model ) {
 		return 0;
 	}
 
+#ifdef USE_RUST_CORE
+	if (cm_rustMap && model >= 0 && model < cm.numSubModels &&
+	    model != BOX_MODEL_HANDLE && model != CAPSULE_MODEL_HANDLE &&
+	    mohaa_cm_point_contents(cm_rustMap, p, model, &contents) == MOHAA_OK) {
+		if (!model) c_pointcontents++;
+		return contents;
+	}
+#endif
 	if ( model ) {
 		clipm = CM_ClipHandleToModel( model );
 		leaf = &clipm->leaf;
@@ -365,6 +377,13 @@ PVS
 */
 
 byte	*CM_ClusterPVS (int cluster) {
+#ifdef USE_RUST_CORE
+	const byte *row;
+	size_t length;
+	if (cm_rustMap && mohaa_cm_cluster_pvs(cm_rustMap, cluster, &row, &length) == MOHAA_OK &&
+	    row && length == (size_t)cm.clusterBytes)
+		return (byte *)row;
+#endif
 	if (cluster < 0 || cluster >= cm.numClusters || !cm.vised ) {
 		return cm.visibility;
 	}

@@ -53,6 +53,7 @@ Event EV_Pulldown_HighlightFGColor
 CLASS_DECLARATION(UIWidget, UIPulldownMenu, NULL) {
     {&W_LeftMouseDown,              &UIPulldownMenu::MousePressed    },
     {&W_LeftMouseUp,                &UIPulldownMenu::MouseReleased   },
+    {&W_MouseCanceled,              &UIPulldownMenu::MouseReleased   },
     {&W_LeftMouseDragged,           &UIPulldownMenu::MouseDragged    },
     {&EV_Pulldown_ChildKilled,      &UIPulldownMenu::ChildKilled     },
     {&EV_Pulldown_HighlightBGColor, &UIPulldownMenu::HighlightBGColor},
@@ -263,10 +264,12 @@ void UIPulldownMenu::MouseReleased(Event *ev)
 {
     if (uWinMan.getFirstResponder() == this) {
         uWinMan.setFirstResponder(NULL);
-        UIPoint2D    point(ev->GetFloat(1), ev->GetFloat(2));
-        UIPopupMenu *menu = MenuFromPoint(point);
-        if (menu) {
-            menu->MouseReleased(ev);
+        if (ev->NumArgs() >= 2) {
+            UIPoint2D    point(ev->GetFloat(1), ev->GetFloat(2));
+            UIPopupMenu *menu = MenuFromPoint(point);
+            if (menu) {
+                menu->MouseReleased(ev);
+            }
         }
     }
 

@@ -2076,6 +2076,7 @@ Player::Player()
     buttons            = 0;
     new_buttons        = 0;
     server_new_buttons = 0;
+    server_jump_pressed = false;
     respawn_time       = -1.0;
 
     //
@@ -2592,6 +2593,7 @@ void Player::InitPhysics(void)
     setContents(CONTENTS_BODY);
     mass = 500;
     memset(&last_ucmd, 0, sizeof(last_ucmd));
+    server_jump_pressed = false;
 
     client->ps.groundTrace.fraction = 1.0f;
 
@@ -3055,6 +3057,7 @@ void Player::Dead(Event *ev)
 
     edict->s.renderfx &= ~RF_SHADOW;
     server_new_buttons = 0;
+    server_jump_pressed = false;
 
     CancelEventsOfType(EV_Player_Dead);
 
@@ -4478,20 +4481,24 @@ void Player::ClientThink(void)
         return;
     }
 
-    if (current_ucmd->serverTime < level.svsTime - 1000) {
-        current_ucmd->serverTime = level.svsTime - 1000;
-    }
-
-    if ((current_ucmd->serverTime - client->ps.commandTime) < 1) {
+    if (current_ucmd->serverTime < client->ps.commandTime) {
         return;
     }
 
-    TickSprint();
+    const bool advancesTime = current_ucmd->serverTime > client->ps.commandTime;
+    if (advancesTime) {
+        if (current_ucmd->serverTime < level.svsTime - 1000) {
+            current_ucmd->serverTime = level.svsTime - 1000;
+        }
 
-    if (g_gametype->integer != GT_SINGLE_PLAYER && dm_team == TEAM_SPECTATOR && !IsSpectator()) {
-        Spectator();
+        TickSprint();
+
+        if (g_gametype->integer != GT_SINGLE_PLAYER && dm_team == TEAM_SPECTATOR && !IsSpectator()) {
+            Spectator();
+        }
     }
 
+    const bool jumpPressed = last_ucmd.upmove <= 0 && current_ucmd->upmove > 0;
     last_ucmd = *current_ucmd;
 
     new_buttons = current_ucmd->buttons & ~buttons;
@@ -4501,8 +4508,26 @@ void Player::ClientThink(void)
         //  So clear the weapon commands and use the latest one
         server_new_buttons &= ~G_GetWeaponCommandMask();
     }
-    server_new_buttons |= current_ucmd->buttons & ~buttons;
+    int conditionPresses = new_buttons & (BUTTON_ATTACKLEFT | BUTTON_ATTACKRIGHT | BUTTON_USE);
+    if (jumpPressed) {
+        server_jump_pressed = true;
+        conditionPresses |= JUMP_CONDITION_MASK;
+    }
+    if (conditionPresses) {
+        for (int i = 1; i <= torso_conditionals.NumObjects(); ++i) {
+            torso_conditionals.ObjectAt(i)->buttonPressed(conditionPresses);
+        }
+        for (int i = 1; i <= legs_conditionals.NumObjects(); ++i) {
+            legs_conditionals.ObjectAt(i)->buttonPressed(conditionPresses);
+        }
+    }
+    server_new_buttons |= new_buttons;
     buttons = current_ucmd->buttons;
+
+    // A command at the restored player time can carry fresh input without a movement tick.
+    if (!advancesTime) {
+        return;
+    }
 
     if (camera) {
         // Fixed in OPM
@@ -4797,19 +4822,10 @@ void Player::Think(void)
         if (IsSpectator()) {
             if (g_protocol >= PROTOCOL_MOHTA_MIN) {
                 if (m_iPlayerSpectating) {
-                    if (last_ucmd.upmove) {
-                        if (!m_bSpectatorSwitching) {
-                            m_bSpectatorSwitching = true;
-
-                            if (last_ucmd.upmove > 0) {
-                                SetPlayerSpectate(true);
-                            } else {
-                                SetPlayerSpectate(false);
-                            }
-                        }
-                    } else {
-                        m_bSpectatorSwitching = false;
+                    if (server_jump_pressed || (last_ucmd.upmove && !m_bSpectatorSwitching)) {
+                        SetPlayerSpectate(last_ucmd.upmove > 0 || server_jump_pressed);
                     }
+                    m_bSpectatorSwitching = last_ucmd.upmove != 0;
                 } else if ((server_new_buttons & BUTTON_USE)) {
                     SetPlayerSpectateRandom();
                     server_new_buttons &= ~BUTTON_USE;
@@ -5011,6 +5027,7 @@ void Player::Think(void)
 #endif
 
     server_new_buttons = 0;
+    server_jump_pressed = false;
 
     edict->r.svFlags &= ~(SVF_SINGLECLIENT | SVF_NOTSINGLECLIENT);
 }
@@ -5053,6 +5070,8 @@ void Player::LoadStateTable(void)
     //
     // Free existing conditionals
     //
+    m_pLegsPainCond = NULL;
+    m_pTorsoPainCond = NULL;
     for (i = legs_conditionals.NumObjects(); i > 0; i--) {
         cond = legs_conditionals.ObjectAt(i);
         delete cond;
@@ -5084,7 +5103,7 @@ void Player::LoadStateTable(void)
     for (int i = 1; i <= legs_conditionals.NumObjects(); i++) {
         Conditional *c = legs_conditionals.ObjectAt(i);
 
-        if (Q_stricmp(c->getName(), "PAIN") && !c->parmList.NumObjects()) {
+        if (!Q_stricmp(c->getName(), "PAIN") && !c->parmList.NumObjects()) {
             m_pLegsPainCond = c;
             break;
         }
@@ -5093,7 +5112,7 @@ void Player::LoadStateTable(void)
     for (int i = 1; i <= torso_conditionals.NumObjects(); i++) {
         Conditional *c = torso_conditionals.ObjectAt(i);
 
-        if (Q_stricmp(c->getName(), "PAIN") && !c->parmList.NumObjects()) {
+        if (!Q_stricmp(c->getName(), "PAIN") && !c->parmList.NumObjects()) {
             m_pTorsoPainCond = c;
             break;
         }
@@ -8046,8 +8065,12 @@ void Player::NextPainTime(Event *ev)
         pain_type     = MOD_NONE;
         pain_location = HITLOC_MISS;
 
-        m_pLegsPainCond->clearCheck();
-        m_pTorsoPainCond->clearCheck();
+        if (m_pLegsPainCond) {
+            m_pLegsPainCond->clearCheck();
+        }
+        if (m_pTorsoPainCond) {
+            m_pTorsoPainCond->clearCheck();
+        }
     }
 }
 
@@ -8137,6 +8160,7 @@ void Player::ExitTurret(void)
 
     new_buttons        = 0;
     server_new_buttons = 0;
+    server_jump_pressed = false;
 }
 
 void Player::ExitTurret(Event *ev)

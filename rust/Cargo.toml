@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mohaa-lz77",
+    "crates/mohaa-pak",
+    "crates/mohaa-huff",
+    "crates/mohaa-cm",
+    "crates/mohaa-skeletor",
+    "crates/mohaa-net",
+    "crates/mohaa-render",
+    "crates/mohaa-sim",
+    "crates/mohaa-audio",
+    "crates/mohaa-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "unwind"

@@ -45,6 +45,7 @@ Event EV_Scrollbar_Scroll
 CLASS_DECLARATION(UIWidget, UIVertScroll, NULL) {
     {&W_LeftMouseDown,     &UIVertScroll::MouseDown   },
     {&W_LeftMouseUp,       &UIVertScroll::MouseUp     },
+    {&W_MouseCanceled,     &UIVertScroll::MouseUp     },
     {&W_LeftMouseDragged,  &UIVertScroll::MouseDragged},
     {&W_MouseEntered,      &UIVertScroll::MouseEnter  },
     {&W_MouseExited,       &UIVertScroll::MouseLeave  },
@@ -244,13 +245,12 @@ void UIVertScroll::MouseDown(Event *ev)
         scrollrate = -1;
     }
 
-    Event *newev = new Event(EV_Scrollbar_Scroll);
-    newev->AddInteger(scrollrate);
-    newev->AddInteger(0);
     CancelEventsOfType(EV_Scrollbar_Scroll);
-    PostEvent(newev, 0);
-
     uWinMan.setFirstResponder(this);
+    Event step(EV_Scrollbar_Scroll);
+    step.AddInteger(scrollrate);
+    step.AddInteger(0);
+    Scroll(&step);
 }
 
 void UIVertScroll::MouseUp(Event *ev)

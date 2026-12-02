@@ -29,6 +29,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // includes for the Q3 sound system
 #include "client.h"
 #include "snd_codec.h"
+#include <limits.h>
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_audio.h"
+#endif
 
 // includes for the MP3 codec
 #include "mad.h"
@@ -90,16 +94,18 @@ int S_MP3_ReadData(snd_stream_t* stream, struct mad_stream* madstream, byte* enc
     if (!stream)
         return -1;
 
-    leftover = madstream->bufend - madstream->next_frame;
+    leftover = madstream->next_frame ? madstream->bufend - madstream->next_frame : 0;
     if (leftover > 0)
-        memmove(encbuf, madstream->this_frame, leftover);
+        memmove(encbuf, madstream->next_frame, leftover);
 
 
     // Fill the buffer right to the end
 
     retval = FS_Read(&encbuf[leftover], encbufsize - leftover, stream->file);
 
-    if (retval <= 0)
+    if (retval > encbufsize - leftover)
+        return -1;
+    if (retval == 0)
     {
         // EOF reached, that's ok.
         return 0;
@@ -197,13 +203,16 @@ int S_MP3_Scanfile(snd_stream_t* stream)
 
             // Update the counters
             samplecount = MAD_NSBSAMPLES(&madheader) * MP3_PCMSAMPLES_PERSLICE;
+            if (stream->info.size > INT_MAX - samplecount * stream->info.channels * MP3_SAMPLE_WIDTH)
+                return -1;
             stream->info.samples += samplecount;
             stream->info.size += samplecount * stream->info.channels * stream->info.width;
         }
     }
 
     // Reset the file pointer so we can do the real decoding.
-    FS_Seek(stream->file, 0, FS_SEEK_SET);
+    if (!stream->info.samples || FS_Seek(stream->file, 0, FS_SEEK_SET) < 0)
+        return -1;
 
     return 0;
 }
@@ -530,6 +539,77 @@ S_MP3_CodecOpenStream
 =================
 */
 
+#ifdef USE_RUST_CORE
+static int S_MP3_ScanBlocks(snd_stream_t *stream, mohaa_mp3_metadata *out)
+{
+    byte buffer[MP3_DATA_BUFSIZ];
+    mohaa_mp3_scanner scan = {0};
+    int offset = 0;
+
+    while (offset < stream->length)
+    {
+        size_t count = stream->length - offset;
+        if (count > sizeof(buffer))
+            count = sizeof(buffer);
+        count = FS_Read(buffer, count, stream->file);
+        if (!count || count > sizeof(buffer) || count > (size_t)(stream->length - offset)
+            || mohaa_audio_mp3_scan_block(&scan, buffer, count, offset, stream->length) != 0)
+            return -1;
+        offset += (int)count;
+    }
+    *out = scan.info;
+    return 0;
+}
+
+static int S_MP3_GetMetadata(const char *filename, snd_stream_t *stream)
+{
+    mohaa_mp3_metadata m;
+    // Hash the complete encoded file: identical tags and opening frames can
+    // still precede a different duration or channel layout in a replacement.
+    byte block[MP3_DATA_BUFSIZ];
+    uint64_t fingerprint = UINT64_C(14695981039346656037);
+    for (int remaining = stream->length; remaining > 0;) {
+        size_t n = (size_t)remaining < sizeof(block) ? (size_t)remaining : sizeof(block);
+        if (FS_Read(block, n, stream->file) != n) return -1;
+        for (size_t i = 0; i < n; ++i)
+            fingerprint = (fingerprint ^ block[i]) * UINT64_C(1099511628211);
+        remaining -= (int)n;
+    }
+    if (FS_Seek(stream->file, 0, FS_SEEK_SET) < 0) return -1;
+    int scanned = 0;
+    if (mohaa_audio_mp3_lookup(filename, stream->length, fingerprint, &m) != 0)
+    {
+        scanned = 1;
+        if (S_MP3_ScanBlocks(stream, &m) != 0)
+        {
+            // libmad also supports free-format files and can recover lost sync.
+            if (FS_Seek(stream->file, 0, FS_SEEK_SET) < 0 || S_MP3_Scanfile(stream) < 0)
+                return -1;
+            m.rate = stream->info.rate;
+            m.channels = stream->info.channels;
+            m.width = MP3_SAMPLE_WIDTH;
+            m.samples = stream->info.samples;
+            m.size = stream->info.size;
+            m.dataofs = stream->info.dataofs;
+            m.audio_start = 0;
+            (void)mohaa_audio_mp3_store(filename, stream->length, fingerprint, &m);
+            return 0;
+        }
+        (void)mohaa_audio_mp3_store(filename, stream->length, fingerprint, &m);
+    }
+
+    if ((scanned || m.audio_start) && FS_Seek(stream->file, m.audio_start, FS_SEEK_SET) < 0)
+        return -1;
+    stream->info.rate = m.rate;
+    stream->info.channels = m.channels;
+    stream->info.width = m.width;
+    stream->info.samples = m.samples;
+    stream->info.size = m.size;
+    stream->info.dataofs = m.dataofs;
+    return 0;
+}
+#endif
+
 snd_stream_t* S_MP3_CodecOpenStream(const char* filename)
 {
     snd_stream_t* stream;
@@ -537,11 +617,13 @@ snd_stream_t* S_MP3_CodecOpenStream(const char* filename)
 
     // Open the stream
     stream = S_CodecUtilOpen(filename, &mp3_codec);
-    if (!stream || stream->length <= 0)
+    if (!stream)
         return NULL;
-
-    // We have to scan through the MP3 to determine the important mp3 info.
-    if (S_MP3_Scanfile(stream) < 0)
+#ifdef USE_RUST_CORE
+    if (stream->length <= 0 || S_MP3_GetMetadata(filename, stream) < 0)
+#else
+    if (stream->length <= 0 || S_MP3_Scanfile(stream) < 0)
+#endif
     {
         // scanning didn't work out...
         S_CodecUtilClose(&stream);

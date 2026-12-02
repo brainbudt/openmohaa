@@ -7,7 +7,6 @@ set(SCRIPT_SYSTEM_SOURCES
 	${SOURCE_DIR}/corepp/delegate.cpp
 	${SOURCE_DIR}/corepp/lightclass.cpp
 	${SOURCE_DIR}/corepp/listener.cpp
-	${SOURCE_DIR}/corepp/lz77.cpp
 	${SOURCE_DIR}/corepp/mem_blockalloc.cpp
 	${SOURCE_DIR}/corepp/mem_tempalloc.cpp
 	${SOURCE_DIR}/corepp/script.cpp

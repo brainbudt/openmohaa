@@ -22,6 +22,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "q_shared.h"
 #include "qcommon.h"
+#ifdef USE_RUST_CORE
+#include "mohaa_rust.h"
+#include "mohaa_rust_net.h"
+#endif
 
 /*
 
@@ -388,7 +392,7 @@ void Netchan_Transmit( netchan_t *chan, size_t length, const byte *data, netprof
 	msg_t			send;
 	byte			send_buf[MAX_PACKETLEN];
 
-	if ( length > MAX_MSGLEN ) {
+	if ( length > MAX_MSGLEN - 4 ) {
 		Com_Error( ERR_DROP, "Netchan_Transmit: length = %zu", length );
 	}
 	chan->unsentFragmentStart = 0;
@@ -501,6 +505,9 @@ qboolean Netchan_Process( netchan_t *chan, msg_t *msg, netprofpacketlist_t *pack
 		fragmentLength = 0;
 	}
 
+	if (msg->readcount > msg->cursize)
+		return qfalse;
+
 	if ( showpackets->integer ) {
 		if ( fragmented ) {
 			Com_Printf( "%s recv %4zu : s=%u fragment=%i,%i\n"
@@ -523,7 +530,7 @@ qboolean Netchan_Process( netchan_t *chan, msg_t *msg, netprofpacketlist_t *pack
 	//
 	// discard out of order or duplicated packets
 	//
-	if ( sequence <= chan->incomingSequence ) {
+	if ( sequence <= chan->incomingSequence || (fragmented && sequence < chan->fragmentSequence) ) {
 		if ( showdrop->integer || showpackets->integer ) {
 			Com_Printf( "%s:Out of order packet %i at %i\n"
 				, NET_AdrToString( chan->remoteAddress )
@@ -552,16 +559,35 @@ qboolean Netchan_Process( netchan_t *chan, msg_t *msg, netprofpacketlist_t *pack
 	// bump incoming_reliable_sequence 
 	//
 	if ( fragmented ) {
-		// TTimo
-		// make sure we add the fragments in correct order
-		// either a packet was dropped, or we received this one too soon
-		// we don't reconstruct the fragments. we will wait till this fragment gets to us again
-		// (NOTE: we could probably try to rebuild by out of order chunks if needed)
+		// Validate sizes before retiring an older assembly.
+		size_t capacity = msg->maxsize < MAX_MSGLEN ? msg->maxsize : MAX_MSGLEN;
+		if (fragmentStart < 0 || fragmentLength < 0 || fragmentLength > FRAGMENT_SIZE ||
+		    (size_t)fragmentLength > msg->cursize - msg->readcount || capacity < 4 ||
+		    (size_t)fragmentStart + fragmentLength > capacity - 4)
+			return qfalse;
+
 		if ( sequence != chan->fragmentSequence ) {
 			chan->fragmentSequence = sequence;
 			chan->fragmentLength = 0;
 		}
 
+#ifdef USE_RUST_CORE
+        size_t complete;
+        const int status = mohaa_net_assemble_fragment(chan->fragmentBuffer, sizeof(chan->fragmentBuffer),
+            &chan->fragmentLength, msg->data, msg->maxsize, msg->cursize, msg->readcount,
+            sequence, fragmentStart, fragmentLength, FRAGMENT_SIZE, &complete);
+        if (status != MOHAA_OK) {
+            if (status == MOHAA_ERR_CAPACITY || showdrop->integer || showpackets->integer) {
+                Com_Printf("%s:%s\n", NET_AdrToString(chan->remoteAddress),
+                    status == MOHAA_ERR_INVALID_ARG ? "Dropped a message fragment" : "illegal fragment length");
+            }
+            return qfalse;
+        }
+        if (!complete) {
+            return qfalse;
+        }
+        msg->cursize = complete;
+#else
 		// if we missed a fragment, dump the message
 		if ( fragmentStart != chan->fragmentLength ) {
 			if ( showdrop->integer || showpackets->integer ) {
@@ -570,16 +596,6 @@ qboolean Netchan_Process( netchan_t *chan, msg_t *msg, netprofpacketlist_t *pack
 			}
 			// we can still keep the part that we have so far,
 			// so we don't need to clear chan->fragmentLength
-			return qfalse;
-		}
-
-		// copy the fragment to the fragment buffer
-		if ( fragmentLength < 0 || msg->readcount + fragmentLength > msg->cursize ||
-			chan->fragmentLength + fragmentLength > sizeof( chan->fragmentBuffer ) ) {
-			if ( showdrop->integer || showpackets->integer ) {
-				Com_Printf ("%s:illegal fragment length\n"
-				, NET_AdrToString (chan->remoteAddress ) );
-			}
 			return qfalse;
 		}
 
@@ -593,21 +609,15 @@ qboolean Netchan_Process( netchan_t *chan, msg_t *msg, netprofpacketlist_t *pack
 			return qfalse;
 		}
 
-		if ( chan->fragmentLength > msg->maxsize ) {
-			Com_Printf( "%s:fragmentLength %i > msg->maxsize\n"
-				, NET_AdrToString (chan->remoteAddress ),
-				chan->fragmentLength );
-			return qfalse;
-		}
-
 		// copy the full message over the partial fragment
 
 		// make sure the sequence number is still there
-		*(int *)msg->data = LittleLong( sequence );
+		CopyLittleLong(msg->data, &sequence);
 
 		Com_Memcpy( msg->data + 4, chan->fragmentBuffer, chan->fragmentLength );
 		msg->cursize = chan->fragmentLength + 4;
 		chan->fragmentLength = 0;
+#endif
 		msg->readcount = 4;	// past the sequence number
 		msg->bit = 32;	// past the sequence number
 
@@ -818,8 +828,10 @@ Sends a data message in an out-of-band datagram (only used for "connect")
 */
 void QDECL NET_OutOfBandData( netsrc_t sock, netadr_t adr, byte *format, int len ) {
 	byte		string[MAX_MSGLEN*2];
-	int			i;
-	msg_t		mbuf;
+	msg_t mbuf;
+	if (len < 8 || (size_t)len > sizeof(string) - 5)
+		return;
+	MSG_InitOOB(&mbuf, string, sizeof(string));
 
 	// set the header
 	string[0] = 0xff;
@@ -834,13 +846,11 @@ void QDECL NET_OutOfBandData( netsrc_t sock, netadr_t adr, byte *format, int len
         string[4] = 2;
 	}
 
-	for(i=0;i<len;i++) {
-		string[i+(4+1)] = format[i];
-	}
-
-	mbuf.data = string;
-	mbuf.cursize = len+(4+1);
-	Huff_Compress( &mbuf, (12+1));
+	Com_Memcpy(string + 5, format, len);
+	mbuf.cursize = len + 5;
+	Huff_Compress(&mbuf, 13);
+	if (mbuf.overflowed)
+		return;
 	// send the datagram
 	NET_SendPacket( sock, mbuf.cursize, mbuf.data, adr );
 }

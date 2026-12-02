@@ -350,6 +350,7 @@ extern "C" {
 		clientInfo_t clientinfo[MAX_CLIENTS];
 		radarClient_t radars[MAX_CLIENTS];
 		qhandle_t radarShaders[2];
+        int lastViewModelSnapshotNum;
     } cg_t;
 
     typedef struct {

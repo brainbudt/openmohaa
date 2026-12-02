@@ -81,6 +81,8 @@ QGL_ARB_vertex_array_object_PROCS;
 QGL_EXT_direct_state_access_PROCS;
 #undef GLE
 
+static void GLimp_DestroyWindow(void);
+
 /*
 ===============
 GLimp_Shutdown
@@ -89,6 +91,7 @@ GLimp_Shutdown
 void GLimp_Shutdown( void )
 {
 	ri.IN_Shutdown();
+	GLimp_DestroyWindow();
 
 	SDL_QuitSubSystem( SDL_INIT_VIDEO );
 }
@@ -392,6 +395,19 @@ static void GLimp_ClearProcAddresses( void ) {
 #undef GLE
 }
 
+static void GLimp_DestroyWindow(void)
+{
+	if (SDL_glContext) {
+		GLimp_ClearProcAddresses();
+		SDL_GL_DeleteContext(SDL_glContext);
+		SDL_glContext = NULL;
+	}
+	if (SDL_window) {
+		SDL_DestroyWindow(SDL_window);
+		SDL_window = NULL;
+	}
+}
+
 /*
 ===============
 GLimp_SetMode
@@ -411,7 +427,7 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 	int samples;
 	int i = 0;
 	SDL_Surface *icon = NULL;
-	Uint32 flags = SDL_WINDOW_HIDDEN | SDL_WINDOW_OPENGL;
+	Uint32 flags = SDL_WINDOW_HIDDEN | SDL_WINDOW_OPENGL | SDL_WINDOW_ALLOW_HIGHDPI;
 	SDL_DisplayMode desktopMode;
 	int display = 0;
 	int x = SDL_WINDOWPOS_UNDEFINED, y = SDL_WINDOWPOS_UNDEFINED;
@@ -484,6 +500,7 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 	else if ( !R_GetModeInfo( &glConfig.vidWidth, &glConfig.vidHeight, &glConfig.windowAspect, mode ) )
 	{
 		ri.Printf( PRINT_ALL, " invalid mode\n" );
+		SDL_FreeSurface(icon);
 		return RSERR_INVALID_MODE;
 	}
 	ri.Printf( PRINT_ALL, " %d %d\n", glConfig.vidWidth, glConfig.vidHeight);
@@ -495,21 +512,10 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 		y = ( desktopMode.h / 2 ) - ( glConfig.vidHeight / 2 );
 	}
 
-	// Destroy existing state if it exists
-	if( SDL_glContext != NULL )
-	{
-		GLimp_ClearProcAddresses();
-		SDL_GL_DeleteContext( SDL_glContext );
-		SDL_glContext = NULL;
+	if (SDL_window) {
+		SDL_GetWindowPosition(SDL_window, &x, &y);
 	}
-
-	if( SDL_window != NULL )
-	{
-		SDL_GetWindowPosition( SDL_window, &x, &y );
-		ri.Printf( PRINT_DEVELOPER, "Existing window at %dx%d before being destroyed\n", x, y );
-		SDL_DestroyWindow( SDL_window );
-		SDL_window = NULL;
-	}
+	GLimp_DestroyWindow();
 
 	if( fullscreen )
 	{
@@ -726,8 +732,7 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 			SDL_glContext = SDL_GL_CreateContext( SDL_window );
 			if ( !SDL_glContext )
 			{
-				SDL_DestroyWindow( SDL_window );
-				SDL_window = NULL;
+				GLimp_DestroyWindow();
 				ri.Printf( PRINT_ALL, "SDL_GL_CreateContext() for %s context failed: %s\n", contextName, SDL_GetError() );
 				continue;
 			}
@@ -735,11 +740,7 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 			if ( !GLimp_GetProcAddresses( fixedFunction ) )
 			{
 				ri.Printf( PRINT_ALL, "GLimp_GetProcAddresses() for %s context failed\n", contextName );
-				GLimp_ClearProcAddresses();
-				SDL_GL_DeleteContext( SDL_glContext );
-				SDL_glContext = NULL;
-				SDL_DestroyWindow( SDL_window );
-				SDL_window = NULL;
+				GLimp_DestroyWindow();
 				continue;
 			}
 
@@ -752,11 +753,7 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 				{
 					ri.Printf( PRINT_ALL, "GL_RENDERER is %s, rejecting %s context\n", renderer, contextName );
 
-					GLimp_ClearProcAddresses();
-					SDL_GL_DeleteContext( SDL_glContext );
-					SDL_glContext = NULL;
-					SDL_DestroyWindow( SDL_window );
-					SDL_window = NULL;
+					GLimp_DestroyWindow();
 					continue;
 				}
 			}
@@ -769,8 +766,7 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 		}
 
 		if ( !SDL_glContext ) {
-			SDL_DestroyWindow( SDL_window );
-			SDL_window = NULL;
+			GLimp_DestroyWindow();
 			continue;
 		}
 
@@ -782,7 +778,10 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 			{
 				case 16: desiredMode.format = SDL_PIXELFORMAT_RGB565; break;
 				case 24: desiredMode.format = SDL_PIXELFORMAT_RGB24;  break;
-				default: ri.Printf( PRINT_DEVELOPER, "testColorBits is %d, can't fullscreen\n", testColorBits ); continue;
+				default:
+					ri.Printf( PRINT_DEVELOPER, "testColorBits is %d, can't fullscreen\n", testColorBits );
+					GLimp_DestroyWindow();
+					continue;
 			}
 
 			desiredMode.w = glConfig.vidWidth;
@@ -793,6 +792,7 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 			if( SDL_SetWindowDisplayMode( SDL_window, &desiredMode ) < 0 )
 			{
 				ri.Printf( PRINT_DEVELOPER, "SDL_SetWindowDisplayMode failed: %s\n", SDL_GetError( ) );
+				GLimp_DestroyWindow();
 				continue;
 			}
 		}
@@ -830,6 +830,17 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 	}
 
 	SDL_ShowWindow( SDL_window );
+	int drawableWidth, drawableHeight;
+	SDL_GL_GetDrawableSize(SDL_window, &drawableWidth, &drawableHeight);
+	if (drawableWidth <= 0 || drawableHeight <= 0) {
+		GLimp_DestroyWindow();
+		return RSERR_INVALID_MODE;
+	}
+	// Mode selection and window placement use logical units. GL renders in pixels.
+	glConfig.windowAspect *= ((float)drawableWidth / drawableHeight) /
+	                         ((float)glConfig.vidWidth / glConfig.vidHeight);
+	glConfig.vidWidth = drawableWidth;
+	glConfig.vidHeight = drawableHeight;
 
 	GLimp_DetectAvailableModes();
 
@@ -1084,6 +1095,10 @@ void GLimp_Init( qboolean fixedFunction )
 {
 	ri.Printf( PRINT_DEVELOPER, "Glimp_Init( )\n" );
 
+#ifdef __APPLE__
+	SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0");
+#endif
+
 	r_allowSoftwareGL = ri.Cvar_Get( "r_allowSoftwareGL", "0", CVAR_LATCH );
 	r_sdlDriver = ri.Cvar_Get( "r_sdlDriver", "", CVAR_ROM );
 	r_allowResize = ri.Cvar_Get( "r_allowResize", "0", CVAR_ARCHIVE | CVAR_LATCH );
@@ -1111,13 +1126,16 @@ void GLimp_Init( qboolean fixedFunction )
 		goto success;
 
 	// Finally, try the default screen resolution
-	if( r_mode->integer != R_MODE_FALLBACK )
+	if( r_mode->integer != R_MODE_FALLBACK || r_fullscreen->integer )
 	{
 		ri.Printf( PRINT_ALL, "Setting r_mode %d failed, falling back on r_mode %d\n",
 				r_mode->integer, R_MODE_FALLBACK );
 
-		if(GLimp_StartDriverAndSetMode(R_MODE_FALLBACK, qfalse, qfalse, fixedFunction))
+		if(GLimp_StartDriverAndSetMode(R_MODE_FALLBACK, qfalse, qfalse, fixedFunction)) {
+			ri.Cvar_Set("r_fullscreen", "0");
+			r_fullscreen->modified = qfalse;
 			goto success;
+		}
 	}
 
 	// Nothing worked, give up

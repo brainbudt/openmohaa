@@ -25,6 +25,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "tr_local.h"
 #include "../corepp/tiki.h"
 #include "../corepp/vector.h"
+#include "../renderercommon/tr_rust_skin.h"
+#include "../renderercommon/tr_skel_transform.h"
 
 #define LL(x) x = LittleLong(x)
 
@@ -73,6 +75,9 @@ dtiki_t *R_Model_GetHandle(qhandle_t handle)
 void R_FreeModel(model_t *mod)
 {
     if (mod->type == MOD_TIKI) {
+#ifdef USE_RUST_CORE
+        mohaa_render_model_forget((uintptr_t)mod->d.tiki);
+#endif
         ri.CG_EndTiki(mod->d.tiki);
     }
 
@@ -118,6 +123,11 @@ void RE_FreeModels(void)
 {
     int hModel;
 
+#ifdef USE_RUST_CORE
+    // Map teardown can also recycle TIKIs without a renderer model handle.
+    mohaa_skeletor_clear_caches();
+#endif
+
     for (hModel = 0; hModel < tr.numModels; hModel++) {
         if (!tr.models[hModel]->name[0]) {
             continue;
@@ -152,6 +162,22 @@ void R_RegisterShaders(model_t *mod)
             }
         }
     }
+#ifdef USE_RUST_CORE
+    // Record ownership once while the model and its native vertex spans are live.
+    mohaa_render_model_forget((uintptr_t)tiki);
+    for (int mesh = 0; mesh < tiki->numMeshes; ++mesh) {
+        skelHeaderGame_t *header = ri.TIKI_GetSkel(tiki->mesh[mesh]);
+        if (!header) {
+            mohaa_render_model_surface((uintptr_t)tiki, 0, mesh, 0, nullptr, 0, -1);
+            continue;
+        }
+        skelSurfaceGame_t *surface = header->pSurfaces;
+        for (int j = 0; j < header->numSurfaces; ++j, surface = surface->pNext) {
+            mohaa_render_model_surface((uintptr_t)tiki, (uintptr_t)surface, mesh, (uintptr_t)header,
+                                      surface->pVerts, surface->vertexBytes, surface->numVerts);
+        }
+    }
+#endif
 }
 
 /*
@@ -164,6 +190,9 @@ void RE_UnregisterServerModel(qhandle_t hModel)
     }
 
     if (tr.models[hModel]->serveronly) {
+#ifdef USE_RUST_CORE
+        mohaa_skeletor_clear_caches();
+#endif
         R_FreeModel(tr.models[hModel]);
     }
 }
@@ -315,6 +344,11 @@ void R_ModelInit(void)
 {
     model_t *mod;
     int      i;
+
+#ifdef USE_RUST_CORE
+    mohaa_skeletor_clear_caches();
+    mohaa_render_models_reset();
+#endif
 
     // leave a space for NULL model
     tr.numModels = 0;
@@ -618,6 +652,39 @@ surfaceType_t skelSurface = SF_TIKI_SKEL;
 R_AddSkelSurfaces
 ==============
 */
+#ifdef USE_RUST_CORE
+static bool R_PosedModelOutside(refEntity_t *e, float radius, float scale, int bones, skelAnimFrame_t *frame)
+{
+    if (r_nocull->integer || tr.viewParms.isPortal || tr.viewParms.isMirror || tr.viewParms.isPortalSky
+        || e->customShader || r_shadows->integer > 1 || (e->renderfx & (RF_FIRST_PERSON | RF_DEPTHHACK
+            | RF_FRAMELERP | RF_SHADOW | RF_SHADOW_PLANE | RF_ALWAYSDRAW | RF_PRECISESHADOW | RF_SHADOW_PRECISE))
+        || (tr.viewParms.flags & (VPF_SHADOWMAP | VPF_DEPTHSHADOW | VPF_ORTHOGRAPHIC))) {
+        return false;
+    }
+    float planes[4][4];
+    for (int i = 0; i < 4; ++i) {
+        VectorCopy(tr.viewParms.frustum[i].normal, planes[i]);
+        planes[i][3] = tr.viewParms.frustum[i].dist;
+    }
+    if (!mohaa_render_sphere_out(planes, tr.ori.origin, fabsf(radius))) {
+        return false;
+    }
+    // Remaps and shader deforms can move submitted geometry outside the skeleton.
+    for (int i = 0; i < e->tiki->num_surfaces; ++i) {
+        const dtikisurface_t &surf = e->tiki->surfaces[i];
+        for (int j = 0; j < Q_max(1, surf.numskins); ++j) {
+            const shader_t *shader = tr.shaders[surf.hShader[j]];
+            if (!shader || shader->remappedShader || shader->numDeforms) {
+                return false;
+            }
+        }
+    }
+    R_CullPose pose = {frame, e->tiki, scale};
+    return mohaa_render_pose_out((uintptr_t)e->tiki, planes, tr.ori.origin, tr.ori.axis,
+                                 scale, e->tiki->load_origin, bones, &pose, R_ReadCullBone) != 0;
+}
+#endif
+
 void R_AddSkelSurfaces(trRefEntity_t *ent)
 {
     dtiki_t         *tiki;
@@ -628,11 +695,9 @@ void R_AddSkelSurfaces(trRefEntity_t *ent)
     skelBoneCache_t *outbones;
     //int tikiSurfNumOffset;
     static cvar_t   *vmEntity = NULL;
-    skeletor_c      *skeletor;
     float            radius;
     SkelVec3         centroid;
     skelAnimFrame_t *newFrame;
-    int              added;
     shader_t        *shader;
     dtikisurface_t  *dsurf;
     byte            *bsurf;
@@ -659,12 +724,8 @@ void R_AddSkelSurfaces(trRefEntity_t *ent)
     // don't add third_person objects if in a portal
     personalModel = (ent->e.renderfx & RF_THIRD_PERSON) && !tr.viewParms.isPortal;
 
-    outbones = &TIKI_Skel_Bones[TIKI_Skel_Bones_Index];
-
     num_tags = ri.TIKI_GetNumChannels(tiki);
-
-    if (num_tags + TIKI_Skel_Bones_Index > MAX_SKELBONES) {
-        ri.Printf(PRINT_DEVELOPER, "R_AddSkelSurfaces: too many skeleton models visible on '%s'\n", tiki->a->name);
+    if (num_tags <= 0 || num_tags > MAX_SKELBONES) {
         return;
     }
 
@@ -672,7 +733,12 @@ void R_AddSkelSurfaces(trRefEntity_t *ent)
     VectorScale(tiki->load_origin, tiki_scale, tiki_localorigin);
     R_LocalPointToWorld(tiki_localorigin, tiki_worldorigin);
 
-    radius = R_GetRadius(&ent->e);
+    radius = ri.GetRadiusInternal(tiki, ent->e.entityNumber, ent->e.scale);
+
+    newFrame = (skelAnimFrame_t *)ri.Hunk_AllocateTempMemory(
+        sizeof(skelAnimFrame_t) + num_tags * sizeof(SkelMat4)
+    );
+    ri.GetFrameInternal(tiki, ent->e.entityNumber, newFrame);
 
     if (!lod_tool->integer) {
         iRadiusCull = R_CullPointAndRadius(tiki_worldorigin, radius);
@@ -701,6 +767,12 @@ void R_AddSkelSurfaces(trRefEntity_t *ent)
             tr.pc.c_sphere_cull_md3_out++;
             break;
         }
+#ifdef USE_RUST_CORE
+        if (iRadiusCull == CULL_OUT && R_PosedModelOutside(&ent->e, radius, tiki_scale, num_tags, newFrame)) {
+            ri.Hunk_FreeTempMemory(newFrame);
+            return;
+        }
+#endif
     }
 
     if (tiki->a->bIsCharacter) {
@@ -717,59 +789,38 @@ void R_AddSkelSurfaces(trRefEntity_t *ent)
         }
     }
 
-    newFrame = (skelAnimFrame_t *)ri.Hunk_AllocateTempMemory(
-        sizeof(skelAnimFrame_t) + ri.TIKI_GetNumChannels(tiki) * sizeof(SkelMat4)
-    );
-    R_GetFrame(&ent->e, newFrame);
+    if (!lod_tool->integer && iRadiusCull == CULL_CLIP
+        && R_CullSkelModel(tiki, &ent->e, newFrame, tiki_scale, tiki_localorigin) == CULL_OUT) {
+        ri.Hunk_FreeTempMemory(newFrame);
+        return;
+    }
 
-    if (lod_tool->integer || iRadiusCull != CULL_CLIP
-        || R_CullSkelModel(tiki, &ent->e, newFrame, tiki_scale, tiki_localorigin) != CULL_OUT) {
-        //
-        // copy bones position and axis
-        //
-        for (i = 0; i < num_tags; i++) {
-            VectorCopy(newFrame->bones[i][3], outbones->offset);
-            outbones->matrix[0][0] = newFrame->bones[i][0][0];
-            outbones->matrix[0][1] = newFrame->bones[i][0][1];
-            outbones->matrix[0][2] = newFrame->bones[i][0][2];
-            outbones->matrix[0][3] = 0;
-            outbones->matrix[1][0] = newFrame->bones[i][1][0];
-            outbones->matrix[1][1] = newFrame->bones[i][1][1];
-            outbones->matrix[1][2] = newFrame->bones[i][1][2];
-            outbones->matrix[1][3] = 0;
-            outbones->matrix[2][0] = newFrame->bones[i][2][0];
-            outbones->matrix[2][1] = newFrame->bones[i][2][1];
-            outbones->matrix[2][2] = newFrame->bones[i][2][2];
-            outbones->matrix[2][3] = 0;
-            outbones++;
-        }
+    outbones = frameBones.reserve(num_tags, ent->e.bonestart);
+    if (!outbones) {
+        ri.Hunk_FreeTempMemory(newFrame);
+        return;
+    }
+    for (i = 0; i < num_tags; i++) {
+        VectorCopy(newFrame->bones[i][3], outbones->offset);
+        outbones->offset[3] = 0;
+        outbones->matrix[0][0] = newFrame->bones[i][0][0];
+        outbones->matrix[0][1] = newFrame->bones[i][0][1];
+        outbones->matrix[0][2] = newFrame->bones[i][0][2];
+        outbones->matrix[0][3] = 0;
+        outbones->matrix[1][0] = newFrame->bones[i][1][0];
+        outbones->matrix[1][1] = newFrame->bones[i][1][1];
+        outbones->matrix[1][2] = newFrame->bones[i][1][2];
+        outbones->matrix[1][3] = 0;
+        outbones->matrix[2][0] = newFrame->bones[i][2][0];
+        outbones->matrix[2][1] = newFrame->bones[i][2][1];
+        outbones->matrix[2][2] = newFrame->bones[i][2][2];
+        outbones->matrix[2][3] = 0;
+        outbones++;
     }
 
     ri.Hunk_FreeTempMemory(newFrame);
 
-    ent->e.bonestart = TIKI_Skel_Bones_Index;
-    TIKI_Skel_Bones_Index += num_tags;
-
-    ent->e.hasMorph = qfalse;
-
-    //
-    // get the skeletor
-    //
-    skeletor = (skeletor_c *)ri.TIKI_GetSkeletor(tiki, ent->e.entityNumber);
-
-    //
-    // add morphs
-    //
-    added = ri.SKEL_GetMorphWeightFrame(
-        skeletor, ent->e.frameInfo[0].index, ent->e.frameInfo[0].time, &skeletorMorphCache[skeletorMorphCacheIndex]
-    );
-    ent->e.morphstart = skeletorMorphCacheIndex;
-
-    if (added) {
-        // found morphs
-        skeletorMorphCacheIndex += added;
-        ent->e.hasMorph = qtrue;
-    }
+    R_StoreMorphFrame(*ent);
 
     //
     // draw all meshes
@@ -843,52 +894,12 @@ void R_AddSkelSurfaces(trRefEntity_t *ent)
 
 /*
 =============
-SkelVertGetNormal
-=============
-*/
-inline static void SkelVertGetNormal(skeletorVertex_t *vert, skelBoneCache_t *bone, vec3_t out)
-{
-    out[0] = vert->normal[0] * bone->matrix[0][0] + vert->normal[1] * bone->matrix[1][0]
-           + vert->normal[2] * bone->matrix[2][0];
-
-    out[1] = vert->normal[0] * bone->matrix[0][1] + vert->normal[1] * bone->matrix[1][1]
-           + vert->normal[2] * bone->matrix[2][1];
-
-    out[2] = vert->normal[0] * bone->matrix[0][2] + vert->normal[1] * bone->matrix[1][2]
-           + vert->normal[2] * bone->matrix[2][2];
-}
-
-/*
-=============
 SkelMorphGetXyz
 =============
 */
 inline static void SkelMorphGetXyz(skeletorMorph_t *morph, int *morphcache, vec3_t out)
 {
     VectorMA(out, *morphcache, morph->offset, out);
-}
-
-/*
-=============
-SkelWeightGetXyz
-=============
-*/
-inline static void SkelWeightGetXyz(skelWeight_t *weight, skelBoneCache_t *bone, vec3_t out)
-{
-    out[0] += ((weight->offset[0] * bone->matrix[0][0] + weight->offset[1] * bone->matrix[1][0]
-                + weight->offset[2] * bone->matrix[2][0])
-               + bone->offset[0])
-            * weight->boneWeight;
-
-    out[1] += ((weight->offset[0] * bone->matrix[0][1] + weight->offset[1] * bone->matrix[1][1]
-                + weight->offset[2] * bone->matrix[2][1])
-               + bone->offset[1])
-            * weight->boneWeight;
-
-    out[2] += ((weight->offset[0] * bone->matrix[0][2] + weight->offset[1] * bone->matrix[1][2]
-                + weight->offset[2] * bone->matrix[2][2])
-               + bone->offset[2])
-            * weight->boneWeight;
 }
 
 /*
@@ -960,26 +971,47 @@ void RB_SkelMesh(skelSurfaceGame_t *sf)
     //
     // get the mesh associated with the surface
     //
-    bFound = qfalse;
-    for (mesh = 0; mesh < tiki->numMeshes; mesh++) {
-        skelmodel = ri.TIKI_GetSkel(tiki->mesh[mesh]);
-        psurface  = skelmodel->pSurfaces;
+#ifdef USE_RUST_CORE
+    uintptr_t header;
+    if (mohaa_render_mesh((uintptr_t)tiki, (uintptr_t)sf, &mesh, &header)) {
+        skelmodel = (skelHeaderGame_t *)header;
+        bFound = qtrue;
+    } else
+#endif
+    {
+        bFound = qfalse;
+        for (mesh = 0; mesh < tiki->numMeshes; mesh++) {
+            skelmodel = ri.TIKI_GetSkel(tiki->mesh[mesh]);
+            if (!skelmodel) {
+                continue;
+            }
+            psurface = skelmodel->pSurfaces;
 
-        // find the surface
-        for (surf = 0; surf < skelmodel->numSurfaces; surf++) {
-            if (psurface == sf) {
-                bFound = qtrue;
+            // find the surface
+            for (surf = 0; surf < skelmodel->numSurfaces; surf++) {
+                if (psurface == sf) {
+                    bFound = qtrue;
+                    break;
+                }
+                psurface = psurface->pNext;
+            }
+
+            if (bFound) {
+#ifdef USE_RUST_CORE
+                // A TIKI may still have a live alias after another handle was freed.
+                // Cache its owner, without certifying a partial model for culling.
+                mohaa_render_model_surface((uintptr_t)tiki, (uintptr_t)sf, mesh, (uintptr_t)skelmodel,
+                                          nullptr, 0, -1);
+#endif
                 break;
             }
-            psurface = psurface->pNext;
-        }
-
-        if (bFound) {
-            break;
         }
     }
 
     assert(bFound);
+    if (!bFound) {
+        return;
+    }
 
     //
     // Process LOD
@@ -1056,7 +1088,6 @@ void RB_SkelMesh(skelSurfaceGame_t *sf)
             tess.indexes[baseIndex + i] = baseVertex + triangles[i];
         }
 
-        entityNumIndexes[backEnd.currentEntity - backEnd.refdef.entities] += indexes;
         tess.numIndexes += indexes;
     } else {
         assert(sf->numVerts < TIKI_MAX_VERTEXES);
@@ -1085,15 +1116,27 @@ void RB_SkelMesh(skelSurfaceGame_t *sf)
             tess.indexes[baseIndex + i + 2] = baseVertex + collapse[triangles[i + 2]];
         }
 
-        entityNumIndexes[backEnd.currentEntity - backEnd.refdef.entities] += indexes;
         tess.numIndexes += i;
     }
 
     //
     // just copy the vertexes
     //
-    bones  = &TIKI_Skel_Bones[backEnd.currentEntity->e.bonestart];
-    morphs = &skeletorMorphCache[backEnd.currentEntity->e.morphstart];
+#ifdef USE_RUST_CORE
+    switch (RB_RustSkin<1>(sf, render_count, baseVertex, tiki, skelmodel, mesh, scale)) {
+    case RB_RustSkinResult::Ok:
+        entityNumIndexes[backEnd.currentEntity - backEnd.refdef.entities] += tess.numIndexes - baseIndex;
+        return;
+    case RB_RustSkinResult::Invalid:
+        tess.numVertexes = baseVertex;
+        tess.numIndexes  = baseIndex;
+        return;
+    case RB_RustSkinResult::Unsupported:
+        break;
+    }
+#endif
+    bones  = frameBones.at(backEnd.currentEntity->e.bonestart);
+    morphs = backEnd.currentEntity->e.hasMorph ? frameMorphs.at(backEnd.currentEntity->e.morphstart) : nullptr;
 
     if (backEnd.currentEntity->e.hasMorph) {
         if (mesh > 0) {
@@ -1351,7 +1394,7 @@ void RB_SkelMesh(skelSurfaceGame_t *sf)
     //		(*col)[3] = 255;
     //	}
     //}
-    //tess.numVertexes += sf->numVerts;
+    entityNumIndexes[backEnd.currentEntity - backEnd.refdef.entities] += tess.numIndexes - baseIndex;
 }
 
 /*
@@ -1486,7 +1529,7 @@ void RB_StaticMesh(staticSurface_t *staticSurf)
 
     for (j = 0; j < render_count; j++) {
         Vector4Copy(surf->pStaticXyz[j], tess.xyz[baseVertex + j]);
-        Vector4Copy(surf->pStaticNormal[j], tess.normal[baseVertex + j]);
+        R_VaoPackNormal(tess.normal[baseVertex + j], surf->pStaticNormal[j]);
         tess.texCoords[baseVertex + j][0]   = surf->pStaticTexCoords[j][0][0];
         tess.texCoords[baseVertex + j][1]   = surf->pStaticTexCoords[j][0][1];
         tess.lightCoords[baseVertex + j][0] = surf->pStaticTexCoords[j][1][0];
