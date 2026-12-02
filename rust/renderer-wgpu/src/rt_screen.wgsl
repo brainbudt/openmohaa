@@ -39,7 +39,7 @@ struct Pixels {
 fn pixels(p: vec2<f32>) -> Pixels {
     let lo = vec2<i32>(screen.viewport.xy);
     let hi = lo + vec2<i32>(screen.viewport.zw) - 1;
-    let c = lo + vec2<i32>(p * vec2<f32>(screen.viewport.zw) / vec2<f32>(screen.size));
+    let c = clamp(lo + vec2<i32>(p * vec2<f32>(screen.viewport.zw) / vec2<f32>(screen.size)), lo, hi);
     let x = vec2<i32>(1,0);
     let y = vec2<i32>(0,1);
     return Pixels(c, max(lo,c-x), min(hi,c+x), max(lo,c-y), min(hi,c+y));
@@ -148,7 +148,8 @@ fn evaluate(p: vec2<f32>, g: Pixels, depth: f32, neighbors: vec4<f32>) -> Lighti
 }
 
 fn field_at(p: vec2<i32>) -> LightingFields {
-    let c = clamp(p, vec2<i32>(0), vec2<i32>(screen.size)-1);
+    let hi = max(min(vec2<i32>(screen.size), vec2<i32>(textureDimensions(field))) - 1, vec2<i32>(0));
+    let c = clamp(p, vec2<i32>(0), hi);
     return LightingFields(textureLoad(field,c,0), textureLoad(bounce,c,0));
 }
 fn bilateral(delta: f32, depth: f32) -> f32 {

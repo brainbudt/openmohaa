@@ -77,6 +77,9 @@ pub fn prop_casts(tri: &BvhTri) -> bool {
     (b * f - c * e).powi(2) + (c * d - a * f).powi(2) + (a * e - b * d).powi(2) >= 16.0 * 16.0
 }
 
+#[allow(dead_code)]
+pub const TRI_FLAG_DYNAMIC: u32 = 1 << 0;
+
 pub fn triangle(
     v0: [f32; 3],
     v1: [f32; 3],
@@ -93,6 +96,92 @@ pub fn triangle(
         ..BvhTri::default()
     };
     points(&tri).map(|_| tri)
+}
+
+#[allow(dead_code)]
+const BOX_FACES: [[usize; 4]; 6] = [
+    [0, 2, 3, 1], // -Z
+    [4, 5, 7, 6], // +Z
+    [0, 1, 5, 4], // -Y
+    [2, 6, 7, 3], // +Y
+    [0, 4, 6, 2], // -X
+    [1, 3, 7, 5], // +X
+];
+
+#[allow(dead_code)]
+fn append_corners_proxy(out: &mut Vec<BvhTri>, corners: [[f32; 3]; 8], color: [f32; 3]) -> usize {
+    let start = out.len();
+    out.reserve(12);
+    for [a, b, c, d] in BOX_FACES {
+        if let Some(t) = triangle(corners[a], corners[b], corners[c], color, TRI_FLAG_DYNAMIC) {
+            out.push(t);
+        }
+        if let Some(t) = triangle(corners[a], corners[c], corners[d], color, TRI_FLAG_DYNAMIC) {
+            out.push(t);
+        }
+    }
+    out.len() - start
+}
+
+/// Append an axis-aligned box (up to 12 triangles) as a lightweight shadow/reflection
+/// proxy for a dynamic entity. Returns the number of triangles appended.
+#[allow(dead_code)]
+pub fn append_box_proxy(
+    out: &mut Vec<BvhTri>,
+    mins: [f32; 3],
+    maxs: [f32; 3],
+    color: [f32; 3],
+) -> usize {
+    if !(0..3).all(|k| mins[k].is_finite() && maxs[k].is_finite() && mins[k] <= maxs[k])
+        || !color.iter().all(|v| v.is_finite())
+    {
+        return 0;
+    }
+    let corners: [[f32; 3]; 8] = array::from_fn(|bits| {
+        array::from_fn(|k| {
+            if (bits >> k) & 1 == 0 {
+                mins[k]
+            } else {
+                maxs[k]
+            }
+        })
+    });
+    append_corners_proxy(out, corners, color)
+}
+
+/// Append an oriented box (up to 12 triangles) transformed by `origin` and `axis`
+/// (`world = origin + x*axis[0] + y*axis[1] + z*axis[2]`, matching `refEntity_t`).
+#[allow(dead_code)]
+pub fn append_obb_proxy(
+    out: &mut Vec<BvhTri>,
+    origin: [f32; 3],
+    axis: [[f32; 3]; 3],
+    mins: [f32; 3],
+    maxs: [f32; 3],
+    color: [f32; 3],
+) -> usize {
+    if !(0..3).all(|k| mins[k].is_finite() && maxs[k].is_finite() && mins[k] <= maxs[k])
+        || !origin
+            .into_iter()
+            .chain(axis.into_iter().flatten())
+            .chain(color)
+            .all(f32::is_finite)
+    {
+        return 0;
+    }
+    let corners: [[f32; 3]; 8] = array::from_fn(|bits| {
+        let local: [f32; 3] = array::from_fn(|k| {
+            if (bits >> k) & 1 == 0 {
+                mins[k]
+            } else {
+                maxs[k]
+            }
+        });
+        array::from_fn(|k| {
+            origin[k] + local[0] * axis[0][k] + local[1] * axis[1][k] + local[2] * axis[2][k]
+        })
+    });
+    append_corners_proxy(out, corners, color)
 }
 
 #[derive(Clone, Copy)]
@@ -157,9 +246,16 @@ impl Bin {
 
 /// Pick the lowest-area partition that still fits both subtrees in the shader stack.
 fn split(prims: &mut [Primitive], centers: Bounds, depth: u32) -> usize {
-    let axis = (0..3)
-        .max_by(|&a, &b| centers.extent(a).total_cmp(&centers.extent(b)))
-        .unwrap();
+    let ex = centers.extent(0);
+    let ey = centers.extent(1);
+    let ez = centers.extent(2);
+    let axis = if ex >= ey && ex >= ez {
+        0
+    } else if ey >= ez {
+        1
+    } else {
+        2
+    };
     let middle = prims.len() / 2;
     if centers.hi[axis] == centers.lo[axis] {
         return middle;
@@ -217,7 +313,12 @@ fn split(prims: &mut [Primitive], centers: Bounds, depth: u32) -> usize {
     }
 }
 
-fn build_node(nodes: &mut Vec<BvhNode>, prims: &mut [Primitive], first: u32, depth: u32) {
+fn build_node(
+    nodes: &mut Vec<BvhNode>,
+    prims: &mut [Primitive],
+    first: u32,
+    depth: u32,
+) -> Option<()> {
     let mut bounds = Bounds::EMPTY;
     let mut centers = Bounds::EMPTY;
     for p in &*prims {
@@ -229,23 +330,26 @@ fn build_node(nodes: &mut Vec<BvhNode>, prims: &mut [Primitive], first: u32, dep
     }
     const EPS: f32 = 1e-3;
     let node = nodes.len();
+    let count = u32::try_from(prims.len()).ok()?;
     nodes.push(BvhNode {
         bmin: bounds
             .lo
             .map(|v| (v - EPS).min(v.next_down()).max(f32::MIN)),
         first_or_right: first,
         bmax: bounds.hi.map(|v| (v + EPS).max(v.next_up()).min(f32::MAX)),
-        count: prims.len() as u32,
+        count,
     });
     if prims.len() > LEAF_SIZE && depth < MAX_DEPTH {
         let pivot = split(prims, centers, depth);
+        let pivot_u32 = u32::try_from(pivot).ok()?;
+        let right_first = first.checked_add(pivot_u32)?;
         let (left, right) = prims.split_at_mut(pivot);
         nodes[node].count = 0;
-        build_node(nodes, left, first, depth + 1);
-        nodes[node].first_or_right =
-            u32::try_from(nodes.len()).expect("BVH node index exceeds u32");
-        build_node(nodes, right, first + pivot as u32, depth + 1);
+        build_node(nodes, left, first, depth + 1)?;
+        nodes[node].first_or_right = u32::try_from(nodes.len()).ok()?;
+        build_node(nodes, right, right_first, depth + 1)?;
     }
+    Some(())
 }
 
 pub struct Bvh {
@@ -256,45 +360,97 @@ pub struct Bvh {
 }
 
 impl Bvh {
-    pub fn build(tris: Vec<BvhTri>) -> Self {
-        let mut prims: Vec<_> = tris
-            .iter()
-            .enumerate()
-            .filter_map(|(source, tri)| {
-                let [a, b, c] = points(tri)?;
-                Some(Primitive {
-                    bounds: Bounds {
-                        lo: array::from_fn(|i| a[i].min(b[i]).min(c[i])),
-                        hi: array::from_fn(|i| a[i].max(b[i]).max(c[i])),
-                    },
-                    center: array::from_fn(|i| {
-                        ((f64::from(a[i]) + f64::from(b[i]) + f64::from(c[i])) / 3.) as f32
-                    }),
-                    source: u32::try_from(source).expect("BVH input index exceeds u32"),
-                })
-            })
-            .collect();
+    pub const MAX_TRIS: usize = MAX_LEAF_SIZE << MAX_DEPTH;
 
-        let real_tris = u32::try_from(prims.len()).expect("BVH triangle count exceeds u32");
-        // Even the triangle buffer alone would exceed the 128 MiB storage binding limit.
-        if real_tris == 0 || prims.len() > MAX_LEAF_SIZE << MAX_DEPTH {
-            if real_tris != 0 {
+    #[allow(dead_code)]
+    pub fn empty() -> Self {
+        Self {
+            nodes: vec![BvhNode::default()],
+            tris: vec![BvhTri::default()],
+            real_tris: 0,
+        }
+    }
+
+    pub fn build(tris: Vec<BvhTri>) -> Self {
+        Self::build_with_dynamic(&tris, &[])
+    }
+
+    /// Build a BVH combining static map triangles and per-frame dynamic caster triangles.
+    pub fn build_with_dynamic(static_tris: &[BvhTri], dynamic_tris: &[BvhTri]) -> Self {
+        let mut bvh = Self {
+            nodes: Vec::new(),
+            tris: Vec::new(),
+            real_tris: 0,
+        };
+        bvh.rebuild_with_dynamic(static_tris, dynamic_tris);
+        bvh
+    }
+
+    /// Rebuild this BVH in place from static + dynamic triangles, reusing allocations.
+    pub fn rebuild_with_dynamic(&mut self, static_tris: &[BvhTri], dynamic_tris: &[BvhTri]) {
+        self.nodes.clear();
+        self.tris.clear();
+        self.real_tris = 0;
+
+        let static_len = static_tris.len();
+        let mut prims = Vec::with_capacity(
+            static_len
+                .saturating_add(dynamic_tris.len())
+                .min(Self::MAX_TRIS),
+        );
+        let mut overflow = false;
+        for (source, tri) in static_tris.iter().chain(dynamic_tris.iter()).enumerate() {
+            let Some([a, b, c]) = points(tri) else {
+                continue;
+            };
+            let Ok(source) = u32::try_from(source) else {
+                overflow = true;
+                break;
+            };
+            // Even the triangle buffer alone would exceed the 128 MiB storage binding limit.
+            if prims.len() >= Self::MAX_TRIS {
+                overflow = true;
+                break;
+            }
+            prims.push(Primitive {
+                bounds: Bounds {
+                    lo: array::from_fn(|i| a[i].min(b[i]).min(c[i])),
+                    hi: array::from_fn(|i| a[i].max(b[i]).max(c[i])),
+                },
+                center: array::from_fn(|i| {
+                    ((f64::from(a[i]) + f64::from(b[i]) + f64::from(c[i])) / 3.) as f32
+                }),
+                source,
+            });
+        }
+
+        let real_tris = u32::try_from(prims.len()).ok();
+        if overflow || prims.is_empty() || real_tris.is_none() {
+            if overflow || (!prims.is_empty() && real_tris.is_none()) {
                 crate::log("wgpu rt: map exceeds BVH capacity\n");
             }
-            return Self {
-                nodes: vec![BvhNode::default()],
-                tris: vec![BvhTri::default()],
-                real_tris: 0,
-            };
+            self.nodes.push(BvhNode::default());
+            self.tris.push(BvhTri::default());
+            return;
         }
-        let mut nodes = Vec::new();
-        build_node(&mut nodes, &mut prims, 0, 0);
-        let tris: Vec<_> = prims.iter().map(|p| tris[p.source as usize]).collect();
-        Self {
-            nodes,
-            tris,
-            real_tris,
+        self.nodes.reserve(prims.len());
+        if build_node(&mut self.nodes, &mut prims, 0, 0).is_none() {
+            crate::log("wgpu rt: map exceeds BVH capacity\n");
+            self.nodes.clear();
+            self.nodes.push(BvhNode::default());
+            self.tris.push(BvhTri::default());
+            return;
         }
+        self.tris.reserve(prims.len());
+        self.tris.extend(prims.iter().map(|p| {
+            let idx = p.source as usize;
+            if idx < static_len {
+                static_tris[idx]
+            } else {
+                dynamic_tris[idx - static_len]
+            }
+        }));
+        self.real_tris = real_tris.unwrap_or(0);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -707,7 +863,7 @@ pub fn build_sky_environment(
             })
         })
         .unwrap_or((
-            toward_sun([0.45, 0.32, 0.83]).unwrap(),
+            toward_sun([0.45, 0.32, 0.83]).unwrap_or([0.0, 0.0, 1.0]),
             [0.82, 0.84, 0.88],
             0.22,
         ));
@@ -1276,5 +1432,72 @@ mod tests {
         assert_eq!(probe_pixel(&partial, [0., 0., -1.]), [255, 0, 0, 255]);
         assert_eq!(probe_pixel(&partial, [-1., 0., 0.]), rim);
         assert!(partial.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+    }
+
+    #[test]
+    fn dynamic_box_and_obb_proxies_cast_rays_and_rebuild_cleanly() {
+        let floor = vec![
+            tri([-50., -50., 0.], [50., -50., 0.], [50., 50., 0.]),
+            tri([-50., -50., 0.], [50., 50., 0.], [-50., 50., 0.]),
+        ];
+        let mut dyn_tris = Vec::new();
+        assert_eq!(
+            append_box_proxy(
+                &mut dyn_tris,
+                [-2., -2., 10.],
+                [2., 2., 14.],
+                [0.6, 0.4, 0.2]
+            ),
+            12
+        );
+        assert!(dyn_tris.iter().all(|t| t.flags == TRI_FLAG_DYNAMIC));
+        // Invalid/inverted/non-finite bounds append nothing.
+        assert_eq!(
+            append_box_proxy(&mut dyn_tris, [5., 0., 0.], [2., 1., 1.], [1.; 3]),
+            0
+        );
+        assert_eq!(
+            append_box_proxy(&mut dyn_tris, [f32::NAN, 0., 0.], [1., 1., 1.], [1.; 3]),
+            0
+        );
+
+        let mut bvh = Bvh::build_with_dynamic(&floor, &dyn_tris);
+        assert_eq!(bvh.real_tris, 14);
+        validate(&bvh);
+
+        let ray_up = Ray {
+            org: [0., 0., 1.],
+            dir: [0., 0., 1.],
+        };
+        assert_eq!(trace_closest(&bvh, ray_up), Some(9.0));
+
+        // Rebuild in place with a rotated OBB moved away from the origin.
+        dyn_tris.clear();
+        let angle = std::f32::consts::FRAC_PI_4;
+        let (s, c) = angle.sin_cos();
+        let axis = [[c, s, 0.], [-s, c, 0.], [0., 0., 1.]];
+        assert_eq!(
+            append_obb_proxy(
+                &mut dyn_tris,
+                [20., 0., 10.],
+                axis,
+                [-2., -2., -2.],
+                [2., 2., 2.],
+                [0.2, 0.5, 0.8]
+            ),
+            12
+        );
+        bvh.rebuild_with_dynamic(&floor, &dyn_tris);
+        assert_eq!(bvh.real_tris, 14);
+        validate(&bvh);
+        assert!(!trace_any(&bvh, ray_up));
+        let hit_obb = trace_closest(
+            &bvh,
+            Ray {
+                org: [20., 0., 1.],
+                dir: [0., 0., 1.],
+            },
+        );
+        assert!((hit_obb.unwrap() - 7.0).abs() < 1e-4);
     }
 }

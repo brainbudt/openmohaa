@@ -180,7 +180,28 @@ pub enum AlphaTest {
     LessFoliage2,
     AtLeastFoliage2,
 }
-#[derive(Clone, Copy, Debug)]
+/// Semantic polygon face culling mode (where front faces point along the
+/// outward geometric surface normal):
+/// - `Back` (default, GL1 `CT_FRONT_SIDED`, `cull front`/`frontsided`): cull back faces, show front side.
+/// - `Front` (GL1 `CT_BACK_SIDED`, `cull back`/`backsided`): cull front faces, show back side.
+/// - `None` (GL1 `CT_TWO_SIDED`, `cull none`/`twosided`/`disable`): disable culling, show both sides.
+///
+/// Note: Quake 3 / OpenMoHAA BSP front faces use clockwise winding in WebGPU screen space (`FrontFace::Cw`).
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CullMode {
+    #[default]
+    Back,
+    Front,
+    None,
+}
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TcGen {
+    #[default]
+    Base,
+    Lightmap,
+    Environment,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WaveShape {
     Sin,
     Triangle,
@@ -189,16 +210,37 @@ pub enum WaveShape {
     InverseSawtooth,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Wave {
-    shape: WaveShape,
-    base: f32,
-    amplitude: f32,
-    phase: f32,
-    frequency: f32,
+    pub shape: WaveShape,
+    pub base: f32,
+    pub amplitude: f32,
+    pub phase: f32,
+    pub frequency: f32,
 }
 impl Wave {
-    fn value(self, seconds: f64) -> f32 {
+    fn parse<'a>(args: &mut impl Iterator<Item = &'a str>) -> Option<Self> {
+        let shape = match args.next()?.to_ascii_lowercase().as_str() {
+            "sin" => WaveShape::Sin,
+            "triangle" => WaveShape::Triangle,
+            "square" => WaveShape::Square,
+            "sawtooth" => WaveShape::Sawtooth,
+            "inversesawtooth" => WaveShape::InverseSawtooth,
+            _ => return None,
+        };
+        let mut next = || args.next()?.parse::<f32>().ok().filter(|n| n.is_finite());
+        Some(Self {
+            shape,
+            base: next()?,
+            amplitude: next()?,
+            phase: next()?,
+            frequency: next()?,
+        })
+    }
+
+    /// Unclamped GL1 `EvalWaveForm` value, used by `tcMod stretch` and `deformVertexes`.
+    #[allow(dead_code)]
+    pub fn eval(self, seconds: f64) -> f32 {
         // GL1 indexes a 1024-entry function table, with both sine endpoints included.
         let cycles = f64::from(self.phase) + seconds * f64::from(self.frequency);
         let index = (cycles * 1024.).trunc().rem_euclid(1024.) as f32;
@@ -216,7 +258,12 @@ impl Wave {
             WaveShape::Sawtooth => phase,
             WaveShape::InverseSawtooth => 1. - phase,
         };
-        (self.base + self.amplitude * level).clamp(0., 1.)
+        self.base + self.amplitude * level
+    }
+
+    /// Clamped GL1 `EvalWaveFormClamped` value in `[0, 1]`, used by `rgbGen`/`alphaGen`.
+    pub fn value(self, seconds: f64) -> f32 {
+        self.eval(seconds).clamp(0., 1.)
     }
 }
 
@@ -250,24 +297,7 @@ impl<const N: usize> Generator<N> {
                 }
                 Some(Self::Constant(values))
             }
-            "wave" => {
-                let shape = match args.next()?.to_ascii_lowercase().as_str() {
-                    "sin" => WaveShape::Sin,
-                    "triangle" => WaveShape::Triangle,
-                    "square" => WaveShape::Square,
-                    "sawtooth" => WaveShape::Sawtooth,
-                    "inversesawtooth" => WaveShape::InverseSawtooth,
-                    _ => return None,
-                };
-                let mut next = || number(args.next()?);
-                Some(Self::Wave(Wave {
-                    shape,
-                    base: next()?,
-                    amplitude: next()?,
-                    phase: next()?,
-                    frequency: next()?,
-                }))
-            }
+            "wave" => Wave::parse(&mut args).map(Self::Wave),
             _ => None,
         }
     }
@@ -286,15 +316,42 @@ impl<const N: usize> Generator<N> {
         }
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TexMod {
     Scale([f32; 2]),
     Scroll([f32; 2]),
+    Rotate(f32),
+    Stretch(Wave),
+    Transform {
+        m00: f32,
+        m01: f32,
+        m10: f32,
+        m11: f32,
+        t0: f32,
+        t1: f32,
+    },
+    Offset([f32; 2]),
+    Turb {
+        base: f32,
+        amplitude: f32,
+        phase: f32,
+        frequency: f32,
+    },
+    EntityTranslate,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Deform {
+    AutoSprite,
+    AutoSprite2,
+    Wave { div: f32, wave: Wave },
+    Bulge { width: f32, height: f32, speed: f32 },
+    Move { dir: [f32; 3], wave: Wave },
 }
 #[derive(Default, Clone, Debug)]
 pub struct Stage {
     pub frames: Vec<String>,
     pub texmods: Vec<TexMod>,
+    pub tc_gen: TcGen,
     pub fps: f32,
     pub phase: f32,
     pub once: bool,
@@ -305,6 +362,20 @@ pub struct Stage {
     pub blend: Blend,
     pub test: AlphaTest,
 }
+fn compose_uv_matrix(cur: [[f32; 3]; 2], next: [[f32; 3]; 2]) -> [[f32; 3]; 2] {
+    [
+        [
+            next[0][0] * cur[0][0] + next[0][1] * cur[1][0],
+            next[0][0] * cur[0][1] + next[0][1] * cur[1][1],
+            next[0][0] * cur[0][2] + next[0][1] * cur[1][2] + next[0][2],
+        ],
+        [
+            next[1][0] * cur[0][0] + next[1][1] * cur[1][0],
+            next[1][0] * cur[0][1] + next[1][1] * cur[1][1],
+            next[1][0] * cur[0][2] + next[1][1] * cur[1][2] + next[1][2],
+        ],
+    ]
+}
 impl Stage {
     pub fn color(&self, [r, g, b, a]: [f32; 4], seconds: f64) -> [f32; 4] {
         let [r, g, b] = self.rgb_gen.evaluate([r, g, b], seconds);
@@ -312,24 +383,72 @@ impl Stage {
         // GL1 passes generated stage colors to GL as unsigned bytes.
         [r, g, b, a].map(|v| (v.clamp(0., 1.) * 255.).trunc() / 255.)
     }
-    pub fn uv_transform(&self, seconds: f32) -> [f32; 4] {
-        let mut t = [1., 1., 0., 0.];
+    /// 2x3 row-major affine UV transform matrix (`s' = m[0][0]*s + m[0][1]*t + m[0][2]`,
+    /// `t' = m[1][0]*s + m[1][1]*t + m[1][2]`), composing scale, scroll, offset, rotate,
+    /// stretch, and transform in declaration order to match GL1 `tr_shade_calc.c`.
+    pub fn uv_matrix(&self, seconds: f64) -> [[f32; 3]; 2] {
+        let mut m = [[1., 0., 0.], [0., 1., 0.]];
         for op in &self.texmods {
-            match op {
-                TexMod::Scale(scale) => {
-                    for i in 0..2 {
-                        t[i] *= scale[i];
-                        t[i + 2] *= scale[i];
-                    }
+            let next = match *op {
+                TexMod::Scale([sx, sy]) => [[sx, 0., 0.], [0., sy, 0.]],
+                TexMod::Scroll([vx, vy]) => {
+                    let ds = (seconds * f64::from(vx)).rem_euclid(1.) as f32;
+                    let dt = (seconds * f64::from(vy)).rem_euclid(1.) as f32;
+                    [[1., 0., ds], [0., 1., dt]]
                 }
-                TexMod::Scroll(speed) => {
-                    for i in 0..2 {
-                        t[i + 2] += (seconds * speed[i]).rem_euclid(1.);
-                    }
+                TexMod::Offset([ox, oy]) => [[1., 0., ox], [0., 1., oy]],
+                TexMod::Rotate(deg_per_sec) => {
+                    let rad = (-f64::from(deg_per_sec) * seconds)
+                        .rem_euclid(360.)
+                        .to_radians();
+                    let (s, c) = (rad.sin() as f32, rad.cos() as f32);
+                    [
+                        [c, -s, 0.5 - 0.5 * c + 0.5 * s],
+                        [s, c, 0.5 - 0.5 * s - 0.5 * c],
+                    ]
                 }
-            }
+                TexMod::Stretch(wave) => {
+                    let w = wave.eval(seconds);
+                    if !w.is_finite() || w.abs() <= 1e-6 {
+                        continue;
+                    }
+                    let p = 1. / w;
+                    let t = 0.5 - 0.5 * p;
+                    [[p, 0., t], [0., p, t]]
+                }
+                // GL1 RB_CalcTransformTexCoords:
+                //   s' = s * m00 + t * m10 + t0
+                //   t' = s * m01 + t * m11 + t1
+                TexMod::Transform {
+                    m00,
+                    m01,
+                    m10,
+                    m11,
+                    t0,
+                    t1,
+                } => [[m00, m10, t0], [m01, m11, t1]],
+                TexMod::Turb { .. } | TexMod::EntityTranslate => continue,
+            };
+            m = compose_uv_matrix(m, next);
         }
-        t
+        m
+    }
+    /// Returns `[amplitude, phase_rad, 0.0, 0.0]` for the stage's turbulent UV distortion, if any.
+    #[allow(dead_code)]
+    pub fn turb(&self, seconds: f64) -> Option<[f32; 4]> {
+        self.texmods.iter().rev().find_map(|op| match *op {
+            TexMod::Turb {
+                amplitude,
+                phase,
+                frequency,
+                ..
+            } => {
+                let cycles = (f64::from(phase) + seconds * f64::from(frequency)).rem_euclid(1.);
+                let phase_rad = (cycles * std::f64::consts::TAU) as f32;
+                Some([amplitude, phase_rad, 0., 0.])
+            }
+            _ => None,
+        })
     }
     pub fn frame(&self, seconds: f64, count: usize) -> usize {
         if count == 0 {
@@ -351,7 +470,7 @@ pub fn shader_key(name: &str) -> String {
         _ => path,
     }
 }
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum SpriteGen {
     #[default]
     Parallel,
@@ -359,13 +478,23 @@ pub enum SpriteGen {
     ParallelUpright,
     Oriented,
 }
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Material {
     pub sky: crate::sky::SkyShader,
     pub stages: Vec<Stage>,
     pub sprite_gen: SpriteGen,
     pub sprite_scale: f32,
     pub autosprite: bool,
+    #[allow(dead_code)]
+    pub cull: CullMode,
+    #[allow(dead_code)]
+    pub polygon_offset: bool,
+    #[allow(dead_code)]
+    pub no_mipmaps: bool,
+    #[allow(dead_code)]
+    pub no_picmip: bool,
+    #[allow(dead_code)]
+    pub deforms: Vec<Deform>,
 }
 impl Default for Material {
     fn default() -> Self {
@@ -375,6 +504,11 @@ impl Default for Material {
             sprite_gen: SpriteGen::Parallel,
             sprite_scale: 1.,
             autosprite: false,
+            cull: CullMode::Back,
+            polygon_offset: false,
+            no_mipmaps: false,
+            no_picmip: false,
+            deforms: Vec::new(),
         }
     }
 }
@@ -414,36 +548,109 @@ fn index_materials(files: &mut Materials, data: &[u8]) {
                 }
                 depth = depth.saturating_sub(1);
             }
-            _ if depth == 1
-                && word.eq_ignore_ascii_case("deformvertexes")
-                && words
-                    .get(i)
-                    .is_some_and(|mode| mode.eq_ignore_ascii_case("autosprite")) =>
-            {
-                material.autosprite = true;
-                i += 1;
-            }
-            _ if depth == 1 && word.eq_ignore_ascii_case("spritegen") => {
-                if let Some(mode) = words.get(i) {
-                    material.sprite_gen = match mode.to_ascii_lowercase().as_str() {
-                        "parallel" => SpriteGen::Parallel,
-                        "parallel_oriented" => SpriteGen::ParallelOriented,
-                        "parallel_upright" => SpriteGen::ParallelUpright,
-                        "oriented" => SpriteGen::Oriented,
-                        _ => material.sprite_gen,
-                    };
+            _ if depth == 1 => {
+                let arg = |j: usize| {
+                    words
+                        .get(j)
+                        .map(|v| v.as_str())
+                        .filter(|v| !matches!(*v, "{" | "}" | "\n"))
+                };
+                let number = |j: usize| arg(j)?.parse::<f32>().ok().filter(|v| v.is_finite());
+                match word.to_ascii_lowercase().as_str() {
+                    "cull" => {
+                        if let Some(mode) = arg(i) {
+                            material.cull = match mode.to_ascii_lowercase().as_str() {
+                                "none" | "twosided" | "disable" => CullMode::None,
+                                "back" | "backside" | "backsided" => CullMode::Front,
+                                "front" | "frontside" | "frontsided" => CullMode::Back,
+                                _ => material.cull,
+                            };
+                            material.sky.parse_directive(word, &words[i..]);
+                            i += 1;
+                        }
+                    }
+                    "polygonoffset" => material.polygon_offset = true,
+                    "nomipmaps" => material.no_mipmaps = true,
+                    "nopicmip" => material.no_picmip = true,
+                    "deformvertexes" => {
+                        if let Some(mode) = arg(i) {
+                            match mode.to_ascii_lowercase().as_str() {
+                                "autosprite" => {
+                                    material.autosprite = true;
+                                    material.deforms.push(Deform::AutoSprite);
+                                    i += 1;
+                                }
+                                "autosprite2" => {
+                                    material.deforms.push(Deform::AutoSprite2);
+                                    i += 1;
+                                }
+                                "wave" => {
+                                    let mut iter = (i + 2..).map_while(arg);
+                                    if let (Some(div), Some(wave)) =
+                                        (number(i + 1), Wave::parse(&mut iter))
+                                    {
+                                        material.deforms.push(Deform::Wave { div, wave });
+                                        i += 7;
+                                    } else {
+                                        i += 1;
+                                    }
+                                }
+                                "bulge" => {
+                                    if let (Some(width), Some(height), Some(speed)) =
+                                        (number(i + 1), number(i + 2), number(i + 3))
+                                    {
+                                        material.deforms.push(Deform::Bulge {
+                                            width,
+                                            height,
+                                            speed,
+                                        });
+                                        i += 4;
+                                    } else {
+                                        i += 1;
+                                    }
+                                }
+                                "move" => {
+                                    let mut iter = (i + 4..).map_while(arg);
+                                    if let (Some(x), Some(y), Some(z), Some(wave)) = (
+                                        number(i + 1),
+                                        number(i + 2),
+                                        number(i + 3),
+                                        Wave::parse(&mut iter),
+                                    ) {
+                                        material.deforms.push(Deform::Move {
+                                            dir: [x, y, z],
+                                            wave,
+                                        });
+                                        i += 9;
+                                    } else {
+                                        i += 1;
+                                    }
+                                }
+                                _ => i += 1,
+                            }
+                        }
+                    }
+                    "spritegen" => {
+                        if let Some(mode) = arg(i) {
+                            material.sprite_gen = match mode.to_ascii_lowercase().as_str() {
+                                "parallel" => SpriteGen::Parallel,
+                                "parallel_oriented" => SpriteGen::ParallelOriented,
+                                "parallel_upright" => SpriteGen::ParallelUpright,
+                                "oriented" => SpriteGen::Oriented,
+                                _ => material.sprite_gen,
+                            };
+                            i += 1;
+                        }
+                    }
+                    "spritescale" => {
+                        if let Some(scale) = number(i) {
+                            material.sprite_scale = scale;
+                            i += 1;
+                        }
+                    }
+                    _ => i += material.sky.parse_directive(word, &words[i..]),
                 }
             }
-            _ if depth == 1 && word.eq_ignore_ascii_case("spritescale") => {
-                if let Some(scale) = words
-                    .get(i)
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .filter(|s| s.is_finite())
-                {
-                    material.sprite_scale = scale;
-                }
-            }
-            _ if depth == 1 => i += material.sky.parse_directive(word, &words[i..]),
             _ if depth == 2 => {
                 let arg = |j: usize| {
                     words
@@ -452,6 +659,19 @@ fn index_materials(files: &mut Materials, data: &[u8]) {
                         .filter(|v| !matches!(*v, "{" | "}" | "\n"))
                 };
                 match word.to_ascii_lowercase().as_str() {
+                    "nomipmaps" => material.no_mipmaps = true,
+                    "nopicmip" => material.no_picmip = true,
+                    "tcgen" | "texgen" => {
+                        if let Some(mode) = arg(i) {
+                            stage.tc_gen = match mode.to_ascii_lowercase().as_str() {
+                                "environment" | "environmentmodel" => TcGen::Environment,
+                                "lightmap" => TcGen::Lightmap,
+                                "texture" | "base" => TcGen::Base,
+                                _ => stage.tc_gen,
+                            };
+                            i += 1;
+                        }
+                    }
                     "map" | "clampmap" => {
                         if let Some(path) = arg(i) {
                             if path.eq_ignore_ascii_case("$lightmap") {
@@ -482,13 +702,104 @@ fn index_materials(files: &mut Materials, data: &[u8]) {
                         }
                     }
                     "tcmod" => {
-                        let number = |i| arg(i)?.parse::<f32>().ok().filter(|v| v.is_finite());
-                        if let (Some(op), Some(x), Some(y)) = (arg(i), number(i + 1), number(i + 2))
-                        {
+                        let number = |j| arg(j)?.parse::<f32>().ok().filter(|v| v.is_finite());
+                        if let Some(op) = arg(i) {
                             match op.to_ascii_lowercase().as_str() {
-                                "scroll" => stage.texmods.push(TexMod::Scroll([x, y])),
-                                "scale" => stage.texmods.push(TexMod::Scale([x, y])),
-                                _ => {}
+                                "scroll" => {
+                                    if let (Some(x), Some(y)) = (number(i + 1), number(i + 2)) {
+                                        stage.texmods.push(TexMod::Scroll([x, y]));
+                                        i += 3;
+                                    } else {
+                                        i += 1;
+                                    }
+                                }
+                                "scale" => {
+                                    if let (Some(x), Some(y)) = (number(i + 1), number(i + 2)) {
+                                        stage.texmods.push(TexMod::Scale([x, y]));
+                                        i += 3;
+                                    } else {
+                                        i += 1;
+                                    }
+                                }
+                                "offset" => {
+                                    if let (Some(x), Some(y)) = (number(i + 1), number(i + 2)) {
+                                        stage.texmods.push(TexMod::Offset([x, y]));
+                                        i += 3;
+                                    } else {
+                                        i += 1;
+                                    }
+                                }
+                                "rotate" => {
+                                    if let Some(deg) = number(i + 1) {
+                                        stage.texmods.push(TexMod::Rotate(deg));
+                                        i += 2;
+                                    } else {
+                                        i += 1;
+                                    }
+                                }
+                                "stretch" => {
+                                    let mut iter = (i + 1..).map_while(arg);
+                                    if let Some(wave) = Wave::parse(&mut iter) {
+                                        stage.texmods.push(TexMod::Stretch(wave));
+                                        i += 6;
+                                    } else {
+                                        i += 1;
+                                    }
+                                }
+                                "transform" => {
+                                    if let (
+                                        Some(m00),
+                                        Some(m01),
+                                        Some(m10),
+                                        Some(m11),
+                                        Some(t0),
+                                        Some(t1),
+                                    ) = (
+                                        number(i + 1),
+                                        number(i + 2),
+                                        number(i + 3),
+                                        number(i + 4),
+                                        number(i + 5),
+                                        number(i + 6),
+                                    ) {
+                                        stage.texmods.push(TexMod::Transform {
+                                            m00,
+                                            m01,
+                                            m10,
+                                            m11,
+                                            t0,
+                                            t1,
+                                        });
+                                        i += 7;
+                                    } else {
+                                        i += 1;
+                                    }
+                                }
+                                "turb" => {
+                                    if let (
+                                        Some(base),
+                                        Some(amplitude),
+                                        Some(phase),
+                                        Some(frequency),
+                                    ) =
+                                        (number(i + 1), number(i + 2), number(i + 3), number(i + 4))
+                                    {
+                                        stage.texmods.push(TexMod::Turb {
+                                            base,
+                                            amplitude,
+                                            phase,
+                                            frequency,
+                                        });
+                                        i += 5;
+                                    } else {
+                                        i += 1;
+                                    }
+                                }
+                                "entitytranslate" => {
+                                    stage.texmods.push(TexMod::EntityTranslate);
+                                    i += 1;
+                                }
+                                _ => i += 1,
                             }
                         }
                     }
@@ -1012,5 +1323,211 @@ mod material_tests {
         assert!(stages[1].clamp);
         assert_eq!(stages[1].blend, Blend::ADD);
         assert_eq!(stages[1].test, AlphaTest::AtLeastHalf);
+    }
+
+    fn apply_uv(m: [[f32; 3]; 2], [s, t]: [f32; 2]) -> [f32; 2] {
+        [
+            m[0][0] * s + m[0][1] * t + m[0][2],
+            m[1][0] * s + m[1][1] * t + m[1][2],
+        ]
+    }
+
+    fn assert_close2(actual: [f32; 2], expected: [f32; 2], eps: f32) {
+        assert!(
+            (actual[0] - expected[0]).abs() <= eps && (actual[1] - expected[1]).abs() <= eps,
+            "expected {expected:?}, got {actual:?}"
+        );
+    }
+
+    #[test]
+    fn cull_polygon_offset_and_mip_directives_parse() {
+        let mut m = Materials::new();
+        index_materials(
+            &mut m,
+            b"default_mat { { map a } }
+              none_mat { cull none polygonOffset nomipmaps nopicmip { map a } }
+              two_mat { cull twosided { map a } }
+              dis_mat { cull disable { map a } }
+              back_mat { cull back { map a } }
+              backsided_mat { cull backsided { map a } }
+              front_mat { cull none cull frontsided { map a } }
+              stage_mip_mat { { map a nomipmaps nopicmip } }",
+        );
+        assert_eq!(m["default_mat"].cull, CullMode::Back);
+        assert!(!m["default_mat"].polygon_offset);
+        assert!(!m["default_mat"].no_mipmaps);
+        assert!(!m["default_mat"].no_picmip);
+
+        assert_eq!(m["none_mat"].cull, CullMode::None);
+        assert_eq!(m["none_mat"].sky.cull, crate::sky::Cull::TwoSided);
+        assert!(m["none_mat"].polygon_offset);
+        assert!(m["none_mat"].no_mipmaps);
+        assert!(m["none_mat"].no_picmip);
+
+        assert_eq!(m["two_mat"].cull, CullMode::None);
+        assert_eq!(m["dis_mat"].cull, CullMode::None);
+        assert_eq!(m["back_mat"].cull, CullMode::Front);
+        assert_eq!(m["back_mat"].sky.cull, crate::sky::Cull::Back);
+        assert_eq!(m["backsided_mat"].cull, CullMode::Front);
+        assert_eq!(m["front_mat"].cull, CullMode::Back);
+
+        assert!(m["stage_mip_mat"].no_mipmaps);
+        assert!(m["stage_mip_mat"].no_picmip);
+    }
+
+    #[test]
+    fn tcgen_and_deform_vertexes_directives_parse() {
+        let mut m = Materials::new();
+        index_materials(
+            &mut m,
+            b"fx/banner {
+                deformVertexes autoSprite
+                deformVertexes autoSprite2
+                deformVertexes wave 100 sin 0 5 0.25 0.5
+                deformVertexes bulge 3 4 2
+                deformVertexes move 1 -2 3 triangle 0.5 1.5 0 2
+                { map a tcGen environment }
+                { map b texGen lightmap }
+                { map c tcGen base }
+                { map d tcGen texture }
+            }",
+        );
+        let mat = &m["fx/banner"];
+        assert!(mat.autosprite);
+        assert_eq!(
+            mat.deforms,
+            vec![
+                Deform::AutoSprite,
+                Deform::AutoSprite2,
+                Deform::Wave {
+                    div: 100.,
+                    wave: Wave {
+                        shape: WaveShape::Sin,
+                        base: 0.,
+                        amplitude: 5.,
+                        phase: 0.25,
+                        frequency: 0.5,
+                    },
+                },
+                Deform::Bulge {
+                    width: 3.,
+                    height: 4.,
+                    speed: 2.,
+                },
+                Deform::Move {
+                    dir: [1., -2., 3.],
+                    wave: Wave {
+                        shape: WaveShape::Triangle,
+                        base: 0.5,
+                        amplitude: 1.5,
+                        phase: 0.,
+                        frequency: 2.,
+                    },
+                },
+            ]
+        );
+        assert_eq!(mat.stages[0].tc_gen, TcGen::Environment);
+        assert_eq!(mat.stages[1].tc_gen, TcGen::Lightmap);
+        assert_eq!(mat.stages[2].tc_gen, TcGen::Base);
+        assert_eq!(mat.stages[3].tc_gen, TcGen::Base);
+    }
+
+    #[test]
+    fn texmods_parse_and_uv_matrix_matches_gl1() {
+        let mut m = Materials::new();
+        index_materials(
+            &mut m,
+            b"fx/texmods {
+                {
+                    map a
+                    tcMod scale 2 3
+                    tcMod offset 0.25 -0.5
+                    tcMod scroll 0.5 0.25
+                    tcMod entityTranslate
+                }
+                {
+                    map b
+                    tcMod rotate 90
+                }
+                {
+                    map c
+                    tcMod stretch sin 1.5 0.5 0 1
+                }
+                {
+                    map d
+                    tcMod transform 1 2 3 4 5 6
+                }
+                {
+                    map e
+                    tcMod turb 0 0.15 0.25 0.5
+                }
+                {
+                    map f
+                    tcMod stretch square 0 0 0 1
+                }
+            }",
+        );
+        let stages = &m["fx/texmods"].stages;
+        assert_eq!(
+            stages[0].texmods,
+            vec![
+                TexMod::Scale([2., 3.]),
+                TexMod::Offset([0.25, -0.5]),
+                TexMod::Scroll([0.5, 0.25]),
+                TexMod::EntityTranslate,
+            ]
+        );
+        let mat0 = stages[0].uv_matrix(1.0);
+        // s' = 2*s + 0.25 + 0.5, t' = 3*t - 0.5 + 0.25
+        assert_close2(apply_uv(mat0, [0.5, 0.5]), [1.75, 1.25], 1e-5);
+        assert_close2([mat0[0][0], mat0[1][1]], [2., 3.], 1e-5);
+        assert_close2([mat0[0][2], mat0[1][2]], [0.75, -0.25], 1e-5);
+
+        // Rotate 90 deg/s at t=1.0: GL1 rotates UV coords by -90 deg around (0.5, 0.5).
+        let rot = stages[1].uv_matrix(1.0);
+        assert_close2(apply_uv(rot, [0.5, 0.5]), [0.5, 0.5], 1e-5);
+        assert_close2(apply_uv(rot, [1.0, 0.5]), [0.5, 0.0], 1e-5);
+        assert_close2(apply_uv(rot, [0.5, 0.0]), [0.0, 0.5], 1e-5);
+
+        // Stretch sin(base=1.5, amp=0.5, phase=0, freq=1) at t=0.25 -> wave ~= 2.0 -> scale 0.5 around (0.5, 0.5).
+        let stretch = stages[2].uv_matrix(0.25);
+        assert_close2(apply_uv(stretch, [0.5, 0.5]), [0.5, 0.5], 1e-4);
+        assert_close2(apply_uv(stretch, [1.0, 1.0]), [0.75, 0.75], 1e-3);
+
+        // Transform m00=1 m01=2 m10=3 m11=4 t0=5 t1=6:
+        // GL1: s' = s*1 + t*3 + 5, t' = s*2 + t*4 + 6.
+        let xform = stages[3].uv_matrix(0.0);
+        assert_close2(apply_uv(xform, [2., 3.]), [16., 22.], 1e-5);
+
+        // Turb returns [amplitude, phase_rad, 0, 0] with phase wrapped to [0, TAU).
+        assert_eq!(stages[0].turb(0.0), None);
+        let turb0 = stages[4].turb(0.0).unwrap();
+        assert!((turb0[0] - 0.15).abs() <= 1e-6);
+        assert!((turb0[1] - std::f32::consts::FRAC_PI_2).abs() <= 1e-5);
+        assert_eq!([turb0[2], turb0[3]], [0., 0.]);
+        let turb_later = stages[4].turb(100.5).unwrap();
+        // cycles = (0.25 + 50.25) mod 1 = 0.5 -> PI
+        assert!((turb_later[1] - std::f32::consts::PI).abs() <= 1e-5);
+
+        // Zero-valued stretch wave must not produce NaN/inf.
+        let safe = stages[5].uv_matrix(0.0);
+        assert!(safe.iter().flatten().all(|v| v.is_finite()));
+        assert_close2(apply_uv(safe, [0.25, 0.75]), [0.25, 0.75], 1e-5);
+    }
+
+    #[test]
+    fn texmod_composition_preserves_declaration_order() {
+        // Rotate 90 deg around (0.5, 0.5), then scale by (2, 1), then offset by (0.1, 0.2).
+        let stage = Stage {
+            texmods: vec![
+                TexMod::Rotate(90.),
+                TexMod::Scale([2., 1.]),
+                TexMod::Offset([0.1, 0.2]),
+            ],
+            ..Default::default()
+        };
+        // Input (1.0, 0.5) -> rotate(-90) -> (0.5, 0.0) -> scale(2, 1) -> (1.0, 0.0) -> offset -> (1.1, 0.2).
+        let m = stage.uv_matrix(1.0);
+        assert_close2(apply_uv(m, [1.0, 0.5]), [1.1, 0.2], 1e-5);
     }
 }

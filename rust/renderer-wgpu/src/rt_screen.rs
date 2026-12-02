@@ -12,12 +12,32 @@ pub struct Settings {
     fog: [f32; 2],
 }
 
-fn field_size([w, h]: [u32; 2]) -> [u32; 2] {
-    [(w / 2).clamp(1, 320), (h / 2).clamp(1, 180)]
+pub const BASE_CAP: [u32; 2] = [320, 180];
+pub const MIN_SCALE: f32 = 0.5;
+pub const MAX_SCALE: f32 = 4.0;
+
+pub fn clamp_scale(scale: f32) -> f32 {
+    if scale.is_finite() {
+        scale.clamp(MIN_SCALE, MAX_SCALE)
+    } else {
+        1.0
+    }
+}
+
+pub fn field_size_scaled([w, h]: [u32; 2], scale: f32) -> [u32; 2] {
+    let s = clamp_scale(scale);
+    let cap_w = ((BASE_CAP[0] as f32 * s).round() as u32).max(1);
+    let cap_h = ((BASE_CAP[1] as f32 * s).round() as u32).max(1);
+    [(w / 2).clamp(1, cap_w), (h / 2).clamp(1, cap_h)]
 }
 
 impl Settings {
-    pub fn new(matrix: Matrix, viewport: [u32; 4], fog: [f32; 2]) -> Option<Self> {
+    pub fn new_scaled(
+        matrix: Matrix,
+        viewport: [u32; 4],
+        fog: [f32; 2],
+        scale: f32,
+    ) -> Option<Self> {
         // Eliminate in f64 so translations far from the map origin retain precision.
         let mut a: [[f64; 8]; 4] = std::array::from_fn(|r| {
             std::array::from_fn(|c| {
@@ -52,13 +72,19 @@ impl Settings {
         Some(Self {
             inv_view_proj,
             viewport,
-            size: field_size([viewport[2], viewport[3]]),
+            size: field_size_scaled([viewport[2], viewport[3]], scale),
             fog,
         })
+    }
+
+    #[cfg(test)]
+    pub fn size(&self) -> [u32; 2] {
+        self.size
     }
 }
 
 struct Fields {
+    size: [u32; 2],
     views: [[w::TextureView; 2]; 2],
     inputs: [w::BindGroup; 2],
     local: w::TextureView,
@@ -73,6 +99,7 @@ pub struct ScreenRt {
     composite: w::RenderPipeline,
     composite_msaa: Option<w::RenderPipeline>,
     fields: Option<Fields>,
+    active_size: [u32; 2],
 }
 
 impl ScreenRt {
@@ -210,12 +237,18 @@ impl ScreenRt {
             composite: pipeline(compose, true, 1),
             composite_msaa: (samples > 1).then(|| pipeline(compose, true, samples)),
             fields: None,
+            active_size: [1, 1],
         }
     }
     pub fn invalidate_depth(&mut self) {
         self.fields = None;
     }
-    pub fn prepare(
+    #[cfg(test)]
+    pub fn field_size(&self) -> Option<[u32; 2]> {
+        self.fields.as_ref().map(|f| f.size)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_scaled(
         &mut self,
         d: &w::Device,
         q: &w::Queue,
@@ -223,10 +256,36 @@ impl ScreenRt {
         [local, visibility]: [&w::TextureView; 2],
         settings: &Settings,
         drawable: [u32; 2],
+        scale: f32,
     ) {
-        q.write_buffer(&self.uniform, 0, bytemuck::bytes_of(settings));
-        let size = field_size(drawable);
-        if self.fields.as_ref().is_some_and(|f| f.local == *local) {
+        let cap = field_size_scaled(drawable, scale);
+        let alloc = [cap[0].max(settings.size[0]), cap[1].max(settings.size[1])];
+        self.prepare_with_size(d, q, depth, [local, visibility], settings, alloc);
+    }
+    fn prepare_with_size(
+        &mut self,
+        d: &w::Device,
+        q: &w::Queue,
+        depth: &w::TextureView,
+        [local, visibility]: [&w::TextureView; 2],
+        settings: &Settings,
+        alloc: [u32; 2],
+    ) {
+        let max_dim = d.limits().max_texture_dimension_2d.max(1);
+        let size = [alloc[0].clamp(1, max_dim), alloc[1].clamp(1, max_dim)];
+        let active = [
+            settings.size[0].clamp(1, size[0]),
+            settings.size[1].clamp(1, size[1]),
+        ];
+        let mut uploaded = *settings;
+        uploaded.size = active;
+        q.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uploaded));
+        self.active_size = active;
+        if self
+            .fields
+            .as_ref()
+            .is_some_and(|f| f.local == *local && f.size == size)
+        {
             return;
         }
         let views = std::array::from_fn(|_| {
@@ -281,6 +340,7 @@ impl ScreenRt {
             })
         });
         self.fields = Some(Fields {
+            size,
             views,
             inputs,
             local: local.clone(),
@@ -294,10 +354,18 @@ impl ScreenRt {
         viewport: [u32; 4],
         keep_color: bool,
     ) {
-        let fields = self.fields.as_ref().unwrap();
-        let [w, h] = field_size([viewport[2], viewport[3]]);
+        let Some(fields) = self.fields.as_ref() else {
+            return;
+        };
+        let [w, h] = [
+            self.active_size[0].min(fields.size[0]),
+            self.active_size[1].min(fields.size[1]),
+        ];
         let (output, composite) = match (target.1, keep_color) {
-            (Some(_), true) => (target.0, self.composite_msaa.as_ref().unwrap()),
+            (Some(_), true) => (
+                target.0,
+                self.composite_msaa.as_ref().unwrap_or(&self.composite),
+            ),
             (Some(frame), false) => (frame, &self.composite),
             (None, _) => (target.0, &self.composite),
         };
@@ -376,7 +444,7 @@ mod tests {
         rd.viewaxis = [[0., 1., 0.], [-1., 0., 0.], [0., 0., 1.]];
         let vp = [104, 37, 2560, 1440];
         let m = crate::world::Camera::new(&rd, 4.).unwrap().matrix;
-        let s = Settings::new(m, vp, [0.; 2]).unwrap();
+        let s = Settings::new_scaled(m, vp, [0.; 2], 1.0).unwrap();
         assert_eq!(size_of::<Settings>(), 96);
         assert_eq!(s.size, [320, 180]);
         let mul = |m: Matrix, v: [f32; 4]| -> [f32; 4] {
@@ -400,6 +468,225 @@ mod tests {
                 assert!((h[k] / h[3] - point[k]).abs() < 0.05);
             }
         }
-        assert!(Settings::new([[0.; 4]; 4], vp, [0.; 2]).is_none());
+        assert!(Settings::new_scaled([[0.; 4]; 4], vp, [0.; 2], 1.0).is_none());
+    }
+
+    #[test]
+    fn scaled_settings_clamp_range_and_respect_half_drawable_cap() {
+        let mut rd: crate::abi::refdef_t = unsafe { std::mem::zeroed() };
+        rd.width = 1280;
+        rd.height = 720;
+        rd.fov_x = 90.;
+        rd.fov_y = 60.;
+        rd.viewaxis = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        let m = crate::world::Camera::new(&rd, 4.).unwrap().matrix;
+        let vp_4k = [0, 0, 3840, 2160];
+        assert_eq!(
+            Settings::new_scaled(m, vp_4k, [0.; 2], 1.0).unwrap().size(),
+            [320, 180]
+        );
+        assert_eq!(
+            Settings::new_scaled(m, vp_4k, [0.; 2], 0.5).unwrap().size(),
+            [160, 90]
+        );
+        assert_eq!(
+            Settings::new_scaled(m, vp_4k, [0.; 2], 2.0).unwrap().size(),
+            [640, 360]
+        );
+        assert_eq!(
+            Settings::new_scaled(m, vp_4k, [0.; 2], 4.0).unwrap().size(),
+            [1280, 720]
+        );
+        // Scale clamps to [0.5, 4.0], and NaN/Inf fall back to 1.0.
+        assert_eq!(
+            Settings::new_scaled(m, vp_4k, [0.; 2], 0.1).unwrap().size(),
+            [160, 90]
+        );
+        assert_eq!(
+            Settings::new_scaled(m, vp_4k, [0.; 2], 8.0).unwrap().size(),
+            [1280, 720]
+        );
+        assert_eq!(
+            Settings::new_scaled(m, vp_4k, [0.; 2], f32::NAN)
+                .unwrap()
+                .size(),
+            [320, 180]
+        );
+        // Small viewport stays clamped to drawable / 2 even at high scale.
+        let vp_small = [0, 0, 800, 600];
+        assert_eq!(
+            Settings::new_scaled(m, vp_small, [0.; 2], 4.0)
+                .unwrap()
+                .size(),
+            [400, 300]
+        );
+    }
+
+    #[test]
+    fn gpu_prepare_scaled_reallocates_when_scale_changes() {
+        let instance = w::Instance::new(&w::InstanceDescriptor {
+            backends: crate::platform::BACKEND,
+            ..Default::default()
+        });
+        let Some(adapter) = pollster::block_on(instance.request_adapter(&Default::default()))
+        else {
+            assert_ne!(
+                std::env::var("MOHAA_TEST_METAL").as_deref(),
+                Ok("1"),
+                "Metal adapter required"
+            );
+            return;
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&Default::default(), None)).unwrap();
+        let picture = crate::world_gpu::picture_layout(&device);
+        let pipelines =
+            crate::world_gpu::Pipelines::new(&device, &queue, crate::post::FORMAT, &picture, 1);
+        let mut screen = ScreenRt::new(&device, &pipelines.rt_layout, crate::post::FORMAT, 1);
+
+        let depth = device
+            .create_texture(&w::TextureDescriptor {
+                label: Some("rt test depth"),
+                size: w::Extent3d {
+                    width: 1920,
+                    height: 1080,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: w::TextureDimension::D2,
+                format: w::TextureFormat::Depth32Float,
+                usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let stub = device
+            .create_texture(&w::TextureDescriptor {
+                label: Some("rt test stub"),
+                size: w::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: w::TextureDimension::D2,
+                format: w::TextureFormat::Rgba32Float,
+                usage: w::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+
+        let color = device
+            .create_texture(&w::TextureDescriptor {
+                label: Some("rt test color"),
+                size: w::Extent3d {
+                    width: 1920,
+                    height: 1080,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: w::TextureDimension::D2,
+                format: crate::post::FORMAT,
+                usage: w::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let empty_bvh = crate::rt_bvh::Bvh::empty();
+        let nodes_buf = device.create_buffer(&w::BufferDescriptor {
+            label: Some("rt test nodes"),
+            size: size_of::<crate::rt_bvh::BvhNode>() as u64,
+            usage: w::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let tris_buf = device.create_buffer(&w::BufferDescriptor {
+            label: Some("rt test tris"),
+            size: size_of::<crate::rt_bvh::BvhTri>() as u64,
+            usage: w::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let uniform_buf = device.create_buffer(&w::BufferDescriptor {
+            label: Some("rt test uniform"),
+            size: size_of::<crate::rt_bvh::RtUniform>() as u64,
+            usage: w::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        });
+        let sky_view = device
+            .create_texture(&w::TextureDescriptor {
+                label: Some("rt test sky"),
+                size: w::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: w::TextureDimension::D2,
+                format: w::TextureFormat::Rgba8Unorm,
+                usage: w::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let sky_sampler = device.create_sampler(&Default::default());
+        let rt_group = device.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("rt test group"),
+            layout: &pipelines.rt_layout,
+            entries: &[
+                w::BindGroupEntry {
+                    binding: 0,
+                    resource: nodes_buf.as_entire_binding(),
+                },
+                w::BindGroupEntry {
+                    binding: 1,
+                    resource: tris_buf.as_entire_binding(),
+                },
+                w::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                w::BindGroupEntry {
+                    binding: 3,
+                    resource: w::BindingResource::TextureView(&sky_view),
+                },
+                w::BindGroupEntry {
+                    binding: 4,
+                    resource: w::BindingResource::Sampler(&sky_sampler),
+                },
+            ],
+        });
+        let _ = empty_bvh;
+
+        let mut rd: crate::abi::refdef_t = unsafe { std::mem::zeroed() };
+        rd.width = 1920;
+        rd.height = 1080;
+        rd.fov_x = 90.;
+        rd.fov_y = 60.;
+        rd.viewaxis = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        let m = crate::world::Camera::new(&rd, 4.).unwrap().matrix;
+        let drawable = [1920, 1080];
+        let vp = [0, 0, 1920, 1080];
+
+        let run = |screen: &ScreenRt| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            screen.encode(&mut encoder, &rt_group, (&color, None), vp, false);
+            queue.submit([encoder.finish()]);
+            device.poll(w::Maintain::Wait);
+        };
+
+        let s1 = Settings::new_scaled(m, vp, [0.; 2], 1.0).unwrap();
+        screen.prepare_scaled(&device, &queue, &depth, [&stub, &stub], &s1, drawable, 1.0);
+        assert_eq!(screen.field_size(), Some([320, 180]));
+        run(&screen);
+
+        let s2 = Settings::new_scaled(m, vp, [0.; 2], 2.0).unwrap();
+        screen.prepare_scaled(&device, &queue, &depth, [&stub, &stub], &s2, drawable, 2.0);
+        assert_eq!(screen.field_size(), Some([640, 360]));
+        run(&screen);
+
+        let s3 = Settings::new_scaled(m, vp, [0.; 2], 0.5).unwrap();
+        screen.prepare_scaled(&device, &queue, &depth, [&stub, &stub], &s3, drawable, 0.5);
+        assert_eq!(screen.field_size(), Some([160, 90]));
+        run(&screen);
     }
 }

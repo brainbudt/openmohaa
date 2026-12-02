@@ -78,7 +78,11 @@ void renderer_sizes(SDL_Window *w, int *lw, int *lh, int *dw, int *dh) {
 #ifdef __APPLE__
     SDL_Metal_GetDrawableSize(w, dw, dh);
 #elif defined(_WIN32)
+#if SDL_VERSION_ATLEAST(2, 26, 0)
+    SDL_GetWindowSizeInPixels(w, dw, dh);
+#else
     *dw = *lw; *dh = *lh;
+#endif
 #else
     SDL_Vulkan_GetDrawableSize(w, dw, dh);
 #endif

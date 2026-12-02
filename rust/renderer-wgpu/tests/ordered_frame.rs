@@ -347,13 +347,18 @@ fn push_shadow_scene(ui: &mut renderer::Ui, enabled: bool) {
         draws.push(Draw {
             layer,
             indices: start..start + 6,
-            dynamic: false,
+            source: world_gpu::DrawSource::World,
+            instance_range: None,
+            cull: assets::CullMode::None,
+            polygon_offset: false,
             diffuse: white.clone(),
             lightmap: white.clone(),
             blend: assets::Blend::OPAQUE,
             alpha: assets::AlphaTest::None,
             rt_mat: [0.; 4],
-            uv_transform: [1., 1., 0., 0.],
+            uv_row0: world_gpu::DrawInstance::IDENTITY_UV_ROW0,
+            uv_row1: world_gpu::DrawInstance::IDENTITY_UV_ROW1,
+            tc_gen: assets::TcGen::Base,
         });
     }
     let blocker =
@@ -370,7 +375,13 @@ fn push_shadow_scene(ui: &mut renderer::Ui, enabled: bool) {
     let scene = Scene {
         world: Mesh::new(d, &vs, &(0..12).collect::<Vec<_>>()),
         dynamic: None,
+        dynamic_vertices: Vec::new(),
+        dynamic_indices: Vec::new(),
         draws,
+        instances: Vec::new(),
+        bones: Vec::new(),
+        entity_lights: Vec::new(),
+        prop_colors: None,
         portal_background: false,
         clear_stencil: true,
         viewport: [width / 4, 0, width / 2, height],
@@ -387,6 +398,8 @@ fn push_shadow_scene(ui: &mut renderer::Ui, enabled: bool) {
             params: [0.75, 0., 0., 0.],
             ..Default::default()
         },
+        rt_scale: 1.0,
+        camera_pos: None,
     };
     ui.push_scene(scene);
 }

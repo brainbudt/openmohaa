@@ -41,7 +41,22 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
-    if os == "linux" {
+    println!("cargo:rerun-if-env-changed=SDL2_INCLUDE_DIR");
+    println!("cargo:rerun-if-env-changed=SDL2_LIB_DIR");
+    let sdl2_include_dir = env::var_os("SDL2_INCLUDE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let sdl2_lib_dir = env::var_os("SDL2_LIB_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    if let Some(inc_dir) = sdl2_include_dir.as_ref() {
+        shim.include(inc_dir);
+        let nested = inc_dir.join("SDL2");
+        if !inc_dir.join("SDL.h").exists() && nested.join("SDL.h").exists() {
+            shim.include(nested);
+        }
+    } else if os == "linux" {
         let sdl = pkg_config::Config::new()
             .cargo_metadata(false)
             .atleast_version("2.0.6")
@@ -58,25 +73,69 @@ fn main() {
     let libs = code.join("thirdparty/libs");
     match os.as_str() {
         "macos" => {
-            let library = libs.join("macos/libSDL2-2.0.0.dylib");
-            println!("cargo:rerun-if-changed={}", library.display());
-            std::fs::copy(&library, out.join("libSDL2-2.0.0.dylib")).unwrap();
-            println!("cargo:rustc-link-arg={}", library.display());
+            let library = if let Some(dir) = sdl2_lib_dir.as_ref() {
+                let versioned = dir.join("libSDL2-2.0.0.dylib");
+                if versioned.exists() {
+                    versioned
+                } else {
+                    dir.join("libSDL2.dylib")
+                }
+            } else {
+                libs.join("macos/libSDL2-2.0.0.dylib")
+            };
+            if library.exists() {
+                println!("cargo:rerun-if-changed={}", library.display());
+                let dst = out.join("libSDL2-2.0.0.dylib");
+                let _ = std::fs::remove_file(&dst);
+                std::fs::copy(&library, &dst).unwrap();
+                println!("cargo:rustc-link-arg={}", library.display());
+            } else if let Some(dir) = sdl2_lib_dir.as_ref() {
+                println!("cargo:rustc-link-search=native={}", dir.display());
+                println!("cargo:rustc-link-lib=SDL2");
+            } else {
+                panic!("SDL2 library not found at {}", library.display());
+            }
             println!("cargo:rustc-link-arg=-Wl,-rpath,@loader_path");
             println!(
                 "cargo:rustc-cdylib-link-arg=-Wl,-install_name,@loader_path/renderer_wgpu.dylib"
             );
         }
         "windows" => {
-            let bits = env::var("CARGO_CFG_TARGET_POINTER_WIDTH").unwrap();
-            println!(
-                "cargo:rustc-link-search=native={}",
-                libs.join(format!("win{bits}")).display()
-            );
+            let dir = if let Some(dir) = sdl2_lib_dir.as_ref() {
+                dir.clone()
+            } else {
+                let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+                match arch.as_str() {
+                    "x86_64" => libs.join("win64"),
+                    "x86" => libs.join("win32"),
+                    "aarch64" => {
+                        let arm64 = libs.join("winarm64");
+                        if arm64.exists() {
+                            arm64
+                        } else {
+                            panic!(
+                                "No vendored Windows ARM64 SDL2 library found under {} (win64 contains x86_64 binaries). \
+                                 Set SDL2_LIB_DIR (and SDL2_INCLUDE_DIR) to an ARM64 SDL2 installation.",
+                                libs.display()
+                            );
+                        }
+                    }
+                    other => panic!(
+                        "No vendored Windows SDL2 library for target architecture '{other}'. \
+                         Set SDL2_LIB_DIR (and SDL2_INCLUDE_DIR) to your SDL2 installation."
+                    ),
+                }
+            };
+            println!("cargo:rustc-link-search=native={}", dir.display());
             println!("cargo:rustc-link-lib=SDL2");
         }
         "linux" => {
-            pkg_config::probe_library("sdl2").expect("SDL2 development package");
+            if let Some(dir) = sdl2_lib_dir.as_ref() {
+                println!("cargo:rustc-link-search=native={}", dir.display());
+                println!("cargo:rustc-link-lib=SDL2");
+            } else {
+                pkg_config::probe_library("sdl2").expect("SDL2 development package");
+            }
         }
         _ => panic!("unsupported renderer platform {os}"),
     }

@@ -3,8 +3,30 @@
 #include "renderercommon/tr_skel_transform.h"
 #include "tiki/tiki_mesh.h"
 #include <math.h>
-#include <stdlib.h>
 #include <string.h>
+
+typedef char wgt_check_max_bones[WGT_MAX_BONES == MAX_GLOBAL_FROM_LOCAL ? 1 : -1];
+typedef char wgt_check_max_shaders[WGT_MAX_TIKI_SHADERS == MAX_TIKI_SHADER ? 1 : -1];
+
+#if defined(_MSC_VER)
+#define WGT_THREAD_LOCAL __declspec(thread)
+#elif defined(__GNUC__) || defined(__clang__)
+#define WGT_THREAD_LOCAL __thread
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_THREADS__)
+#define WGT_THREAD_LOCAL _Thread_local
+#else
+#define WGT_THREAD_LOCAL
+#endif
+
+#define WGT_FRAME_SCRATCH_BYTES (sizeof(skelAnimFrame_t) + (size_t)(MAX_GLOBAL_FROM_LOCAL - 1) * sizeof(SkelMat4))
+
+typedef union {
+    skelAnimFrame_t frame;
+    unsigned char   bytes[WGT_FRAME_SCRATCH_BYTES];
+} wgt_frame_scratch_t;
+
+static WGT_THREAD_LOCAL wgt_frame_scratch_t wgt_frame_scratch;
+static WGT_THREAD_LOCAL int                 wgt_morph_scratch[MAX_SKELMORPH];
 
 dtiki_t *wgt_register(const refimport_t *ri, const char *name, qboolean use)
 {
@@ -55,6 +77,11 @@ void wgt_bounds(const refimport_t *ri, dtiki_t *tiki, vec3_t mins, vec3_t maxs)
 float wgt_radius(const refimport_t *ri, dtiki_t *tiki)
 {
     return ri && ri->TIKI_GlobalRadius && tiki ? ri->TIKI_GlobalRadius(tiki) : 0.f;
+}
+
+float wgt_load_scale(const dtiki_t *tiki)
+{
+    return tiki && isfinite(tiki->load_scale) ? tiki->load_scale : 1.f;
 }
 
 static void *set_pose(const refimport_t *ri, const refEntity_t *e)
@@ -124,14 +151,26 @@ int wgt_measure(const refimport_t *ri, dtiki_t *t, wgt_counts *out)
 typedef struct {
     skelBoneCache_t bones[MAX_GLOBAL_FROM_LOCAL];
     int             count;
-    int            *morphs;
+    const int      *morphs;
     int             morph_count;
+    int             has_active_morphs;
+    float           radius;
+    vec3_t          mins;
+    vec3_t          maxs;
 } pose_t;
+
+static WGT_THREAD_LOCAL pose_t wgt_pose_scratch;
 
 static int evaluate(const refimport_t *ri, const refEntity_t *e, int is_static, pose_t *p)
 {
-    dtiki_t *t = e->tiki;
-    p->count   = ri->TIKI_GetNumChannels(t);
+    dtiki_t *t           = e->tiki;
+    p->morphs            = NULL;
+    p->morph_count       = 0;
+    p->has_active_morphs = 0;
+    p->radius            = 0.f;
+    memset(p->mins, 0, sizeof(p->mins));
+    memset(p->maxs, 0, sizeof(p->maxs));
+    p->count = ri->TIKI_GetNumChannels(t);
     if (p->count <= 0 || p->count > MAX_GLOBAL_FROM_LOCAL) {
         return 0;
     }
@@ -149,30 +188,38 @@ static int evaluate(const refimport_t *ri, const refEntity_t *e, int is_static, 
     }
     if (is_static) {
         float  radius = -1.f;
-        vec3_t mins, maxs;
+        vec3_t mins   = {0};
+        vec3_t maxs   = {0};
         if (!ri->TIKI_GetSkelAnimFrame || !t->a->m_aliases || t->a->num_anims <= 0) {
             return 0;
         }
         ri->TIKI_GetSkelAnimFrame(t, p->bones, &radius, &mins, &maxs);
-        return radius >= 0.f;
+        if (radius < 0.f) {
+            return 0;
+        }
+        p->radius = radius;
+        memcpy(p->mins, mins, sizeof(p->mins));
+        memcpy(p->maxs, maxs, sizeof(p->maxs));
+        return 1;
     }
     void *skel = set_pose(ri, e);
     if (!ri->GetFrameInternal || !skel) {
         return 0;
     }
-    skelAnimFrame_t *frame = malloc(sizeof(*frame) + (p->count - 1) * sizeof(SkelMat4));
-    if (!frame) {
-        return 0;
-    }
+    skelAnimFrame_t *frame = &wgt_frame_scratch.frame;
     ri->GetFrameInternal(t, e->entityNumber, frame);
+    p->radius = frame->radius;
+    memcpy(p->mins, frame->bounds[0].val, sizeof(p->mins));
+    memcpy(p->maxs, frame->bounds[1].val, sizeof(p->maxs));
     for (int i = 0; i < p->count; ++i) {
         const SkelMat4 *mat = &frame->bones[i];
         for (int a = 0; a < 3; ++a) {
             memcpy(p->bones[i].matrix[a], mat->val[a], sizeof(vec3_t));
+            p->bones[i].matrix[a][3] = 0.f;
         }
         memcpy(p->bones[i].offset, mat->val[3], sizeof(vec3_t));
+        p->bones[i].offset[3] = 0.f;
     }
-    free(frame);
     if (ri->SKEL_GetMorphWeightFrame) {
         const frameInfo_t *anim = &e->frameInfo[0];
         p->morph_count          = ri->SKEL_GetMorphWeightFrame(skel, anim->index, anim->time, NULL);
@@ -180,10 +227,15 @@ static int evaluate(const refimport_t *ri, const refEntity_t *e, int is_static, 
             return 0;
         }
         if (p->morph_count) {
-            p->morphs = malloc((size_t)p->morph_count * sizeof(*p->morphs));
-            if (!p->morphs
-                || ri->SKEL_GetMorphWeightFrame(skel, anim->index, anim->time, p->morphs) != p->morph_count) {
+            if (ri->SKEL_GetMorphWeightFrame(skel, anim->index, anim->time, wgt_morph_scratch) != p->morph_count) {
                 return 0;
+            }
+            p->morphs = wgt_morph_scratch;
+            for (int i = 0; i < p->morph_count; ++i) {
+                if (wgt_morph_scratch[i] != 0) {
+                    p->has_active_morphs = 1;
+                    break;
+                }
             }
         }
     }
@@ -310,14 +362,15 @@ add_pass(wgt_output *o, const refEntity_t *e, int surface, int64_t skin, int han
 }
 
 static int emit(
-    const refimport_t *ri,
-    const refEntity_t *e,
-    int                is_static,
-    pose_t            *p,
-    const byte        *rgb,
-    size_t             rgb_bytes,
+    const refimport_t  *ri,
+    const refEntity_t  *e,
+    int                 is_static,
+    pose_t             *p,
+    const byte         *rgb,
+    size_t              rgb_bytes,
     const wgt_lighting *ambient,
-    wgt_output        *o
+    int                 preserve_vertex_slots,
+    wgt_output         *o
 )
 {
     dtiki_t *t       = e->tiki;
@@ -353,6 +406,14 @@ static int emit(
             }
             int flags = !is_static && surface < MAX_MODEL_SURFACES ? e->surfaces[surface] : t->surfaces[surface].flags;
             if ((flags & TIKI_SURF_NODRAW) || !s->numTriangles) {
+                if (preserve_vertex_slots && s->numVerts > 0) {
+                    uint32_t base = o->used.vertices;
+                    if (!o->vertices || (unsigned)s->numVerts > o->capacity.vertices - base) {
+                        return 0;
+                    }
+                    memset(o->vertices + base, 0, (size_t)s->numVerts * sizeof(*o->vertices));
+                    o->used.vertices += (unsigned)s->numVerts;
+                }
                 continue;
             }
             uint32_t base = o->used.vertices, first = o->used.indices;
@@ -401,13 +462,14 @@ static int emit(
 }
 
 static int build(
-    const refimport_t *ri,
-    const refEntity_t *e,
-    int                is_static,
-    const byte        *rgb,
-    size_t             rgb_bytes,
+    const refimport_t  *ri,
+    const refEntity_t  *e,
+    int                 is_static,
+    const byte         *rgb,
+    size_t              rgb_bytes,
     const wgt_lighting *ambient,
-    wgt_output        *out
+    int                 preserve_vertex_slots,
+    wgt_output         *out
 )
 {
     if (!out || !ri || !ri->TIKI_GetNumChannels || !ri->TIKI_GetSkel || !e || !e->tiki || !e->tiki->a
@@ -415,10 +477,9 @@ static int build(
         || e->tiki->num_surfaces < 0) {
         return 0;
     }
-    out->used   = (wgt_counts) {0};
-    pose_t pose = {0};
-    int    ok   = evaluate(ri, e, is_static, &pose) && emit(ri, e, is_static, &pose, rgb, rgb_bytes, ambient, out);
-    free(pose.morphs);
+    out->used = (wgt_counts) {0};
+    int ok    = evaluate(ri, e, is_static, &wgt_pose_scratch)
+             && emit(ri, e, is_static, &wgt_pose_scratch, rgb, rgb_bytes, ambient, preserve_vertex_slots, out);
     if (!ok) {
         out->used = (wgt_counts) {0};
     }
@@ -427,7 +488,7 @@ static int build(
 
 int wgt_skin(const refimport_t *ri, const refEntity_t *entity, const wgt_lighting *ambient, wgt_output *out)
 {
-    return entity && entity->reType == RT_MODEL && build(ri, entity, 0, NULL, 0, ambient, out);
+    return entity && entity->reType == RT_MODEL && build(ri, entity, 0, NULL, 0, ambient, 0, out);
 }
 
 int wgt_bake(
@@ -460,5 +521,257 @@ int wgt_bake(
     memset(e.shaderRGBA, 255, sizeof(e.shaderRGBA));
     e.scale = scale;
     e.tiki  = t;
-    return build(ri, &e, 1, rgb, bytes, NULL, out);
+    return build(ri, &e, 1, rgb, bytes, NULL, 0, out);
+}
+
+int wgt_bake_local(const refimport_t *ri, dtiki_t *t, wgt_output *out)
+{
+    refEntity_t e = {0};
+    e.axis[0][0]  = 1.f;
+    e.axis[1][1]  = 1.f;
+    e.axis[2][2]  = 1.f;
+    memset(e.shaderRGBA, 255, sizeof(e.shaderRGBA));
+    e.scale = 1.f;
+    e.tiki  = t;
+    return build(ri, &e, 1, NULL, 0, NULL, 1, out);
+}
+
+int wgt_extract_skinned(const refimport_t *ri, dtiki_t *t, wgt_skinned_output *out)
+{
+    if (!out || !ri || !ri->TIKI_GetNumChannels || !ri->TIKI_GetSkel || !t || !t->a || !t->surfaces
+        || t->numMeshes < 1 || t->numMeshes > MAX_SKELMODELS || t->num_surfaces < 0) {
+        return 0;
+    }
+    out->used              = (wgt_counts) {0};
+    out->load_scale        = isfinite(t->load_scale) ? t->load_scale : 1.f;
+    out->bone_count        = 0;
+    out->all_gpu_skinnable = 0;
+    out->has_any_morphs    = 0;
+
+    int num_channels = ri->TIKI_GetNumChannels(t);
+    if (num_channels <= 0 || num_channels > MAX_GLOBAL_FROM_LOCAL) {
+        return 0;
+    }
+    if ((unsigned)t->num_surfaces > out->capacity.surfaces || (t->num_surfaces > 0 && !out->surfaces)) {
+        return 0;
+    }
+    out->bone_count        = (uint32_t)num_channels;
+    out->all_gpu_skinnable = 1;
+
+    int surface = 0;
+    for (int m = 0; m < t->numMeshes; ++m) {
+        skelHeaderGame_t *mesh = ri->TIKI_GetSkel(t->mesh[m]);
+        if (!mesh || mesh->numSurfaces < 0 || mesh->numSurfaces > t->num_surfaces - surface) {
+            goto fail;
+        }
+        int remap[MAX_GLOBAL_FROM_LOCAL];
+        if (m) {
+            if (!ri->TIKI_GetLocalFromGlobal || !mesh->pBones || mesh->numBones < 0
+                || mesh->numBones > MAX_GLOBAL_FROM_LOCAL) {
+                goto fail;
+            }
+            for (int b = 0; b < mesh->numBones; ++b) {
+                remap[b] = ri->TIKI_GetLocalFromGlobal(t, mesh->pBones[b].channel);
+            }
+        }
+        const skelSurfaceGame_t *s = mesh->pSurfaces;
+        for (int i = 0; i < mesh->numSurfaces; ++i, ++surface, s = s->pNext) {
+            if (!s || s->numVerts < 0 || s->numTriangles < 0) {
+                goto fail;
+            }
+            const dtikisurface_t *ts   = &t->surfaces[surface];
+            wgt_skinned_surface  *surf = &out->surfaces[out->used.surfaces++];
+            memset(surf, 0, sizeof(*surf));
+            if (ts->numskins < 0 || ts->numskins > MAX_TIKI_SHADER) {
+                goto fail;
+            }
+            surf->num_skins     = ts->numskins;
+            surf->default_flags = ts->flags;
+            surf->gpu_skinnable = 1;
+            if (ts->numskins == 0) {
+                surf->shaders[0] = "";
+            } else {
+                for (int k = 0; k < ts->numskins; ++k) {
+                    if (!memchr(ts->shader[k], 0, sizeof(ts->shader[k]))) {
+                        goto fail;
+                    }
+                    surf->shaders[k] = ts->shader[k];
+                }
+            }
+            if (!s->numTriangles || !s->numVerts) {
+                continue;
+            }
+            uint32_t base  = out->used.vertices;
+            uint32_t first = out->used.indices;
+            uint32_t count = (unsigned)s->numTriangles * 3;
+            if (!out->vertices || !out->indices || !s->pTriangles || (unsigned)s->numVerts > out->capacity.vertices - base
+                || (unsigned)s->numTriangles > (out->capacity.indices - first) / 3) {
+                goto fail;
+            }
+            const byte *src       = (const byte *)s->pVerts;
+            size_t      remaining = s->vertexBytes;
+            for (int vi = 0; vi < s->numVerts; ++vi) {
+                if (!src || remaining < sizeof(skeletorVertex_t)) {
+                    goto fail;
+                }
+                const skeletorVertex_t *v = (const skeletorVertex_t *)src;
+                src += sizeof(*v);
+                remaining -= sizeof(*v);
+                if (v->numMorphs < 0 || (size_t)v->numMorphs > remaining / sizeof(skeletorMorph_t)) {
+                    goto fail;
+                }
+                size_t morph_bytes = (size_t)v->numMorphs * sizeof(skeletorMorph_t);
+                src += morph_bytes;
+                remaining -= morph_bytes;
+                if (v->numMorphs > 0) {
+                    surf->has_morphs    = 1;
+                    out->has_any_morphs = 1;
+                }
+                if (v->numWeights <= 0 || (size_t)v->numWeights > remaining / sizeof(skelWeight_t)) {
+                    goto fail;
+                }
+                const skelWeight_t *weights      = (const skelWeight_t *)src;
+                size_t              weight_bytes = (size_t)v->numWeights * sizeof(skelWeight_t);
+                src += weight_bytes;
+                remaining -= weight_bytes;
+                if (v->numWeights > 4) {
+                    surf->gpu_skinnable    = 0;
+                    out->all_gpu_skinnable = 0;
+                }
+                if (!isfinite(v->normal[0]) || !isfinite(v->normal[1]) || !isfinite(v->normal[2])
+                    || !isfinite(v->texCoords[0]) || !isfinite(v->texCoords[1])) {
+                    goto fail;
+                }
+                wgt_skinned_vertex *dst = &out->vertices[base + (unsigned)vi];
+                memset(dst, 0, sizeof(*dst));
+                memcpy(dst->normal, v->normal, sizeof(dst->normal));
+                memcpy(dst->uv, v->texCoords, sizeof(dst->uv));
+                for (int w = 0; w < v->numWeights; ++w) {
+                    const skelWeight_t *wt = &weights[w];
+                    int                 b  = wt->boneIndex;
+                    if (b < 0 || b >= mesh->numBones) {
+                        goto fail;
+                    }
+                    if (m) {
+                        b = remap[b];
+                    }
+                    if (b < 0 || b >= num_channels) {
+                        goto fail;
+                    }
+                    if (!isfinite(wt->boneWeight) || !isfinite(wt->offset[0]) || !isfinite(wt->offset[1])
+                        || !isfinite(wt->offset[2])) {
+                        goto fail;
+                    }
+                    if (w < 4) {
+                        dst->offsets[w][0] = wt->offset[0];
+                        dst->offsets[w][1] = wt->offset[1];
+                        dst->offsets[w][2] = wt->offset[2];
+                        dst->offsets[w][3] = wt->boneWeight;
+                        dst->bones[w]      = (uint32_t)b;
+                    }
+                }
+                for (int w = v->numWeights; w < 4; ++w) {
+                    dst->bones[w] = dst->bones[0];
+                }
+            }
+            for (uint32_t j = 0; j < count; ++j) {
+                int idx = s->pTriangles[j];
+                if (idx < 0 || idx >= s->numVerts) {
+                    goto fail;
+                }
+                out->indices[first + j] = base + (unsigned)idx;
+            }
+            out->used.vertices += (unsigned)s->numVerts;
+            out->used.indices += count;
+            surf->first = first;
+            surf->count = count;
+        }
+    }
+    if (surface != t->num_surfaces) {
+        goto fail;
+    }
+    return 1;
+
+fail:
+    out->used              = (wgt_counts) {0};
+    out->all_gpu_skinnable = 0;
+    return 0;
+}
+
+int wgt_eval_pose(
+    const refimport_t *ri,
+    const refEntity_t *entity,
+    wgt_bone_mat      *bones_out,
+    uint32_t           bones_capacity,
+    wgt_pose_result   *result
+)
+{
+    if (!ri || !ri->TIKI_GetNumChannels || !entity || entity->reType != RT_MODEL || !entity->tiki || !entity->tiki->a
+        || !bones_out || !result) {
+        return 0;
+    }
+    if (!evaluate(ri, entity, 0, &wgt_pose_scratch)) {
+        return 0;
+    }
+    if ((uint32_t)wgt_pose_scratch.count > bones_capacity) {
+        return 0;
+    }
+    for (int i = 0; i < wgt_pose_scratch.count; ++i) {
+        const skelBoneCache_t *b = &wgt_pose_scratch.bones[i];
+        wgt_bone_mat          *d = &bones_out[i];
+        d->row0[0]               = b->matrix[0][0];
+        d->row0[1]               = b->matrix[1][0];
+        d->row0[2]               = b->matrix[2][0];
+        d->row0[3]               = b->offset[0];
+        d->row1[0]               = b->matrix[0][1];
+        d->row1[1]               = b->matrix[1][1];
+        d->row1[2]               = b->matrix[2][1];
+        d->row1[3]               = b->offset[1];
+        d->row2[0]               = b->matrix[0][2];
+        d->row2[1]               = b->matrix[1][2];
+        d->row2[2]               = b->matrix[2][2];
+        d->row2[3]               = b->offset[2];
+    }
+    result->bone_count        = (uint32_t)wgt_pose_scratch.count;
+    result->has_active_morphs = wgt_pose_scratch.has_active_morphs;
+    result->load_scale        = isfinite(entity->tiki->load_scale) ? entity->tiki->load_scale : 1.f;
+    result->radius            = wgt_pose_scratch.radius;
+    memcpy(result->mins, wgt_pose_scratch.mins, sizeof(result->mins));
+    memcpy(result->maxs, wgt_pose_scratch.maxs, sizeof(result->maxs));
+    return 1;
+}
+
+void wgt_pack_lighting(const wgt_lighting *src, const uint8_t rgba[4], wgt_gpu_lighting *dst)
+{
+    if (!dst) {
+        return;
+    }
+    memset(dst, 0, sizeof(*dst));
+    if (rgba) {
+        for (int a = 0; a < 4; ++a) {
+            dst->shader_rgba[a] = (float)rgba[a] * (1.f / 255.f);
+        }
+    } else {
+        dst->shader_rgba[0] = dst->shader_rgba[1] = dst->shader_rgba[2] = dst->shader_rgba[3] = 1.f;
+    }
+    if (!src) {
+        dst->ambient_count[0] = 255.f;
+        dst->ambient_count[1] = 255.f;
+        dst->ambient_count[2] = 255.f;
+        dst->ambient_count[3] = 0.f;
+        return;
+    }
+    uint32_t count        = src->count > 8u ? 8u : src->count;
+    dst->ambient_count[0] = src->ambient[0];
+    dst->ambient_count[1] = src->ambient[1];
+    dst->ambient_count[2] = src->ambient[2];
+    dst->ambient_count[3] = (float)count;
+    for (uint32_t j = 0; j < count; ++j) {
+        dst->light_axis[j][0]  = src->lights[j].axis[0];
+        dst->light_axis[j][1]  = src->lights[j].axis[1];
+        dst->light_axis[j][2]  = src->lights[j].axis[2];
+        dst->light_color[j][0] = src->lights[j].color[0];
+        dst->light_color[j][1] = src->lights[j].color[1];
+        dst->light_color[j][2] = src->lights[j].color[2];
+    }
 }

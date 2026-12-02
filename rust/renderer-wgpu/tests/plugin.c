@@ -109,6 +109,7 @@ static refexport_t *handshake(GetRefAPI_t get) {
     ri.Printf=print; ri.Error=NULL; ri.Cvar_Get=setting;
     ri.FS_ReadFile=read_file; ri.FS_ReadFileEx=NULL; ri.FS_FreeFile=release;
     ri.FS_ListFiles=NULL; ri.FS_FreeFileList=NULL;
+    ri.Milliseconds=NULL; ri.CL_WriteAVIVideoFrame=NULL;
     ri.Malloc=allocate; ri.Free=free; ri.IN_Init=start_input; ri.IN_Shutdown=stop_input;
     int starts = input_starts;
     refexport_t *api=get(14,&ri);

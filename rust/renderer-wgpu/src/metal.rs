@@ -27,6 +27,7 @@ pub struct PictureGroups {
 pub struct PictureTexture {
     texture: w::Texture,
     pub groups: PictureGroups,
+    pub bytes: usize,
 }
 
 pub struct Gpu {
@@ -41,6 +42,7 @@ pub struct Gpu {
     clamp: w::Sampler,
     ui_sampler: w::Sampler,
     ui_clamp: w::Sampler,
+    mipgen: crate::mipgen::MipGenerator,
     post: crate::post::Post,
     targets: crate::post::Targets,
     picture_layout: w::BindGroupLayout,
@@ -78,39 +80,20 @@ fn vertex_capacity(current: u64, required: u64, limit: u64) -> Option<u64> {
     }
 }
 
-// Integrate each source texel's covered area in premultiplied space, including
-// the last row/column of odd-sized textures. GPU sampling expects straight RGBA.
-fn alpha_mip(src: &image::RgbaImage, width: u32, height: u32) -> image::RgbaImage {
-    let (sw, sh) = src.dimensions();
-    image::RgbaImage::from_fn(width, height, |x, y| {
-        let (left, right) = (x * sw, (x + 1) * sw);
-        let (top, bottom) = (y * sh, (y + 1) * sh);
-        let mut weighted = [0u64; 3];
-        let mut plain = [0u64; 3];
-        let mut alpha = 0u64;
-        let area = u64::from(sw) * u64::from(sh);
-        for sy in top / height..bottom.div_ceil(height) {
-            let dy = bottom.min((sy + 1) * height) - top.max(sy * height);
-            for sx in left / width..right.div_ceil(width) {
-                let dx = right.min((sx + 1) * width) - left.max(sx * width);
-                let coverage = u64::from(dx) * u64::from(dy);
-                let pixel = src.get_pixel(sx, sy);
-                let opacity = coverage * u64::from(pixel[3]);
-                alpha += opacity;
-                for c in 0..3 {
-                    weighted[c] += opacity * u64::from(pixel[c]);
-                    plain[c] += coverage * u64::from(pixel[c]);
-                }
-            }
-        }
-        let (rgb, divisor) = if alpha == 0 {
-            (plain, area)
-        } else {
-            (weighted, alpha)
-        };
-        let [r, g, b] = rgb.map(|sum| ((sum + divisor / 2) / divisor) as u8);
-        image::Rgba([r, g, b, ((alpha + area / 2) / area) as u8])
-    })
+/// Exact RGBA8 GPU byte footprint across all `mip_levels` of a 2D texture.
+pub fn texture_bytes(width: u32, height: u32, mip_levels: u32) -> usize {
+    if width == 0 || height == 0 || mip_levels == 0 {
+        return 0;
+    }
+    let mut total = 0usize;
+    let mut w = width;
+    let mut h = height;
+    for _ in 0..mip_levels {
+        total = total.saturating_add((w as usize).saturating_mul(h as usize).saturating_mul(4));
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    total
 }
 
 impl Gpu {
@@ -206,6 +189,7 @@ impl Gpu {
             &picture_layout,
             samples,
         );
+        let mipgen = crate::mipgen::MipGenerator::new(&device);
         let post = crate::post::Post::new(&device, config.format, samples);
         let targets = post.targets(&device, width, height);
         let filtering = |address, anisotropy_clamp| {
@@ -235,6 +219,7 @@ impl Gpu {
             clamp,
             ui_sampler,
             ui_clamp,
+            mipgen,
             post,
             targets,
             picture_layout,
@@ -295,9 +280,13 @@ impl Gpu {
     pub fn set_fullscreen(&self, enabled: bool) -> Result<(), String> {
         unsafe {
             if renderer_set_fullscreen(self.window(), enabled.into()) != 0 {
-                return Err(CStr::from_ptr(renderer_error())
-                    .to_string_lossy()
-                    .into_owned());
+                let err = renderer_error();
+                let msg = if err.is_null() {
+                    "SDL fullscreen switch failed".to_string()
+                } else {
+                    CStr::from_ptr(err).to_string_lossy().into_owned()
+                };
+                return Err(msg);
             }
         }
         Ok(())
@@ -359,20 +348,33 @@ impl Gpu {
             && ht > 0
             && wid <= self.max_texture()
             && ht <= self.max_texture()
-            && data.len() == wid as usize * ht as usize * 4
+            && (wid as usize)
+                .checked_mul(ht as usize)
+                .and_then(|pixels| pixels.checked_mul(4))
+                == Some(data.len())
     }
     pub fn create_picture(&self, wid: u32, ht: u32, clamp: bool) -> PictureTexture {
         self.picture(wid, ht, clamp, 1)
     }
     pub fn material_picture(&self, wid: u32, ht: u32, clamp: bool) -> PictureTexture {
-        self.picture(wid, ht, clamp, wid.max(ht).ilog2() + 1)
+        let max_dim = wid.max(ht).max(1);
+        self.picture(wid, ht, clamp, max_dim.ilog2() + 1)
     }
     fn picture(&self, wid: u32, ht: u32, clamp: bool, mip_levels: u32) -> PictureTexture {
+        let limit = self.max_texture().max(1);
+        let wid = wid.clamp(1, limit);
+        let ht = ht.clamp(1, limit);
+        let max_mips = wid.max(ht).ilog2() + 1;
+        let mip_levels = mip_levels.clamp(1, max_mips);
         let size = w::Extent3d {
             width: wid,
             height: ht,
             depth_or_array_layers: 1,
         };
+        let mut usage = w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST;
+        if mip_levels > 1 {
+            usage |= w::TextureUsages::RENDER_ATTACHMENT;
+        }
         let t = self.device.create_texture(&w::TextureDescriptor {
             label: Some("UI picture"),
             size,
@@ -380,7 +382,7 @@ impl Gpu {
             sample_count: 1,
             dimension: w::TextureDimension::D2,
             format: w::TextureFormat::Rgba8Unorm,
-            usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+            usage,
             view_formats: &[],
         });
         let view = t.create_view(&Default::default());
@@ -410,54 +412,34 @@ impl Gpu {
                     &self.ui_sampler
                 }),
             },
+            bytes: texture_bytes(wid, ht, mip_levels),
         }
     }
     pub fn write_picture(&self, picture: &PictureTexture, data: &[u8]) {
+        let width = picture.texture.width();
+        let height = picture.texture.height();
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|pixels| pixels.checked_mul(4));
+        if expected != Some(data.len()) {
+            return;
+        }
         self.queue.write_texture(
             picture.texture.as_image_copy(),
             data,
             w::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(4 * picture.texture.width()),
+                bytes_per_row: Some(4 * width),
                 rows_per_image: None,
             },
             picture.texture.size(),
         );
         if picture.texture.mip_level_count() > 1 {
-            let mut prev = image::RgbaImage::from_raw(
-                picture.texture.width(),
-                picture.texture.height(),
-                data.to_vec(),
-            )
-            .unwrap();
-            let transparent = data.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
-            for level in 1..picture.texture.mip_level_count() {
-                let w = (prev.width() / 2).max(1);
-                let h = (prev.height() / 2).max(1);
-                let next = if transparent {
-                    alpha_mip(&prev, w, h)
-                } else {
-                    image::imageops::resize(&prev, w, h, image::imageops::FilterType::Triangle)
-                };
-                self.queue.write_texture(
-                    w::TexelCopyTextureInfo {
-                        mip_level: level,
-                        ..picture.texture.as_image_copy()
-                    },
-                    &next,
-                    w::TexelCopyBufferLayout {
-                        offset: 0,
-                        bytes_per_row: Some(w * 4),
-                        rows_per_image: None,
-                    },
-                    w::Extent3d {
-                        width: w,
-                        height: h,
-                        depth_or_array_layers: 1,
-                    },
-                );
-                prev = next;
-            }
+            let transparent = crate::mipgen::has_transparency(data);
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            self.mipgen
+                .generate(&self.device, &mut encoder, &picture.texture, transparent);
+            self.queue.submit([encoder.finish()]);
         }
     }
     pub fn acquire_frame(&self) -> Result<w::SurfaceTexture, w::SurfaceError> {
@@ -473,6 +455,32 @@ impl Gpu {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.post.present(&mut encoder, &self.targets, view);
         self.queue.submit([encoder.finish()]);
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub fn capture_video_frame(
+        &self,
+        width: i32,
+        height: i32,
+        capture_buf: &mut [u8],
+        encode_buf: &mut [u8],
+        motion_jpeg: bool,
+    ) -> Result<usize, String> {
+        if width <= 0 || height <= 0 {
+            return Err("invalid video frame dimensions".into());
+        }
+        let target = self.capture_target();
+        self.copy_presented_frame(&target.create_view(&Default::default()));
+        crate::capture::read_video_frame(
+            &self.device,
+            &self.queue,
+            &target,
+            width,
+            height,
+            capture_buf,
+            encode_buf,
+            motion_jpeg,
+        )
     }
 
     pub(crate) fn draw_to(
@@ -529,7 +537,10 @@ impl Gpu {
             if let Some(buffer) = buffer {
                 pass.set_vertex_buffer(0, buffer.slice(..used));
                 for batch in segment {
-                    pass.set_pipeline(&self.pipelines[&batch.blend]);
+                    let Some(pipeline) = self.pipelines.get(&batch.blend) else {
+                        continue;
+                    };
+                    pass.set_pipeline(pipeline);
                     let [x, y, w, h] = batch.clip;
                     pass.set_scissor_rect(x, y, w, h);
                     pass.set_bind_group(0, &batch.group, &[]);
@@ -543,20 +554,23 @@ impl Gpu {
         let mut start = 0;
         let mut previous = false;
         let mut wrote_rt = false;
+        self.world.begin_submission();
         for (end, scene) in scenes {
             if let Some(rt) = &scene.rt {
                 if wrote_rt {
                     // Queue writes precede a submission. Seal the prior camera/portal
                     // before replacing its uniform in the same map buffer.
                     self.queue.submit([encoder.finish()]);
+                    self.world.begin_submission();
                     encoder = self.device.create_command_encoder(&Default::default());
                 }
                 self.queue
                     .write_buffer(&rt.uniform_buf, 0, bytemuck::bytes_of(&scene.rt_uniform));
                 wrote_rt = true;
             }
-            if start < *end {
-                draw_ui(&mut encoder, &batches[start..*end], previous);
+            let end = (*end).min(batches.len());
+            if start < end {
+                draw_ui(&mut encoder, &batches[start..end], previous);
                 previous = true;
             }
             let target = if let Some(msaa) = &self.targets.msaa {
@@ -594,7 +608,7 @@ impl Gpu {
                 );
             }
             previous = true;
-            start = *end;
+            start = end.max(start);
         }
         if start < batches.len() || !previous {
             draw_ui(&mut encoder, &batches[start..], previous);
@@ -609,6 +623,55 @@ impl Gpu {
 mod tests {
     use super::*;
     use w::PresentMode::{Fifo, Immediate, Mailbox};
+
+    // Reference CPU alpha-weighted mip downsample kept for unit-test coverage.
+    fn alpha_mip(src: &image::RgbaImage, width: u32, height: u32) -> image::RgbaImage {
+        let (sw, sh) = src.dimensions();
+        image::RgbaImage::from_fn(width, height, |x, y| {
+            let (left, right) = (x * sw, (x + 1) * sw);
+            let (top, bottom) = (y * sh, (y + 1) * sh);
+            let mut weighted = [0u64; 3];
+            let mut plain = [0u64; 3];
+            let mut alpha = 0u64;
+            let area = u64::from(sw) * u64::from(sh);
+            for sy in top / height..bottom.div_ceil(height) {
+                let dy = bottom.min((sy + 1) * height) - top.max(sy * height);
+                for sx in left / width..right.div_ceil(width) {
+                    let dx = right.min((sx + 1) * width) - left.max(sx * width);
+                    let coverage = u64::from(dx) * u64::from(dy);
+                    let pixel = src.get_pixel(sx, sy);
+                    let opacity = coverage * u64::from(pixel[3]);
+                    alpha += opacity;
+                    for c in 0..3 {
+                        weighted[c] += opacity * u64::from(pixel[c]);
+                        plain[c] += coverage * u64::from(pixel[c]);
+                    }
+                }
+            }
+            let (rgb, divisor) = if alpha == 0 {
+                (plain, area)
+            } else {
+                (weighted, alpha)
+            };
+            let [r, g, b] = rgb.map(|sum| ((sum + divisor / 2) / divisor) as u8);
+            image::Rgba([r, g, b, ((alpha + area / 2) / area) as u8])
+        })
+    }
+
+    #[test]
+    fn texture_bytes_sums_full_mip_chain_for_even_and_odd_sizes() {
+        assert_eq!(texture_bytes(0, 16, 1), 0);
+        assert_eq!(texture_bytes(16, 0, 1), 0);
+        assert_eq!(texture_bytes(16, 16, 0), 0);
+        assert_eq!(texture_bytes(1, 1, 1), 4);
+        assert_eq!(texture_bytes(4, 4, 1), 64);
+        // 4x4 (64) + 2x2 (16) + 1x1 (4) = 84
+        assert_eq!(texture_bytes(4, 4, 3), 84);
+        // 4x2 (32) + 2x1 (8) + 1x1 (4) = 44
+        assert_eq!(texture_bytes(4, 2, 3), 44);
+        // 3x1 (12) + 1x1 (4) = 16
+        assert_eq!(texture_bytes(3, 1, 2), 16);
+    }
 
     #[test]
     fn transparent_mips_keep_covered_color_and_average_alpha() {

@@ -3,9 +3,30 @@ struct Scene {
     view_projection: mat4x4<f32>,
     lights: array<Light,32>,
     counts: vec4<u32>,
-    fog_color:vec4<f32>,
-    fog:vec2<f32>,
-    foliage:vec2<f32>,
+    fog_color: vec4<f32>,
+    fog: vec2<f32>,
+    foliage: vec2<f32>,
+    camera_pos: vec4<f32>,
+}
+struct DrawInstance {
+    model_row0: vec4<f32>,
+    model_row1: vec4<f32>,
+    model_row2: vec4<f32>,
+    uv_row0: vec4<f32>,    // [m00, m01, m02, turb_amp]
+    uv_row1: vec4<f32>,    // [m10, m11, m12, turb_phase]
+    rt_mat: vec4<f32>,
+    extra: vec4<u32>,      // [tc_gen, color_offset, bone_offset, light_offset]
+}
+struct GpuBone {
+    row0: vec4<f32>,
+    row1: vec4<f32>,
+    row2: vec4<f32>,
+}
+struct GpuEntityLighting {
+    ambient_count: vec4<f32>,
+    shader_rgba: vec4<f32>,
+    light_axis: array<vec4<f32>, 8>,
+    light_color: array<vec4<f32>, 8>,
 }
 @group(0) @binding(0) var diffuse: texture_2d<f32>;
 @group(0) @binding(1) var diffuse_sampler: sampler;
@@ -15,6 +36,10 @@ struct Scene {
 @group(2) @binding(1) var reflection_hits: texture_2d<f32>;
 @group(2) @binding(2) var light_visibility: texture_2d<f32>;
 @group(2) @binding(3) var local_aux: texture_2d<f32>;
+@group(2) @binding(4) var<storage, read> instances: array<DrawInstance>;
+@group(2) @binding(5) var<storage, read> prop_colors: array<u32>;
+@group(2) @binding(6) var<storage, read> bone_palettes: array<GpuBone>;
+@group(2) @binding(7) var<storage, read> entity_lights: array<GpuEntityLighting>;
 struct Output {
     @builtin(position) clip: vec4<f32>,
     @location(0) position: vec3<f32>,
@@ -22,10 +47,165 @@ struct Output {
     @location(2) lm: vec2<f32>,
     @location(3) color: vec4<f32>,
     @location(4) @interpolate(flat) rt_mat: vec4<f32>,
+    @location(5) @interpolate(flat) inst_id: u32,
+    @location(6) @interpolate(flat) env_mode: u32,
 }
-@vertex fn vs(@location(0) position:vec3<f32>, @location(1) uv:vec2<f32>,
-              @location(2) lm:vec2<f32>, @location(3) color:vec4<f32>, @location(4) tc:vec4<f32>, @location(5) rt_mat:vec4<f32>) -> Output {
-    return Output(scene.view_projection * vec4<f32>(position,1), position, uv*tc.xy+tc.zw, lm, color, rt_mat);
+fn world_unit(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let len2 = dot(v, v);
+    if len2 <= 1e-20 { return fallback; }
+    return v * inverseSqrt(len2);
+}
+fn apply_uv_mod(base_uv: vec2<f32>, world_pos: vec3<f32>, uv_row0: vec4<f32>, uv_row1: vec4<f32>) -> vec2<f32> {
+    var uv = vec2<f32>(
+        uv_row0.x * base_uv.x + uv_row0.y * base_uv.y + uv_row0.z,
+        uv_row1.x * base_uv.x + uv_row1.y * base_uv.y + uv_row1.z,
+    );
+    if uv_row0.w != 0.0 {
+        // Matches GL1 RB_CalcTurbulentTexCoords: (1/128) * 0.125 * TAU = TAU / 1024.0
+        let k = 0.00613592315;
+        uv.x += sin((world_pos.x + world_pos.z) * k + uv_row1.w) * uv_row0.w;
+        uv.y += sin(world_pos.y * k + uv_row1.w) * uv_row0.w;
+    }
+    return uv;
+}
+fn resolve_fragment_uv(v: Output, geom_n: vec3<f32>, view_dir: vec3<f32>) -> vec2<f32> {
+    if v.env_mode == 0u {
+        return v.uv;
+    }
+    let inst = instances[v.inst_id];
+    let refl = geom_n * (2.0 * dot(geom_n, view_dir)) - view_dir;
+    return apply_uv_mod(vec2<f32>(0.5 + refl.y * 0.5, 0.5 - refl.z * 0.5), v.position, inst.uv_row0, inst.uv_row1);
+}
+@vertex fn vs(
+    @builtin(vertex_index) vertex_index: u32,
+    @builtin(instance_index) instance_index: u32,
+    @location(0) position: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) lm: vec2<f32>,
+    @location(3) color: vec4<f32>,
+) -> Output {
+    let inst = instances[instance_index];
+    let world_pos = vec3<f32>(
+        dot(inst.model_row0.xyz, position) + inst.model_row0.w,
+        dot(inst.model_row1.xyz, position) + inst.model_row1.w,
+        dot(inst.model_row2.xyz, position) + inst.model_row2.w,
+    );
+    var vcolor = color;
+    let color_offset = inst.extra.y;
+    if color_offset != 0xFFFFFFFFu {
+        let idx = color_offset + vertex_index;
+        if idx < arrayLength(&prop_colors) {
+            vcolor = unpack4x8unorm(prop_colors[idx]);
+        }
+    }
+    let tc_gen = inst.extra.x;
+    let base_uv = select(uv, lm, tc_gen == 1u);
+    let out_uv = apply_uv_mod(base_uv, world_pos, inst.uv_row0, inst.uv_row1);
+    let env_mode = select(0u, 1u, tc_gen == 2u);
+    return Output(
+        scene.view_projection * vec4<f32>(world_pos, 1.0),
+        world_pos,
+        out_uv,
+        lm,
+        vcolor,
+        inst.rt_mat,
+        instance_index,
+        env_mode,
+    );
+}
+@vertex fn vs_skinned(
+    @builtin(instance_index) instance_index: u32,
+    @location(0) off0: vec4<f32>,
+    @location(1) off1: vec4<f32>,
+    @location(2) off2: vec4<f32>,
+    @location(3) off3: vec4<f32>,
+    @location(4) bones: vec4<u32>,
+    @location(5) normal: vec3<f32>,
+    @location(6) uv: vec2<f32>,
+) -> Output {
+    let inst = instances[instance_index];
+    let bone_base = inst.extra.z;
+    let max_bone = arrayLength(&bone_palettes) - 1u;
+    let b0 = bone_palettes[min(bone_base + bones.x, max_bone)];
+    var local_pos = vec3<f32>(
+        dot(b0.row0.xyz, off0.xyz) + b0.row0.w,
+        dot(b0.row1.xyz, off0.xyz) + b0.row1.w,
+        dot(b0.row2.xyz, off0.xyz) + b0.row2.w,
+    ) * off0.w;
+    if off1.w != 0.0 {
+        let b1 = bone_palettes[min(bone_base + bones.y, max_bone)];
+        local_pos += vec3<f32>(
+            dot(b1.row0.xyz, off1.xyz) + b1.row0.w,
+            dot(b1.row1.xyz, off1.xyz) + b1.row1.w,
+            dot(b1.row2.xyz, off1.xyz) + b1.row2.w,
+        ) * off1.w;
+    }
+    if off2.w != 0.0 {
+        let b2 = bone_palettes[min(bone_base + bones.z, max_bone)];
+        local_pos += vec3<f32>(
+            dot(b2.row0.xyz, off2.xyz) + b2.row0.w,
+            dot(b2.row1.xyz, off2.xyz) + b2.row1.w,
+            dot(b2.row2.xyz, off2.xyz) + b2.row2.w,
+        ) * off2.w;
+    }
+    if off3.w != 0.0 {
+        let b3 = bone_palettes[min(bone_base + bones.w, max_bone)];
+        local_pos += vec3<f32>(
+            dot(b3.row0.xyz, off3.xyz) + b3.row0.w,
+            dot(b3.row1.xyz, off3.xyz) + b3.row1.w,
+            dot(b3.row2.xyz, off3.xyz) + b3.row2.w,
+        ) * off3.w;
+    }
+    let world_pos = vec3<f32>(
+        dot(inst.model_row0.xyz, local_pos) + inst.model_row0.w,
+        dot(inst.model_row1.xyz, local_pos) + inst.model_row1.w,
+        dot(inst.model_row2.xyz, local_pos) + inst.model_row2.w,
+    );
+    // Matches SkelVertGetNormal: weight 0's bone transforms the vertex normal.
+    let local_n = vec3<f32>(
+        dot(b0.row0.xyz, normal),
+        dot(b0.row1.xyz, normal),
+        dot(b0.row2.xyz, normal),
+    );
+    let raw_world_n = vec3<f32>(
+        dot(inst.model_row0.xyz, local_n),
+        dot(inst.model_row1.xyz, local_n),
+        dot(inst.model_row2.xyz, local_n),
+    );
+    let world_n = world_unit(raw_world_n, vec3<f32>(0.0, 0.0, 1.0));
+
+    var vcolor = vec4<f32>(1.0);
+    let light_idx = inst.extra.w;
+    if light_idx != 0xFFFFFFFFu && light_idx < arrayLength(&entity_lights) {
+        let lit = entity_lights[light_idx];
+        var light = lit.ambient_count.xyz;
+        let count = min(u32(lit.ambient_count.w), 8u);
+        for (var j = 0u; j < count; j++) {
+            let strength = max(0.0, dot(world_n, lit.light_axis[j].xyz));
+            light += strength * lit.light_color[j].xyz;
+        }
+        let clamped = clamp(light, vec3<f32>(0.0), vec3<f32>(255.0)) * (1.0 / 255.0);
+        vcolor = vec4<f32>(lit.shader_rgba.rgb * clamped, lit.shader_rgba.a);
+    }
+
+    let tc_gen = inst.extra.x;
+    var base_uv = uv;
+    if tc_gen == 2u {
+        let viewer = world_unit(scene.camera_pos.xyz - world_pos, vec3<f32>(0.0, 0.0, 1.0));
+        let refl = world_n * (2.0 * dot(world_n, viewer)) - viewer;
+        base_uv = vec2<f32>(0.5 + refl.y * 0.5, 0.5 - refl.z * 0.5);
+    }
+    let out_uv = apply_uv_mod(base_uv, world_pos, inst.uv_row0, inst.uv_row1);
+    return Output(
+        scene.view_projection * vec4<f32>(world_pos, 1.0),
+        world_pos,
+        out_uv,
+        vec2<f32>(0.0),
+        vcolor,
+        inst.rt_mat,
+        instance_index,
+        0u,
+    );
 }
 override fog_mode: u32 = 0u;
 override alpha_test: u32 = 0u;
@@ -37,7 +217,9 @@ override rt_rough_cache: bool = false;
 @fragment fn reflection_seed(v:Output)->@location(0) vec4<f32> {
     let view = rt_unit(rt.camera_pos.xyz-v.position,vec3<f32>(0,0,1));
     let n = rt_geom_normal(v.position,view);
-    let texel = textureSample(diffuse,diffuse_sampler,v.uv);
+    let env_view = rt_unit(scene.camera_pos.xyz-v.position,vec3<f32>(0,0,1));
+    let sample_uv = resolve_fragment_uv(v, n, env_view);
+    let texel = textureSample(diffuse,diffuse_sampler,sample_uv);
     let base = texel*v.color;
     let bump_n = rt_bump(v.position,n,texel.rgb);
     let alpha = base.a;
@@ -66,7 +248,9 @@ fn unpack_light(code: f32) -> vec3<f32> {
 }
 @fragment fn visibility_seed(v: Output) -> LocalLighting {
     let n = rt_geom_normal(v.position, rt.camera_pos.xyz-v.position);
-    let texel = textureSample(diffuse,diffuse_sampler,v.uv);
+    let env_view = rt_unit(scene.camera_pos.xyz-v.position, n);
+    let sample_uv = resolve_fragment_uv(v, n, env_view);
+    let texel = textureSample(diffuse,diffuse_sampler,sample_uv);
     let base = texel*v.color;
     let bump_n = rt_bump(v.position,n,texel.rgb);
     let view = rt_unit(rt.camera_pos.xyz-v.position,n);
@@ -240,7 +424,9 @@ fn ocean_texel(p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, time: f32) -> vec3<f3
 @fragment fn fs(v:Output)->@location(0) vec4<f32> {
     let view_dir = rt_unit(rt.camera_pos.xyz - v.position, vec3<f32>(0.0, 0.0, 1.0));
     let geom_n = rt_geom_normal(v.position, view_dir);
-    var texel = textureSample(diffuse, diffuse_sampler, v.uv);
+    let env_view = rt_unit(scene.camera_pos.xyz - v.position, vec3<f32>(0.0, 0.0, 1.0));
+    let sample_uv = resolve_fragment_uv(v, geom_n, env_view);
+    var texel = textureSample(diffuse, diffuse_sampler, sample_uv);
     let dx = dpdx(v.position.xy);
     let dy = dpdy(v.position.xy);
     if rt.counts.x != 0u && rt.params.z > 0.001 && v.rt_mat.z == 1.0 {

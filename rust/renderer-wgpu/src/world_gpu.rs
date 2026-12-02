@@ -1,6 +1,7 @@
 use crate::{
-    assets::{AlphaTest, Blend},
+    assets::{AlphaTest, Blend, CullMode, TcGen},
     rt_bvh::{self, Bvh, BvhNode, BvhTri, RtUniform, SkyEnvironment},
+    tiki::{BakedColorTable, GpuBone, GpuEntityLighting, SkinnedVertex},
     world::{Matrix, Vertex},
 };
 use bytemuck::{Pod, Zeroable};
@@ -45,6 +46,33 @@ impl Mesh {
                 d.create_buffer_init(&w::util::BufferInitDescriptor {
                     label: Some("scene geometry"),
                     contents: data,
+                    usage: usage | w::BufferUsages::COPY_DST,
+                })
+            })
+        };
+        Some(Self {
+            vb: buffer(bytemuck::cast_slice(vs), w::BufferUsages::VERTEX)?,
+            ib: buffer(bytemuck::cast_slice(indices), w::BufferUsages::INDEX)?,
+        })
+    }
+}
+
+/// Immutable per-TIKI GPU mesh for `vs_skinned` draws.
+#[derive(Clone)]
+pub struct SkinnedMeshGpu {
+    vb: w::Buffer,
+    ib: w::Buffer,
+}
+impl SkinnedMeshGpu {
+    pub fn new(d: &w::Device, vs: &[SkinnedVertex], indices: &[u32]) -> Option<Self> {
+        if vs.is_empty() || indices.is_empty() {
+            return None;
+        }
+        let buffer = |data: &[u8], usage| {
+            (data.len() as u64 <= d.limits().max_buffer_size).then(|| {
+                d.create_buffer_init(&w::util::BufferInitDescriptor {
+                    label: Some("skinned TIKI geometry"),
+                    contents: data,
                     usage,
                 })
             })
@@ -55,6 +83,35 @@ impl Mesh {
         })
     }
 }
+
+/// Immutable map-wide GPU storage buffer of packed RGBA8 baked vertex colors for static props.
+#[derive(Clone)]
+pub struct PropColors {
+    buf: w::Buffer,
+}
+impl PropColors {
+    pub fn new(d: &w::Device, colors: &[u32]) -> Option<Self> {
+        if colors.is_empty() {
+            return None;
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(colors);
+        let limits = d.limits();
+        let max_size = limits
+            .max_buffer_size
+            .min(u64::from(limits.max_storage_buffer_binding_size));
+        if bytes.len() as u64 > max_size {
+            return None;
+        }
+        Some(Self {
+            buf: d.create_buffer_init(&w::util::BufferInitDescriptor {
+                label: Some("static prop baked colors"),
+                contents: bytes,
+                usage: w::BufferUsages::STORAGE,
+            }),
+        })
+    }
+}
+
 #[repr(C)]
 #[derive(Pod, Zeroable, Default, Clone, Copy, Debug, PartialEq)]
 pub struct Light {
@@ -71,6 +128,30 @@ pub struct Uniform {
     pub fog: [f32; 2],
     pub foliage: [f32; 2],
 }
+#[repr(C)]
+#[derive(Pod, Zeroable, Clone, Copy)]
+struct GpuUniform {
+    matrix: Matrix,
+    lights: [Light; 32],
+    counts: [u32; 4],
+    fog_color: [f32; 4],
+    fog: [f32; 2],
+    foliage: [f32; 2],
+    camera_pos: [f32; 4],
+}
+impl GpuUniform {
+    fn from_uniform(u: &Uniform, camera_pos: [f32; 3]) -> Self {
+        Self {
+            matrix: u.matrix,
+            lights: u.lights,
+            counts: u.counts,
+            fog_color: u.fog_color,
+            fog: u.fog,
+            foliage: u.foliage,
+            camera_pos: [camera_pos[0], camera_pos[1], camera_pos[2], 0.],
+        }
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Layer {
     Sky,
@@ -79,32 +160,198 @@ pub enum Layer {
     ShadowFinish,
 }
 #[repr(C)]
-#[derive(Pod, Zeroable, Clone, Copy)]
-struct DrawInstance {
-    uv_transform: [f32; 4],
-    rt_mat: [f32; 4],
+#[derive(Pod, Zeroable, Clone, Copy, Debug, PartialEq)]
+pub struct DrawInstance {
+    pub model_row0: [f32; 4],
+    pub model_row1: [f32; 4],
+    pub model_row2: [f32; 4],
+    /// `[m00, m01, m02, turb_amp]`
+    pub uv_row0: [f32; 4],
+    /// `[m10, m11, m12, turb_phase]`
+    pub uv_row1: [f32; 4],
+    pub rt_mat: [f32; 4],
+    /// `[tc_gen, color_offset, bone_offset, light_offset]`
+    pub extra: [u32; 4],
 }
+const _: () = assert!(size_of::<DrawInstance>() == 112);
+
+impl DrawInstance {
+    pub const IDENTITY_MODEL: [[f32; 4]; 3] =
+        [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]];
+    pub const IDENTITY_UV_ROW0: [f32; 4] = [1., 0., 0., 0.];
+    pub const IDENTITY_UV_ROW1: [f32; 4] = [0., 1., 0., 0.];
+
+    pub fn tc_gen_code(tc_gen: TcGen) -> u32 {
+        match tc_gen {
+            TcGen::Base => 0,
+            TcGen::Lightmap => 1,
+            TcGen::Environment => 2,
+        }
+    }
+    /// Extracts the top 3 affine rows from a column-major 4x4 matrix.
+    pub fn model_rows(m: Matrix) -> [[f32; 4]; 3] {
+        [
+            [m[0][0], m[1][0], m[2][0], m[3][0]],
+            [m[0][1], m[1][1], m[2][1], m[3][1]],
+            [m[0][2], m[1][2], m[2][2], m[3][2]],
+        ]
+    }
+    /// Packs `Stage::uv_matrix` and `Stage::turb` into `(uv_row0, uv_row1)`.
+    pub fn uv_rows(uv_matrix: [[f32; 3]; 2], turb: Option<[f32; 4]>) -> ([f32; 4], [f32; 4]) {
+        let (amp, phase) = turb.map_or((0., 0.), |t| (t[0], t[1]));
+        (
+            [uv_matrix[0][0], uv_matrix[0][1], uv_matrix[0][2], amp],
+            [uv_matrix[1][0], uv_matrix[1][1], uv_matrix[1][2], phase],
+        )
+    }
+    pub fn world(uv_row0: [f32; 4], uv_row1: [f32; 4], rt_mat: [f32; 4], tc_gen: TcGen) -> Self {
+        let [model_row0, model_row1, model_row2] = Self::IDENTITY_MODEL;
+        Self {
+            model_row0,
+            model_row1,
+            model_row2,
+            uv_row0,
+            uv_row1,
+            rt_mat,
+            extra: [
+                Self::tc_gen_code(tc_gen),
+                BakedColorTable::NONE,
+                0,
+                u32::MAX,
+            ],
+        }
+    }
+    pub fn transformed(
+        matrix: Matrix,
+        uv_row0: [f32; 4],
+        uv_row1: [f32; 4],
+        rt_mat: [f32; 4],
+        tc_gen: TcGen,
+    ) -> Self {
+        let [model_row0, model_row1, model_row2] = Self::model_rows(matrix);
+        Self {
+            model_row0,
+            model_row1,
+            model_row2,
+            uv_row0,
+            uv_row1,
+            rt_mat,
+            extra: [
+                Self::tc_gen_code(tc_gen),
+                BakedColorTable::NONE,
+                0,
+                u32::MAX,
+            ],
+        }
+    }
+    pub fn static_prop(
+        matrix: Matrix,
+        color_offset: u32,
+        uv_row0: [f32; 4],
+        uv_row1: [f32; 4],
+        rt_mat: [f32; 4],
+        tc_gen: TcGen,
+    ) -> Self {
+        let [model_row0, model_row1, model_row2] = Self::model_rows(matrix);
+        Self {
+            model_row0,
+            model_row1,
+            model_row2,
+            uv_row0,
+            uv_row1,
+            rt_mat,
+            extra: [Self::tc_gen_code(tc_gen), color_offset, 0, u32::MAX],
+        }
+    }
+    pub fn skinned(
+        matrix: Matrix,
+        bone_offset: u32,
+        light_offset: u32,
+        uv_row0: [f32; 4],
+        uv_row1: [f32; 4],
+        rt_mat: [f32; 4],
+        tc_gen: TcGen,
+    ) -> Self {
+        let [model_row0, model_row1, model_row2] = Self::model_rows(matrix);
+        Self {
+            model_row0,
+            model_row1,
+            model_row2,
+            uv_row0,
+            uv_row1,
+            rt_mat,
+            extra: [
+                Self::tc_gen_code(tc_gen),
+                BakedColorTable::NONE,
+                bone_offset,
+                light_offset,
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub enum DrawSource {
+    #[default]
+    World,
+    Dynamic,
+    Mesh(Mesh),
+    Skinned(SkinnedMeshGpu),
+}
+
 pub struct Draw {
     pub rt_mat: [f32; 4],
-    pub uv_transform: [f32; 4],
+    /// `[m00, m01, m02, turb_amp]` (used when `instance_range` is `None`).
+    pub uv_row0: [f32; 4],
+    /// `[m10, m11, m12, turb_phase]` (used when `instance_range` is `None`).
+    pub uv_row1: [f32; 4],
+    pub tc_gen: TcGen,
+    pub cull: CullMode,
+    pub polygon_offset: bool,
     pub layer: Layer,
-    pub dynamic: bool,
+    pub source: DrawSource,
     pub indices: Range<u32>,
+    /// Optional range into `Scene::instances` for instanced / transformed / skinned draws.
+    /// When `None`, `Pipelines::encode` synthesizes a single identity-transform instance.
+    pub instance_range: Option<Range<u32>>,
     pub diffuse: w::BindGroup,
     pub lightmap: w::BindGroup,
     pub blend: Blend,
     pub alpha: AlphaTest,
 }
+impl Draw {
+    pub fn is_skinned(&self) -> bool {
+        matches!(self.source, DrawSource::Skinned(_))
+    }
+}
+
 pub struct Scene {
     pub rt: Option<Arc<RtResources>>,
     pub rt_uniform: RtUniform,
+    /// Screen-space RT lighting resolution scale (`r_wgpu_rt_scale`, default `1.0`).
+    pub rt_scale: f32,
+    /// Optional world-space camera position used for `tcGen environment` even when RT is off.
+    pub camera_pos: Option<[f32; 3]>,
     pub portal_background: bool,
     pub clear_stencil: bool,
     pub viewport: [u32; 4],
     pub uniforms: Uniform,
     pub draws: Vec<Draw>,
+    /// Per-instance transforms, UVs, and storage offsets addressed by `Draw::instance_range`.
+    pub instances: Vec<DrawInstance>,
+    /// Concatenated bone palettes for GPU-skinned entities (`DrawInstance::extra[2]`).
+    pub bones: Vec<GpuBone>,
+    /// Per-entity lighting parameters for GPU-skinned entities (`DrawInstance::extra[3]`).
+    pub entity_lights: Vec<GpuEntityLighting>,
+    /// Immutable map-wide packed RGBA8 baked vertex colors for instanced static props.
+    pub prop_colors: Option<PropColors>,
     pub world: Option<Mesh>,
+    /// Pre-built dynamic mesh fallback (used when `dynamic_vertices`/`dynamic_indices` are empty).
     pub dynamic: Option<Mesh>,
+    /// Per-frame dynamic vertices uploaded into `Pipelines`'s reusable grow-only GPU VB.
+    pub dynamic_vertices: Vec<Vertex>,
+    /// Per-frame dynamic indices uploaded into `Pipelines`'s reusable grow-only GPU IB.
+    pub dynamic_indices: Vec<u32>,
 }
 pub fn depth_format(d: &w::Device) -> w::TextureFormat {
     if d.features().contains(w::Features::DEPTH32FLOAT_STENCIL8) {
@@ -241,9 +488,78 @@ struct ReflectionTargets {
     hits: w::TextureView,
     local: Option<w::TextureView>,
     depth: w::TextureView,
-    camera: w::Buffer,
-    group: w::BindGroup,
 }
+
+struct GrowBuffer {
+    buffer: w::Buffer,
+    capacity: u64,
+    usage: w::BufferUsages,
+    label: &'static str,
+    storage: bool,
+}
+impl GrowBuffer {
+    fn new(
+        d: &w::Device,
+        label: &'static str,
+        initial_bytes: u64,
+        usage: w::BufferUsages,
+        storage: bool,
+    ) -> Self {
+        let capacity = initial_bytes.max(16).next_power_of_two();
+        let usage = usage | w::BufferUsages::COPY_DST;
+        let buffer = d.create_buffer(&w::BufferDescriptor {
+            label: Some(label),
+            size: capacity,
+            usage,
+            mapped_at_creation: false,
+        });
+        Self {
+            buffer,
+            capacity,
+            usage,
+            label,
+            storage,
+        }
+    }
+    /// Uploads `bytes`, reallocating to next power of two only if `bytes.len() > capacity`.
+    /// Returns `(ok, reallocated)`.
+    fn write(&mut self, d: &w::Device, q: &w::Queue, bytes: &[u8]) -> (bool, bool) {
+        if bytes.is_empty() {
+            return (true, false);
+        }
+        let needed = bytes.len() as u64;
+        let limits = d.limits();
+        let max_size = if self.storage {
+            limits
+                .max_buffer_size
+                .min(u64::from(limits.max_storage_buffer_binding_size))
+        } else {
+            limits.max_buffer_size
+        };
+        if needed > max_size {
+            return (false, false);
+        }
+        let mut reallocated = false;
+        if needed > self.capacity {
+            let next = needed
+                .checked_next_power_of_two()
+                .unwrap_or(max_size)
+                .min(max_size);
+            self.buffer = d.create_buffer(&w::BufferDescriptor {
+                label: Some(self.label),
+                size: next,
+                usage: self.usage,
+                mapped_at_creation: false,
+            });
+            self.capacity = next;
+            reallocated = true;
+        }
+        q.write_buffer(&self.buffer, 0, bytes);
+        (true, reallocated)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn camera_group(
     d: &w::Device,
     layout: &w::BindGroupLayout,
@@ -251,6 +567,10 @@ fn camera_group(
     hits: &w::TextureView,
     visibility: &w::TextureView,
     local: &w::TextureView,
+    instances: &w::Buffer,
+    prop_colors: &w::Buffer,
+    bones: &w::Buffer,
+    entity_lights: &w::Buffer,
 ) -> w::BindGroup {
     d.create_bind_group(&w::BindGroupDescriptor {
         label: Some("scene camera"),
@@ -271,6 +591,22 @@ fn camera_group(
             w::BindGroupEntry {
                 binding: 3,
                 resource: w::BindingResource::TextureView(local),
+            },
+            w::BindGroupEntry {
+                binding: 4,
+                resource: instances.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 5,
+                resource: prop_colors.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 6,
+                resource: bones.as_entire_binding(),
+            },
+            w::BindGroupEntry {
+                binding: 7,
+                resource: entity_lights.as_entire_binding(),
             },
         ],
     })
@@ -298,20 +634,8 @@ fn reflection_texture(
     .create_view(&Default::default())
 }
 impl ReflectionTargets {
-    fn new(
-        d: &w::Device,
-        layout: &w::BindGroupLayout,
-        empty: &w::TextureView,
-        size: [u32; 2],
-        layers: u32,
-    ) -> Self {
+    fn new(d: &w::Device, size: [u32; 2], layers: u32) -> Self {
         let extent = [size[0], size[1] * layers];
-        let camera = d.create_buffer(&w::BufferDescriptor {
-            label: Some("reflection camera"),
-            size: size_of::<Uniform>() as u64,
-            usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         Self {
             size,
             local: (layers == 1).then(|| {
@@ -334,11 +658,149 @@ impl ReflectionTargets {
                 w::TextureFormat::Depth32Float,
                 w::TextureUsages::RENDER_ATTACHMENT,
             ),
-            group: camera_group(d, layout, &camera, empty, empty, empty),
-            camera,
         }
     }
 }
+
+/// Initial per-scene GPU buffer ring capacity rotated across scenes encoded in the same
+/// submission (e.g. portal sky + main view) so `queue.write_buffer` never clobbers an earlier
+/// scene and steady-state frames perform zero buffer or bind-group allocations. Grows lazily
+/// if a single command submission encodes more than `RING_SLOTS` scenes.
+const RING_SLOTS: usize = 4;
+
+struct SceneSlot {
+    uniform_buf: w::Buffer,
+    sky_uniform_buf: w::Buffer,
+    instance_buf: GrowBuffer,
+    dynamic_vb: GrowBuffer,
+    dynamic_ib: GrowBuffer,
+    bone_palette_buf: GrowBuffer,
+    entity_light_buf: GrowBuffer,
+    cached_prop_colors: w::Buffer,
+    cached_refl: w::TextureView,
+    cached_vis: w::TextureView,
+    cached_local: w::TextureView,
+    main_group: w::BindGroup,
+    sky_group: w::BindGroup,
+    seed_group: w::BindGroup,
+}
+impl SceneSlot {
+    fn new(
+        d: &w::Device,
+        q: &w::Queue,
+        layout: &w::BindGroupLayout,
+        empty_hits: &w::TextureView,
+        empty_prop_colors: &w::Buffer,
+    ) -> Self {
+        let uniform_desc = |label| w::BufferDescriptor {
+            label: Some(label),
+            size: size_of::<GpuUniform>() as u64,
+            usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        };
+        let uniform_buf = d.create_buffer(&uniform_desc("scene uniforms"));
+        let sky_uniform_buf = d.create_buffer(&uniform_desc("sky uniforms"));
+        let instance_buf = GrowBuffer::new(
+            d,
+            "draw instances",
+            (size_of::<DrawInstance>() * 16) as u64,
+            w::BufferUsages::STORAGE,
+            true,
+        );
+        let dynamic_vb = GrowBuffer::new(
+            d,
+            "dynamic vertices",
+            (size_of::<Vertex>() * 64) as u64,
+            w::BufferUsages::VERTEX,
+            false,
+        );
+        let dynamic_ib = GrowBuffer::new(
+            d,
+            "dynamic indices",
+            (size_of::<u32>() * 128) as u64,
+            w::BufferUsages::INDEX,
+            false,
+        );
+        let bone_palette_buf = GrowBuffer::new(
+            d,
+            "bone palettes",
+            size_of::<GpuBone>() as u64,
+            w::BufferUsages::STORAGE,
+            true,
+        );
+        q.write_buffer(
+            &bone_palette_buf.buffer,
+            0,
+            bytemuck::bytes_of(&GpuBone::IDENTITY),
+        );
+        let entity_light_buf = GrowBuffer::new(
+            d,
+            "entity lights",
+            size_of::<GpuEntityLighting>() as u64,
+            w::BufferUsages::STORAGE,
+            true,
+        );
+        q.write_buffer(
+            &entity_light_buf.buffer,
+            0,
+            bytemuck::bytes_of(&GpuEntityLighting::unlit([255; 4])),
+        );
+        let main_group = camera_group(
+            d,
+            layout,
+            &uniform_buf,
+            empty_hits,
+            empty_hits,
+            empty_hits,
+            &instance_buf.buffer,
+            empty_prop_colors,
+            &bone_palette_buf.buffer,
+            &entity_light_buf.buffer,
+        );
+        let sky_group = camera_group(
+            d,
+            layout,
+            &sky_uniform_buf,
+            empty_hits,
+            empty_hits,
+            empty_hits,
+            &instance_buf.buffer,
+            empty_prop_colors,
+            &bone_palette_buf.buffer,
+            &entity_light_buf.buffer,
+        );
+        let seed_group = camera_group(
+            d,
+            layout,
+            &uniform_buf,
+            empty_hits,
+            empty_hits,
+            empty_hits,
+            &instance_buf.buffer,
+            empty_prop_colors,
+            &bone_palette_buf.buffer,
+            &entity_light_buf.buffer,
+        );
+        Self {
+            uniform_buf,
+            sky_uniform_buf,
+            instance_buf,
+            dynamic_vb,
+            dynamic_ib,
+            bone_palette_buf,
+            entity_light_buf,
+            cached_prop_colors: empty_prop_colors.clone(),
+            cached_refl: empty_hits.clone(),
+            cached_vis: empty_hits.clone(),
+            cached_local: empty_hits.clone(),
+            main_group,
+            sky_group,
+            seed_group,
+        }
+    }
+}
+
+type PipelineKey = (Blend, AlphaTest, Layer, Stage, CullMode, bool, bool);
 
 pub struct Pipelines {
     pub rt_layout: w::BindGroupLayout,
@@ -348,9 +810,15 @@ pub struct Pipelines {
     format: w::TextureFormat,
     uniforms: w::BindGroupLayout,
     empty_hits: w::TextureView,
+    empty_prop_colors: w::Buffer,
     reflections: Option<ReflectionTargets>,
     visibility: Option<ReflectionTargets>,
-    pipelines: HashMap<(Blend, AlphaTest, Layer, Stage), w::RenderPipeline>,
+    pipelines: HashMap<PipelineKey, w::RenderPipeline>,
+    slots: Vec<SceneSlot>,
+    ring_cursor: usize,
+    submission_used: usize,
+    scratch_instances: Vec<DrawInstance>,
+    scratch_ranges: Vec<Range<u32>>,
     samples: u32,
     depth: Option<Depth>,
     screen: Option<crate::rt_screen::ScreenRt>,
@@ -373,6 +841,17 @@ impl Pipelines {
             },
             count: None,
         };
+        let storage_ro = w::BufferBindingType::Storage { read_only: true };
+        let storage_entry = |binding, visibility, min_size| w::BindGroupLayoutEntry {
+            binding,
+            visibility,
+            ty: w::BindingType::Buffer {
+                ty: storage_ro,
+                has_dynamic_offset: false,
+                min_binding_size: std::num::NonZeroU64::new(min_size as u64),
+            },
+            count: None,
+        };
         let uniforms = d.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
             label: Some("camera and lights"),
             entries: &[
@@ -382,13 +861,21 @@ impl Pipelines {
                     ty: w::BindingType::Buffer {
                         ty: w::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
-                        min_binding_size: std::num::NonZeroU64::new(size_of::<Uniform>() as u64),
+                        min_binding_size: std::num::NonZeroU64::new(size_of::<GpuUniform>() as u64),
                     },
                     count: None,
                 },
                 sampled(1),
                 sampled(2),
                 sampled(3),
+                storage_entry(
+                    4,
+                    w::ShaderStages::VERTEX_FRAGMENT,
+                    size_of::<DrawInstance>(),
+                ),
+                storage_entry(5, w::ShaderStages::VERTEX, size_of::<u32>()),
+                storage_entry(6, w::ShaderStages::VERTEX, size_of::<GpuBone>()),
+                storage_entry(7, w::ShaderStages::VERTEX, size_of::<GpuEntityLighting>()),
             ],
         });
         let buffer = |ty, size| w::BindingType::Buffer {
@@ -402,12 +889,11 @@ impl Pipelines {
             count: None,
             visibility: w::ShaderStages::FRAGMENT,
         };
-        let storage = w::BufferBindingType::Storage { read_only: true };
         let rt_layout = d.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
             label: Some("RT world"),
             entries: &[
-                entry(0, buffer(storage, size_of::<BvhNode>())),
-                entry(1, buffer(storage, size_of::<BvhTri>())),
+                entry(0, buffer(storage_ro, size_of::<BvhNode>())),
+                entry(1, buffer(storage_ro, size_of::<BvhTri>())),
                 entry(
                     2,
                     buffer(w::BufferBindingType::Uniform, size_of::<RtUniform>()),
@@ -447,7 +933,21 @@ impl Pipelines {
                 .into(),
             ),
         });
-        Self {
+        let empty_hits = reflection_texture(
+            d,
+            [1, 1],
+            w::TextureFormat::Rgba32Float,
+            w::TextureUsages::TEXTURE_BINDING,
+        );
+        let empty_prop_colors = d.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: Some("empty prop colors"),
+            contents: bytemuck::bytes_of(&0xFFFF_FFFFu32),
+            usage: w::BufferUsages::STORAGE,
+        });
+        let slots = (0..RING_SLOTS)
+            .map(|_| SceneSlot::new(d, q, &uniforms, &empty_hits, &empty_prop_colors))
+            .collect();
+        let mut this = Self {
             rt_layout,
             empty_rt,
             layout,
@@ -455,24 +955,152 @@ impl Pipelines {
             format,
             uniforms,
             pipelines: HashMap::new(),
-            empty_hits: reflection_texture(
-                d,
-                [1, 1],
-                w::TextureFormat::Rgba32Float,
-                w::TextureUsages::TEXTURE_BINDING,
-            ),
+            empty_hits,
+            empty_prop_colors,
             reflections: None,
             visibility: None,
+            slots,
+            ring_cursor: 0,
+            submission_used: 0,
+            scratch_instances: Vec::new(),
+            scratch_ranges: Vec::new(),
             depth: None,
             screen: None,
             samples,
+        };
+        this.prewarm(d);
+        this
+    }
+
+    /// Marks the start of a new command encoder submission so previously submitted ring slots
+    /// may be reused safely.
+    pub fn begin_submission(&mut self) {
+        self.submission_used = 0;
+    }
+
+    /// Precompiles the most common gameplay render pipelines up front to avoid mid-frame PSO hitches.
+    pub fn prewarm(&mut self, d: &w::Device) {
+        for skinned in [false, true] {
+            for cull in [CullMode::Back, CullMode::None] {
+                for alpha in [
+                    AlphaTest::None,
+                    AlphaTest::GreaterZero,
+                    AlphaTest::AtLeastHalf,
+                ] {
+                    self.prepare(
+                        d,
+                        (
+                            Blend::OPAQUE,
+                            alpha,
+                            Layer::World,
+                            Stage::RasterOnly,
+                            cull,
+                            false,
+                            skinned,
+                        ),
+                    );
+                }
+                for alpha in [AlphaTest::None, AlphaTest::GreaterZero] {
+                    self.prepare(
+                        d,
+                        (
+                            Blend::ALPHA,
+                            alpha,
+                            Layer::World,
+                            Stage::RasterOnly,
+                            cull,
+                            false,
+                            skinned,
+                        ),
+                    );
+                }
+                self.prepare(
+                    d,
+                    (
+                        Blend::ADD,
+                        AlphaTest::None,
+                        Layer::World,
+                        Stage::RasterOnly,
+                        cull,
+                        false,
+                        skinned,
+                    ),
+                );
+                self.prepare(
+                    d,
+                    (
+                        Blend::ALPHA,
+                        AlphaTest::None,
+                        Layer::Viewmodel,
+                        Stage::RasterOnly,
+                        cull,
+                        false,
+                        skinned,
+                    ),
+                );
+            }
+            self.prepare(
+                d,
+                (
+                    Blend::OPAQUE,
+                    AlphaTest::None,
+                    Layer::Viewmodel,
+                    Stage::RasterOnly,
+                    CullMode::Back,
+                    false,
+                    skinned,
+                ),
+            );
+        }
+        for cull in [CullMode::Back, CullMode::None] {
+            self.prepare(
+                d,
+                (
+                    Blend::FILTER,
+                    AlphaTest::None,
+                    Layer::World,
+                    Stage::RasterOnly,
+                    cull,
+                    false,
+                    false,
+                ),
+            );
+        }
+        for blend in [Blend::OPAQUE, Blend::ALPHA] {
+            self.prepare(
+                d,
+                (
+                    blend,
+                    AlphaTest::None,
+                    Layer::World,
+                    Stage::RasterOnly,
+                    CullMode::Back,
+                    true,
+                    false,
+                ),
+            );
+        }
+        for blend in [Blend::OPAQUE, Blend::ALPHA, Blend::ADD] {
+            self.prepare(
+                d,
+                (
+                    blend,
+                    AlphaTest::None,
+                    Layer::Sky,
+                    Stage::RasterOnly,
+                    CullMode::None,
+                    false,
+                    false,
+                ),
+            );
         }
     }
-    fn prepare(&mut self, d: &w::Device, key: (Blend, AlphaTest, Layer, Stage)) {
+
+    fn prepare(&mut self, d: &w::Device, key: PipelineKey) {
         if self.pipelines.contains_key(&key) {
             return;
         }
-        let (blend, alpha, layer, stage) = key;
+        let (blend, alpha, layer, stage, cull, polygon_offset, skinned) = key;
         let seed = matches!(stage, Stage::ReflectionSeed | Stage::VisibilitySeed);
         let shadow = layer == Layer::ShadowFinish;
         let constants = HashMap::from([
@@ -526,23 +1154,33 @@ impl Pipelines {
                 } else {
                     Default::default()
                 },
-                bias: Default::default(),
+                bias: if polygon_offset {
+                    w::DepthBiasState {
+                        constant: -2,
+                        slope_scale: -2.0,
+                        clamp: 0.0,
+                    }
+                } else {
+                    Default::default()
+                },
             }
         };
-        let attributes = w::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Float32x2,3=>Unorm8x4];
-        let transforms = w::vertex_attr_array![4=>Float32x4,5=>Float32x4];
-        let buffers = [
-            w::VertexBufferLayout {
-                array_stride: size_of::<Vertex>() as u64,
-                step_mode: w::VertexStepMode::Vertex,
-                attributes: &attributes,
-            },
-            w::VertexBufferLayout {
-                array_stride: size_of::<DrawInstance>() as u64,
-                step_mode: w::VertexStepMode::Instance,
-                attributes: &transforms,
-            },
+        let static_attributes =
+            w::vertex_attr_array![0=>Float32x3, 1=>Float32x2, 2=>Float32x2, 3=>Unorm8x4];
+        let skinned_attributes = w::vertex_attr_array![
+            0=>Float32x4, 1=>Float32x4, 2=>Float32x4, 3=>Float32x4,
+            4=>Uint32x4, 5=>Float32x3, 6=>Float32x2
         ];
+        let static_buffers = [w::VertexBufferLayout {
+            array_stride: size_of::<Vertex>() as u64,
+            step_mode: w::VertexStepMode::Vertex,
+            attributes: &static_attributes,
+        }];
+        let skinned_buffers = [w::VertexBufferLayout {
+            array_stride: size_of::<SkinnedVertex>() as u64,
+            step_mode: w::VertexStepMode::Vertex,
+            attributes: &skinned_attributes,
+        }];
         let color_targets = [
             Some(w::ColorTargetState {
                 format: if seed {
@@ -555,16 +1193,44 @@ impl Pipelines {
             }),
             Some(w::TextureFormat::Rgba16Float.into()),
         ];
+        // Quake 3 / OpenMoHAA BSP, terrain, patch, and TIKI front faces wind clockwise in
+        // WebGPU screen space (matching GL1's GL_CCW + glCullFace(GL_FRONT) for CT_FRONT_SIDED).
+        // Skybox/clouds and shadow-finish quads disable culling.
+        let cull_mode = if matches!(layer, Layer::Sky | Layer::ShadowFinish) {
+            None
+        } else {
+            match cull {
+                CullMode::Back => Some(w::Face::Back),
+                CullMode::Front => Some(w::Face::Front),
+                CullMode::None => None,
+            }
+        };
         let pipeline = d.create_render_pipeline(&w::RenderPipelineDescriptor {
-            label: Some("world stage"),
+            label: Some(if skinned {
+                "world stage (skinned)"
+            } else {
+                "world stage"
+            }),
             layout: Some(&self.layout),
             vertex: w::VertexState {
                 module: &self.shader,
-                entry_point: Some("vs"),
+                entry_point: Some(if skinned { "vs_skinned" } else { "vs" }),
                 compilation_options: Default::default(),
-                buffers: &buffers,
+                buffers: if skinned {
+                    &skinned_buffers
+                } else {
+                    &static_buffers
+                },
             },
-            primitive: Default::default(),
+            primitive: w::PrimitiveState {
+                topology: w::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: w::FrontFace::Cw,
+                cull_mode,
+                unclipped_depth: false,
+                polygon_mode: w::PolygonMode::Fill,
+                conservative: false,
+            },
             depth_stencil: Some(depth),
             multisample: w::MultisampleState {
                 count: if seed { 1 } else { self.samples },
@@ -634,14 +1300,20 @@ impl Pipelines {
         }
 
         let rt = &scene.rt_uniform;
+        let rt_scale = if scene.rt_scale > 0. && scene.rt_scale.is_finite() {
+            scene.rt_scale
+        } else {
+            1.0
+        };
         let settings = (rt.counts[0] != 0
             && rt.counts[2] != 0
             && (rt.params[0] > 0.001 || rt.params[1] > 0.001 || rt.effects[0] > 0.001))
             .then(|| {
-                crate::rt_screen::Settings::new(
+                crate::rt_screen::Settings::new_scaled(
                     scene.uniforms.matrix,
                     scene.viewport,
                     scene.uniforms.fog,
+                    rt_scale,
                 )
             })
             .flatten();
@@ -650,7 +1322,7 @@ impl Pipelines {
             && (settings.is_some() || width >= 64)
             && rt.params[2] > 0.001
             && scene.draws.iter().any(|d| d.rt_mat[0] > 0.01);
-        let key = |draw: &Draw| {
+        let key = |draw: &Draw| -> PipelineKey {
             (
                 draw.blend,
                 draw.alpha,
@@ -670,13 +1342,26 @@ impl Pipelines {
                 } else {
                     Stage::Color
                 },
+                draw.cull,
+                draw.polygon_offset,
+                draw.is_skinned(),
             )
         };
         let shade_cache = rt.counts[0] != 0
             && (rt.counts[3] > 0
                 || (settings.is_some() && rt.effects[3] > 0.)
                 || (rt.params[0] > 0.001 && (rt.effects[1] > 0.0 || scene.uniforms.counts[0] > 0)));
-        let seed_key = |draw: &Draw, stage| (Blend::OPAQUE, draw.alpha, Layer::World, stage);
+        let seed_key = |draw: &Draw, stage| -> PipelineKey {
+            (
+                Blend::OPAQUE,
+                draw.alpha,
+                Layer::World,
+                stage,
+                draw.cull,
+                draw.polygon_offset,
+                draw.is_skinned(),
+            )
+        };
         for draw in &scene.draws {
             self.prepare(d, key(draw));
             if cached && draw.rt_mat[0] > 0.01 {
@@ -686,75 +1371,182 @@ impl Pipelines {
                 self.prepare(d, seed_key(draw, Stage::VisibilitySeed));
             }
         }
-        let targets = |slot: &mut Option<ReflectionTargets>, size, layers| {
-            let cache = slot.get_or_insert_with(|| {
-                ReflectionTargets::new(d, &self.uniforms, &self.empty_hits, size, layers)
-            });
-            q.write_buffer(&cache.camera, 0, bytemuck::bytes_of(&scene.uniforms));
-        };
         if cached {
-            targets(
-                &mut self.reflections,
-                [(width / 4).clamp(2, 384), (height / 4).clamp(2, 216)],
-                3,
-            );
+            self.reflections.get_or_insert_with(|| {
+                ReflectionTargets::new(
+                    d,
+                    [(width / 4).clamp(2, 384), (height / 4).clamp(2, 216)],
+                    3,
+                )
+            });
         }
         if shade_cache {
-            targets(
-                &mut self.visibility,
-                [(width / 2).clamp(2, 224), (height / 2).clamp(2, 126)],
-                1,
-            );
+            self.visibility.get_or_insert_with(|| {
+                ReflectionTargets::new(
+                    d,
+                    [(width / 2).clamp(2, 224), (height / 2).clamp(2, 126)],
+                    1,
+                )
+            });
         }
         let reflections = self.reflections.as_ref().filter(|_| cached);
         let visibility = self.visibility.as_ref().filter(|_| shade_cache);
-        let uniform_group = |value: &Uniform| {
-            let uniform = d.create_buffer_init(&w::util::BufferInitDescriptor {
-                label: Some("scene uniforms"),
-                contents: bytemuck::bytes_of(value),
-                usage: w::BufferUsages::UNIFORM,
-            });
-            camera_group(
+
+        // Assemble contiguous instance buffer data without per-frame heap allocation.
+        self.scratch_instances.clear();
+        self.scratch_instances.extend_from_slice(&scene.instances);
+        let base_instance_count = self.scratch_instances.len() as u32;
+        self.scratch_ranges.clear();
+        self.scratch_ranges.reserve(scene.draws.len());
+        for draw in &scene.draws {
+            if let Some(range) = &draw.instance_range {
+                let start = range.start.min(base_instance_count);
+                let end = range.end.min(base_instance_count);
+                self.scratch_ranges.push(start..end);
+            } else {
+                let idx = self.scratch_instances.len() as u32;
+                self.scratch_instances.push(DrawInstance::world(
+                    draw.uv_row0,
+                    draw.uv_row1,
+                    draw.rt_mat,
+                    draw.tc_gen,
+                ));
+                self.scratch_ranges.push(idx..idx + 1);
+            }
+        }
+
+        let slot_idx = if self.submission_used >= self.slots.len() {
+            self.slots.push(SceneSlot::new(
+                d,
+                q,
+                &self.uniforms,
+                &self.empty_hits,
+                &self.empty_prop_colors,
+            ));
+            self.slots.len() - 1
+        } else {
+            let idx = self.ring_cursor % self.slots.len();
+            self.ring_cursor = (idx + 1) % self.slots.len();
+            idx
+        };
+        self.submission_used += 1;
+        let slot = &mut self.slots[slot_idx];
+
+        let cam_pos = scene.camera_pos.unwrap_or([
+            scene.rt_uniform.camera_pos[0],
+            scene.rt_uniform.camera_pos[1],
+            scene.rt_uniform.camera_pos[2],
+        ]);
+        let gpu_uniform = GpuUniform::from_uniform(&scene.uniforms, cam_pos);
+        q.write_buffer(&slot.uniform_buf, 0, bytemuck::bytes_of(&gpu_uniform));
+        let has_sky = scene.draws.iter().any(|d| d.layer == Layer::Sky);
+        if has_sky {
+            let sky_uniform = GpuUniform::from_uniform(
+                &Uniform {
+                    matrix: crate::sky::far_depth_matrix(scene.uniforms.matrix),
+                    counts: [0; 4],
+                    fog: [0.; 2],
+                    ..scene.uniforms
+                },
+                cam_pos,
+            );
+            q.write_buffer(&slot.sky_uniform_buf, 0, bytemuck::bytes_of(&sky_uniform));
+        }
+
+        let mut storage_reallocated = false;
+        let (instances_ok, inst_realloc) =
+            slot.instance_buf
+                .write(d, q, bytemuck::cast_slice(&self.scratch_instances));
+        storage_reallocated |= inst_realloc;
+
+        let mut dynamic_uploaded = false;
+        if !scene.dynamic_vertices.is_empty() && !scene.dynamic_indices.is_empty() {
+            let (vb_ok, _) =
+                slot.dynamic_vb
+                    .write(d, q, bytemuck::cast_slice(&scene.dynamic_vertices));
+            let (ib_ok, _) =
+                slot.dynamic_ib
+                    .write(d, q, bytemuck::cast_slice(&scene.dynamic_indices));
+            dynamic_uploaded = vb_ok && ib_ok;
+        }
+        if !scene.bones.is_empty() {
+            let (_, realloc) =
+                slot.bone_palette_buf
+                    .write(d, q, bytemuck::cast_slice(&scene.bones));
+            storage_reallocated |= realloc;
+        }
+        if !scene.entity_lights.is_empty() {
+            let (_, realloc) =
+                slot.entity_light_buf
+                    .write(d, q, bytemuck::cast_slice(&scene.entity_lights));
+            storage_reallocated |= realloc;
+        }
+
+        let prop_buf = scene
+            .prop_colors
+            .as_ref()
+            .map_or(&self.empty_prop_colors, |p| &p.buf);
+        let refl_view = reflections.map_or(&self.empty_hits, |r| &r.hits);
+        let vis_view = visibility.map_or(&self.empty_hits, |r| &r.hits);
+        let local_view = visibility
+            .and_then(|r| r.local.as_ref())
+            .unwrap_or(&self.empty_hits);
+
+        let storage_changed = storage_reallocated || slot.cached_prop_colors != *prop_buf;
+        let textures_changed = slot.cached_refl != *refl_view
+            || slot.cached_vis != *vis_view
+            || slot.cached_local != *local_view;
+        if storage_changed {
+            slot.cached_prop_colors = prop_buf.clone();
+            slot.sky_group = camera_group(
                 d,
                 &self.uniforms,
-                &uniform,
-                reflections.map_or(&self.empty_hits, |r| &r.hits),
-                visibility.map_or(&self.empty_hits, |r| &r.hits),
-                visibility
-                    .and_then(|r| r.local.as_ref())
-                    .unwrap_or(&self.empty_hits),
-            )
-        };
-        let group = uniform_group(&scene.uniforms);
-        let sky_group = scene.draws.iter().any(|d| d.layer == Layer::Sky).then(|| {
-            uniform_group(&Uniform {
-                matrix: crate::sky::far_depth_matrix(scene.uniforms.matrix),
-                counts: [0; 4],
-                fog: [0.; 2],
-                ..scene.uniforms
-            })
-        });
-        let transforms: Vec<_> = scene
-            .draws
-            .iter()
-            .map(|d| DrawInstance {
-                uv_transform: d.uv_transform,
-                rt_mat: d.rt_mat,
-            })
-            .collect();
-        let transform_buffer = (!transforms.is_empty()).then(|| {
-            d.create_buffer_init(&w::util::BufferInitDescriptor {
-                label: Some("material texture transforms"),
-                contents: bytemuck::cast_slice(&transforms),
-                usage: w::BufferUsages::VERTEX,
-            })
-        });
+                &slot.sky_uniform_buf,
+                &self.empty_hits,
+                &self.empty_hits,
+                &self.empty_hits,
+                &slot.instance_buf.buffer,
+                prop_buf,
+                &slot.bone_palette_buf.buffer,
+                &slot.entity_light_buf.buffer,
+            );
+            slot.seed_group = camera_group(
+                d,
+                &self.uniforms,
+                &slot.uniform_buf,
+                &self.empty_hits,
+                &self.empty_hits,
+                &self.empty_hits,
+                &slot.instance_buf.buffer,
+                prop_buf,
+                &slot.bone_palette_buf.buffer,
+                &slot.entity_light_buf.buffer,
+            );
+        }
+        if storage_changed || textures_changed {
+            slot.cached_refl = refl_view.clone();
+            slot.cached_vis = vis_view.clone();
+            slot.cached_local = local_view.clone();
+            slot.main_group = camera_group(
+                d,
+                &self.uniforms,
+                &slot.uniform_buf,
+                refl_view,
+                vis_view,
+                local_view,
+                &slot.instance_buf.buffer,
+                prop_buf,
+                &slot.bone_palette_buf.buffer,
+                &slot.entity_light_buf.buffer,
+            );
+        }
+
         let screen = settings.as_ref().map(|settings| {
             let screen = self.screen.get_or_insert_with(|| {
                 crate::rt_screen::ScreenRt::new(d, &self.rt_layout, self.format, self.samples)
             });
             let local = visibility.and_then(|r| r.local.as_ref());
-            screen.prepare(
+            screen.prepare_scaled(
                 d,
                 q,
                 &self.depth.as_ref().unwrap().sampled,
@@ -764,9 +1556,13 @@ impl Pipelines {
                 ],
                 settings,
                 size,
+                rt_scale,
             );
             &*screen
         });
+        let slot = &self.slots[slot_idx];
+        let pipelines = &self.pipelines;
+        let scratch_ranges = &self.scratch_ranges;
         let rt_group = &scene.rt.as_deref().unwrap_or(&self.empty_rt).group;
         let split = screen.is_some() && scene.draws.iter().any(|d| d.layer == Layer::Viewmodel);
         let draw_scene =
@@ -774,14 +1570,21 @@ impl Pipelines {
                 let [x, y, w, h] = area;
                 pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0., 1.);
                 pass.set_scissor_rect(x, y, w, h);
-
-                pass.set_bind_group(3, rt_group, &[]);
-                if let Some(buffer) = &transform_buffer {
-                    pass.set_vertex_buffer(1, buffer.slice(..));
+                if !instances_ok {
+                    return;
                 }
-                let mut source = None;
-                let mut layer = None;
+                pass.set_bind_group(3, rt_group, &[]);
+                let mut bound_layer: Option<Layer> = None;
+                let mut bound_vb: Option<&w::Buffer> = None;
+                let mut bound_ib: Option<&w::Buffer> = None;
+                let mut bound_pipeline: Option<PipelineKey> = None;
+                let mut bound_diffuse: Option<&w::BindGroup> = None;
+                let mut bound_lightmap: Option<&w::BindGroup> = None;
                 for (index, draw) in scene.draws.iter().enumerate() {
+                    let instances = scratch_ranges[index].clone();
+                    if instances.is_empty() || draw.indices.is_empty() {
+                        continue;
+                    }
                     if (stage == Stage::ReflectionSeed
                         && (draw.rt_mat[0] <= 0.01 || y / h != draw.rt_mat[2] as u32))
                         || (stage == Stage::VisibilitySeed && draw.rt_mat[3] <= 0.)
@@ -791,18 +1594,33 @@ impl Pipelines {
                     {
                         continue;
                     }
-                    if layer != Some(draw.layer) {
-                        layer = Some(draw.layer);
+                    let (vb, ib) = match &draw.source {
+                        DrawSource::World => match scene.world.as_ref() {
+                            Some(mesh) => (&mesh.vb, &mesh.ib),
+                            None => continue,
+                        },
+                        DrawSource::Dynamic => {
+                            if dynamic_uploaded {
+                                (&slot.dynamic_vb.buffer, &slot.dynamic_ib.buffer)
+                            } else if let Some(mesh) = scene.dynamic.as_ref() {
+                                (&mesh.vb, &mesh.ib)
+                            } else {
+                                continue;
+                            }
+                        }
+                        DrawSource::Mesh(mesh) => (&mesh.vb, &mesh.ib),
+                        DrawSource::Skinned(mesh) => (&mesh.vb, &mesh.ib),
+                    };
+                    if bound_layer != Some(draw.layer) {
+                        bound_layer = Some(draw.layer);
                         pass.set_bind_group(
                             2,
-                            if stage == Stage::VisibilitySeed {
-                                &visibility.unwrap().group
-                            } else if stage == Stage::ReflectionSeed {
-                                &reflections.unwrap().group
+                            if matches!(stage, Stage::VisibilitySeed | Stage::ReflectionSeed) {
+                                &slot.seed_group
                             } else if draw.layer == Layer::Sky {
-                                sky_group.as_ref().unwrap()
+                                &slot.sky_group
                             } else {
-                                &group
+                                &slot.main_group
                             },
                             &[],
                         );
@@ -819,29 +1637,32 @@ impl Pipelines {
                             },
                         );
                     }
-                    if source != Some(draw.dynamic) {
-                        let Some(mesh) = (if draw.dynamic {
-                            &scene.dynamic
-                        } else {
-                            &scene.world
-                        })
-                        .as_ref() else {
-                            continue;
-                        };
-                        pass.set_vertex_buffer(0, mesh.vb.slice(..));
-                        pass.set_index_buffer(mesh.ib.slice(..), w::IndexFormat::Uint32);
-                        source = Some(draw.dynamic);
+                    if bound_vb != Some(vb) {
+                        pass.set_vertex_buffer(0, vb.slice(..));
+                        bound_vb = Some(vb);
                     }
-                    pass.set_pipeline(
-                        &self.pipelines[&if stage == Stage::Color {
-                            key(draw)
-                        } else {
-                            seed_key(draw, stage)
-                        }],
-                    );
-                    pass.set_bind_group(0, &draw.diffuse, &[]);
-                    pass.set_bind_group(1, &draw.lightmap, &[]);
-                    pass.draw_indexed(draw.indices.clone(), 0, index as u32..index as u32 + 1);
+                    if bound_ib != Some(ib) {
+                        pass.set_index_buffer(ib.slice(..), w::IndexFormat::Uint32);
+                        bound_ib = Some(ib);
+                    }
+                    let pkey = if stage == Stage::Color {
+                        key(draw)
+                    } else {
+                        seed_key(draw, stage)
+                    };
+                    if bound_pipeline != Some(pkey) {
+                        pass.set_pipeline(&pipelines[&pkey]);
+                        bound_pipeline = Some(pkey);
+                    }
+                    if bound_diffuse != Some(&draw.diffuse) {
+                        pass.set_bind_group(0, &draw.diffuse, &[]);
+                        bound_diffuse = Some(&draw.diffuse);
+                    }
+                    if bound_lightmap != Some(&draw.lightmap) {
+                        pass.set_bind_group(1, &draw.lightmap, &[]);
+                        bound_lightmap = Some(&draw.lightmap);
+                    }
+                    pass.draw_indexed(draw.indices.clone(), 0, instances);
                 }
             };
         for (stage, cache) in [
@@ -1092,10 +1913,15 @@ mod gpu_tests {
             }
             draws.push(Draw {
                 rt_mat: [0.; 4],
-                uv_transform: [1., 1., 0., 0.],
+                uv_row0: DrawInstance::IDENTITY_UV_ROW0,
+                uv_row1: DrawInstance::IDENTITY_UV_ROW1,
+                tc_gen: TcGen::Base,
+                cull: CullMode::None,
+                polygon_offset: false,
                 layer: Layer::World,
-                dynamic: false,
+                source: DrawSource::World,
                 indices: start..start + 3,
+                instance_range: None,
                 diffuse: picture(color),
                 lightmap: lm.clone(),
                 blend: Blend::OPAQUE,
@@ -1105,6 +1931,8 @@ mod gpu_tests {
         let scene = Scene {
             rt: None,
             rt_uniform: RtUniform::default(),
+            rt_scale: 1.0,
+            camera_pos: None,
             portal_background: false,
             clear_stencil: false,
             viewport: [0, 0, 4, 4],
@@ -1117,8 +1945,14 @@ mod gpu_tests {
                 foliage: [0.75; 2],
             },
             draws,
+            instances: Vec::new(),
+            bones: Vec::new(),
+            entity_lights: Vec::new(),
+            prop_colors: None,
             world: Mesh::new(&device, &vs, &(0..9).collect::<Vec<_>>()),
             dynamic: None,
+            dynamic_vertices: Vec::new(),
+            dynamic_indices: Vec::new(),
         };
         let target = texture(
             4,
@@ -1199,10 +2033,15 @@ mod gpu_tests {
                 for _ in 0..2 {
                     scene.draws.push(Draw {
                         rt_mat: [0.; 4],
-                        uv_transform: [1., 1., 0., 0.],
+                        uv_row0: DrawInstance::IDENTITY_UV_ROW0,
+                        uv_row1: DrawInstance::IDENTITY_UV_ROW1,
+                        tc_gen: TcGen::Base,
+                        cull: CullMode::None,
+                        polygon_offset: false,
                         layer: Layer::ShadowFinish,
-                        dynamic: false,
+                        source: DrawSource::World,
                         indices: 0..3,
+                        instance_range: None,
                         diffuse: lm.clone(),
                         lightmap: lm.clone(),
                         blend: Blend::FILTER,
@@ -1641,6 +2480,7 @@ mod gpu_tests {
                         );
                         let mut baseline =
                             Pipelines::new(&device, &queue, target.format(), &layout, 1);
+                        baseline.pipelines.clear();
                         baseline.shader = device.create_shader_module(w::ShaderModuleDescriptor {
                             label: Some("pre-RT fragment reference"),
                             source: w::ShaderSource::Wgsl(reference.into()),
@@ -1788,5 +2628,406 @@ mod gpu_tests {
     #[test]
     fn rt_off_matches_pre_rt_pixels() {
         check_rt(RtCheck::Disabled);
+    }
+
+    #[test]
+    fn front_face_winding_and_cull_modes_match_quake_camera() {
+        // Verify mathematically that a Quake front-facing triangle (outward normal pointing
+        // toward camera at origin looking down +X, with +Y left and +Z up) projects CW in NDC
+        // (signed 2D NDC area < 0), matching FrontFace::Cw and GL1 CT_FRONT_SIDED.
+        let mut rd: crate::abi::refdef_t = unsafe { std::mem::zeroed() };
+        rd.width = 16;
+        rd.height = 16;
+        rd.fov_x = 90.;
+        rd.fov_y = 90.;
+        rd.viewaxis = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        let cam = crate::world::Camera::new(&rd, 1.).unwrap();
+        let project = |p: [f32; 3]| -> [f32; 2] {
+            let v = [p[0], p[1], p[2], 1.];
+            let clip: [f32; 4] =
+                std::array::from_fn(|j| (0..4).map(|i| v[i] * cam.matrix[i][j]).sum());
+            [clip[0] / clip[3], clip[1] / clip[3]]
+        };
+        // Facing camera (-X normal): top-left (+Y,+Z) -> top-right (-Y,+Z) -> bottom-right (-Y,-Z) = CW.
+        let cw_tri = [[10., 10., 10.], [10., -10., 10.], [10., -10., -10.]];
+        let [a, b, c] = cw_tri.map(project);
+        let ndc_area_cw = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1]);
+        assert!(
+            ndc_area_cw < 0.,
+            "Quake front face must be CW in NDC: {ndc_area_cw}"
+        );
+
+        // Back-facing (+X normal): reversed order = CCW in NDC (signed area > 0).
+        let ccw_tri = [cw_tri[0], cw_tri[2], cw_tri[1]];
+        let [a2, b2, c2] = ccw_tri.map(project);
+        let ndc_area_ccw = (b2[0] - a2[0]) * (c2[1] - a2[1]) - (c2[0] - a2[0]) * (b2[1] - a2[1]);
+        assert!(
+            ndc_area_ccw > 0.,
+            "Quake back face must be CCW in NDC: {ndc_area_ccw}"
+        );
+
+        test_scene(
+            |device, queue, mut pipelines, mut scene, target, layout, lm| {
+                let cw_quad = [
+                    [10., 100., 100.],
+                    [10., -100., 100.],
+                    [10., -100., -100.],
+                    [10., 100., -100.],
+                ]
+                .map(|xyz| Vertex {
+                    xyz,
+                    color: [255; 4],
+                    ..Default::default()
+                });
+                // Indices 0..6 are CW (front-facing), 6..12 are CCW (back-facing).
+                let indices = [0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2];
+                scene.world = Mesh::new(&device, &cw_quad, &indices);
+                scene.uniforms.matrix = cam.matrix;
+                scene.draws.truncate(1);
+                scene.draws[0].diffuse = test_picture(&device, &queue, &layout, [200, 40, 20, 255]);
+                scene.draws[0].lightmap = test_picture(&device, &queue, &layout, [255; 4]);
+                let _ = lm;
+
+                let mut render = |idx: Range<u32>, cull: CullMode| -> [u8; 4] {
+                    scene.draws[0].indices = idx;
+                    scene.draws[0].cull = cull;
+                    let mut encoder = device.create_command_encoder(&Default::default());
+                    pipelines.encode(
+                        (&device, &queue),
+                        &mut encoder,
+                        (&target.create_view(&Default::default()), None),
+                        [4, 4],
+                        &scene,
+                        false,
+                    );
+                    queue.submit([encoder.finish()]);
+                    crate::capture::read(&device, &queue, &target)
+                        .unwrap()
+                        .get_pixel(2, 2)
+                        .0
+                };
+
+                // Front-facing CW quad: drawn by Back and None, culled by Front.
+                assert_eq!(render(0..6, CullMode::Back)[0], 200);
+                assert_eq!(render(0..6, CullMode::None)[0], 200);
+                assert_eq!(render(0..6, CullMode::Front)[0], 0);
+                // Back-facing CCW quad: culled by Back, drawn by Front and None.
+                assert_eq!(render(6..12, CullMode::Back)[0], 0);
+                assert_eq!(render(6..12, CullMode::Front)[0], 200);
+                assert_eq!(render(6..12, CullMode::None)[0], 200);
+            },
+        );
+    }
+
+    #[test]
+    fn instanced_static_props_gpu_skinning_and_polygon_offset_render_correctly() {
+        test_scene(|device, queue, mut pipelines, mut scene, _, layout, _| {
+            let target = device.create_texture(&w::TextureDescriptor {
+                label: Some("feature readback"),
+                size: w::Extent3d {
+                    width: 8,
+                    height: 8,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: w::TextureDimension::D2,
+                format: w::TextureFormat::Rgba8Unorm,
+                usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let white = test_picture(&device, &queue, &layout, [255; 4]);
+            let mut render = |s: &Scene| {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                pipelines.encode(
+                    (&device, &queue),
+                    &mut encoder,
+                    (&target.create_view(&Default::default()), None),
+                    [8, 8],
+                    s,
+                    false,
+                );
+                queue.submit([encoder.finish()]);
+                crate::capture::read(&device, &queue, &target).unwrap()
+            };
+
+            // 1. Instanced static prop with per-vertex baked RGB color offsets.
+            // Local CW quad covering [0, 1] x [-1, 1] at z=0.5.
+            let local_quad =
+                [[0., 1., 0.5], [1., 1., 0.5], [1., -1., 0.5], [0., -1., 0.5]].map(|xyz| Vertex {
+                    xyz,
+                    color: [255; 4],
+                    ..Default::default()
+                });
+            let prop_mesh = Mesh::new(&device, &local_quad, &[0, 1, 2, 0, 2, 3]).unwrap();
+            let mut color_table = BakedColorTable::new();
+            let left_off = color_table
+                .push_rgb(&[240, 0, 0].repeat(4), 4, |c| c)
+                .unwrap();
+            let right_off = color_table
+                .push_rgb(&[0, 220, 0].repeat(4), 4, |c| c)
+                .unwrap();
+            let left_mat = crate::tiki::entity_matrix(
+                [-1., 0., 0.],
+                [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+                1.,
+            );
+            let right_mat = crate::tiki::entity_matrix(
+                [0., 0., 0.],
+                [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+                1.,
+            );
+            scene.viewport = [0, 0, 8, 8];
+            scene.prop_colors = PropColors::new(&device, color_table.as_slice());
+            scene.instances = vec![
+                DrawInstance::static_prop(
+                    left_mat,
+                    left_off,
+                    DrawInstance::IDENTITY_UV_ROW0,
+                    DrawInstance::IDENTITY_UV_ROW1,
+                    [0.; 4],
+                    TcGen::Base,
+                ),
+                DrawInstance::static_prop(
+                    right_mat,
+                    right_off,
+                    DrawInstance::IDENTITY_UV_ROW0,
+                    DrawInstance::IDENTITY_UV_ROW1,
+                    [0.; 4],
+                    TcGen::Base,
+                ),
+            ];
+            scene.draws = vec![Draw {
+                rt_mat: [0.; 4],
+                uv_row0: DrawInstance::IDENTITY_UV_ROW0,
+                uv_row1: DrawInstance::IDENTITY_UV_ROW1,
+                tc_gen: TcGen::Base,
+                cull: CullMode::Back,
+                polygon_offset: false,
+                layer: Layer::World,
+                source: DrawSource::Mesh(prop_mesh),
+                indices: 0..6,
+                instance_range: Some(0..2),
+                diffuse: white.clone(),
+                lightmap: white.clone(),
+                blend: Blend::OPAQUE,
+                alpha: AlphaTest::None,
+            }];
+            let img = render(&scene);
+            assert!(img.get_pixel(1, 4)[0] >= 238 && img.get_pixel(1, 4)[1] == 0);
+            assert!(img.get_pixel(6, 4)[1] >= 218 && img.get_pixel(6, 4)[0] == 0);
+
+            // 2. GPU-skinned quad transformed by bone palette and lit by GpuEntityLighting.
+            let skinned_verts =
+                [[-1., 1., 0.], [1., 1., 0.], [1., -1., 0.], [-1., -1., 0.]].map(|off| {
+                    SkinnedVertex {
+                        offsets: [[off[0], off[1], off[2], 1.], [0.; 4], [0.; 4], [0.; 4]],
+                        bones: [0; 4],
+                        normal: [0., 0., 1.],
+                        uv: [0., 0.],
+                    }
+                });
+            let skinned_gpu =
+                SkinnedMeshGpu::new(&device, &skinned_verts, &[0, 1, 2, 0, 2, 3]).unwrap();
+            let bone = GpuBone {
+                row0: [1., 0., 0., 0.],
+                row1: [0., 1., 0., 0.],
+                row2: [0., 0., 1., 0.5],
+            };
+            let mut entity_light = GpuEntityLighting::unlit([255; 4]);
+            entity_light.ambient_count = [50., 100., 20., 1.];
+            entity_light.light_axis[0] = [0., 0., 1., 0.];
+            entity_light.light_color[0] = [100., 50., 180., 0.];
+            scene.bones = vec![bone];
+            scene.entity_lights = vec![entity_light];
+            scene.instances = vec![DrawInstance::skinned(
+                crate::tiki::entity_matrix([0.; 3], [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], 1.),
+                0,
+                0,
+                DrawInstance::IDENTITY_UV_ROW0,
+                DrawInstance::IDENTITY_UV_ROW1,
+                [0.; 4],
+                TcGen::Base,
+            )];
+            scene.draws = vec![Draw {
+                rt_mat: [0.; 4],
+                uv_row0: DrawInstance::IDENTITY_UV_ROW0,
+                uv_row1: DrawInstance::IDENTITY_UV_ROW1,
+                tc_gen: TcGen::Base,
+                cull: CullMode::Back,
+                polygon_offset: false,
+                layer: Layer::World,
+                source: DrawSource::Skinned(skinned_gpu),
+                indices: 0..6,
+                instance_range: Some(0..1),
+                diffuse: white.clone(),
+                lightmap: white.clone(),
+                blend: Blend::OPAQUE,
+                alpha: AlphaTest::None,
+            }];
+            let skinned_px = render(&scene).get_pixel(4, 4).0;
+            assert!(
+                skinned_px[0].abs_diff(150) <= 2
+                    && skinned_px[1].abs_diff(150) <= 2
+                    && skinned_px[2].abs_diff(200) <= 2,
+                "unexpected skinned lighting pixel: {skinned_px:?}"
+            );
+
+            // 3. Coplanar decal with polygon_offset=true wins depth test over earlier surface.
+            let coplanar = [
+                [-1., 1., 0.5],
+                [1., 1., 0.5],
+                [1., -1., 0.5],
+                [-1., -1., 0.5],
+            ]
+            .map(|xyz| Vertex {
+                xyz,
+                color: [255; 4],
+                ..Default::default()
+            });
+            scene.dynamic_vertices = coplanar.to_vec();
+            scene.dynamic_indices = vec![0, 1, 2, 0, 2, 3];
+            scene.instances.clear();
+            let red = test_picture(&device, &queue, &layout, [220, 0, 0, 255]);
+            let green = test_picture(&device, &queue, &layout, [0, 220, 0, 255]);
+            scene.draws = vec![
+                Draw {
+                    rt_mat: [0.; 4],
+                    uv_row0: DrawInstance::IDENTITY_UV_ROW0,
+                    uv_row1: DrawInstance::IDENTITY_UV_ROW1,
+                    tc_gen: TcGen::Base,
+                    cull: CullMode::Back,
+                    polygon_offset: false,
+                    layer: Layer::World,
+                    source: DrawSource::Dynamic,
+                    indices: 0..6,
+                    instance_range: None,
+                    diffuse: red,
+                    lightmap: white.clone(),
+                    blend: Blend::OPAQUE,
+                    alpha: AlphaTest::None,
+                },
+                Draw {
+                    rt_mat: [0.; 4],
+                    uv_row0: DrawInstance::IDENTITY_UV_ROW0,
+                    uv_row1: DrawInstance::IDENTITY_UV_ROW1,
+                    tc_gen: TcGen::Base,
+                    cull: CullMode::Back,
+                    polygon_offset: true,
+                    layer: Layer::World,
+                    source: DrawSource::Dynamic,
+                    indices: 0..6,
+                    instance_range: None,
+                    diffuse: green,
+                    lightmap: white,
+                    blend: Blend::OPAQUE,
+                    alpha: AlphaTest::None,
+                },
+            ];
+            let decal_px = render(&scene).get_pixel(4, 4).0;
+            assert!(
+                decal_px[1] >= 218 && decal_px[0] == 0,
+                "polygon_offset decal did not win coplanar depth test: {decal_px:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn ring_slots_grow_beyond_four_scenes_in_one_submission() {
+        test_scene(|device, queue, mut pipelines, mut scene, _, layout, _| {
+            let white = test_picture(&device, &queue, &layout, [255; 4]);
+            let colors: [[u8; 4]; 6] = [
+                [240, 20, 20, 255],
+                [20, 240, 20, 255],
+                [20, 20, 240, 255],
+                [240, 240, 20, 255],
+                [240, 20, 240, 255],
+                [20, 240, 240, 255],
+            ];
+            let target = device.create_texture(&w::TextureDescriptor {
+                label: Some("multi scene target"),
+                size: w::Extent3d {
+                    width: 24,
+                    height: 4,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: w::TextureDimension::D2,
+                format: w::TextureFormat::Rgba8Unorm,
+                usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = target.create_view(&Default::default());
+            scene.dynamic_indices = vec![0, 1, 2, 0, 2, 3];
+            scene.draws = vec![Draw {
+                rt_mat: [0.; 4],
+                uv_row0: DrawInstance::IDENTITY_UV_ROW0,
+                uv_row1: DrawInstance::IDENTITY_UV_ROW1,
+                tc_gen: TcGen::Base,
+                cull: CullMode::Back,
+                polygon_offset: false,
+                layer: Layer::World,
+                source: DrawSource::Dynamic,
+                indices: 0..6,
+                instance_range: None,
+                diffuse: white.clone(),
+                lightmap: white,
+                blend: Blend::OPAQUE,
+                alpha: AlphaTest::None,
+            }];
+            let render_six = |pipelines: &mut Pipelines, scene: &mut Scene| {
+                pipelines.begin_submission();
+                let mut encoder = device.create_command_encoder(&Default::default());
+                for (i, color) in colors.iter().enumerate() {
+                    scene.viewport = [i as u32 * 4, 0, 4, 4];
+                    scene.dynamic_vertices = [
+                        [-1., 1., 0.5],
+                        [1., 1., 0.5],
+                        [1., -1., 0.5],
+                        [-1., -1., 0.5],
+                    ]
+                    .map(|xyz| Vertex {
+                        xyz,
+                        color: *color,
+                        ..Default::default()
+                    })
+                    .to_vec();
+                    pipelines.encode(
+                        (&device, &queue),
+                        &mut encoder,
+                        (&view, None),
+                        [24, 4],
+                        scene,
+                        i > 0,
+                    );
+                }
+                queue.submit([encoder.finish()]);
+                crate::capture::read(&device, &queue, &target).unwrap()
+            };
+            let first_pass = render_six(&mut pipelines, &mut scene);
+            assert_eq!(pipelines.slots.len(), 6);
+            for (i, expected) in colors.iter().enumerate() {
+                let got = first_pass.get_pixel(i as u32 * 4 + 2, 2).0;
+                assert!(
+                    got[0].abs_diff(expected[0]) <= 2
+                        && got[1].abs_diff(expected[1]) <= 2
+                        && got[2].abs_diff(expected[2]) <= 2,
+                    "scene {i} clobbered in 6-scene submission: got {got:?}, expected {expected:?}"
+                );
+            }
+            // Reusing the grown ring on the next submission allocates no extra slots.
+            let second_pass = render_six(&mut pipelines, &mut scene);
+            assert_eq!(pipelines.slots.len(), 6);
+            for (i, expected) in colors.iter().enumerate() {
+                let got = second_pass.get_pixel(i as u32 * 4 + 2, 2).0;
+                assert!(
+                    got[0].abs_diff(expected[0]) <= 2
+                        && got[1].abs_diff(expected[1]) <= 2
+                        && got[2].abs_diff(expected[2]) <= 2,
+                    "scene {i} wrong on reused 6-slot ring: got {got:?}, expected {expected:?}"
+                );
+            }
+        });
     }
 }
