@@ -27,6 +27,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "g_local.h"
 #include "../corepp/class.h"
 #include "archive.h"
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_sim.h"
+#endif
 
 class Actor;
 class Sentient;
@@ -99,6 +102,10 @@ class ActorEnemySet : public Class
 {
 protected:
     Container<ActorEnemy> m_Enemies;
+#ifdef USE_RUST_CORE
+    MohaaSimIndexCache enemySlots;
+#endif
+    ActorEnemy *FindEnemy(Sentient *enemy);
     int                   m_iCheckCount;
     SafePtr<Sentient>     m_pCurrentEnemy;
     float                 m_fCurrentVisibility;
@@ -147,6 +154,9 @@ inline void ActorEnemySet::Archive(Archiver& arc)
 {
     Class::Archive(arc);
 
+#ifdef USE_RUST_CORE
+    if (arc.Loading()) enemySlots.Reset();
+#endif
     m_Enemies.Archive(arc);
     arc.ArchiveInteger(&m_iCheckCount);
     arc.ArchiveSafePointer(&m_pCurrentEnemy);

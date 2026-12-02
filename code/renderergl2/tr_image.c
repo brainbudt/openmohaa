@@ -23,6 +23,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "tr_local.h"
 
 #include "tr_dsa.h"
+#include <limits.h>
 
 static byte			 s_intensitytable[256];
 static unsigned char s_gammatable[256];
@@ -3473,7 +3474,7 @@ R_CountTextureMemory
 ===============
 */
 int R_CountTextureMemory() {
-    int total_bytes;
+    int64_t total_bytes;
     int i;
 
     R_DumpTextureMemory();
@@ -3481,10 +3482,10 @@ int R_CountTextureMemory() {
     total_bytes = 0;
 
     for (i = 0; i < tr.numImages; i++) {
-        total_bytes = tr.images[i]->bytesUsed;
+        total_bytes += tr.images[i]->bytesUsed;
     }
 
-    return total_bytes;
+    return (int)Q_min(total_bytes, INT_MAX);
 }
 
 

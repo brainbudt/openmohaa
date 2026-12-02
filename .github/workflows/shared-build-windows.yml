@@ -23,9 +23,9 @@ jobs:
     strategy:
       matrix:
         architecture: [
-          {name: 'x64',   os: 'windows-2025',   config: 'x64',    toolset: 'x64',        arch_option: 'VC-WIN64A'    },
-          {name: 'x86',   os: 'windows-2025',   config: 'Win32',  toolset: 'x64_x86',    arch_option: 'VC-WIN32'     },
-          {name: 'arm64', os: 'windows-11-arm', config: 'ARM64',  toolset: 'x64_arm64',  arch_option: 'VC-WIN64-ARM' }
+          {name: 'x64',   os: 'windows-2025',   config: 'x64',    toolset: 'x64',        rust_target: 'x86_64-pc-windows-msvc'    },
+          {name: 'x86',   os: 'windows-2025',   config: 'Win32',  toolset: 'x64_x86',    rust_target: 'i686-pc-windows-msvc'     },
+          {name: 'arm64', os: 'windows-11-arm', config: 'ARM64',  toolset: 'x64_arm64',  rust_target: 'aarch64-pc-windows-msvc' }
         ]
 
     name: "Building for platform windows-${{matrix.architecture.name}}"
@@ -39,6 +39,11 @@ jobs:
         sdl2-branch: 'release-2.32.8'
 
     steps:
+    - name: Install Rust toolchain and target
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: ${{ matrix.architecture.rust_target }}
+
     ###
     # Packages
     ###
@@ -239,7 +244,7 @@ jobs:
     - name: Configure CMake
       working-directory: ${{github.workspace}}
       run: |
-        cmake -B ./build ${{ env.CMAKE_PARAM }} ./source
+        cmake -B ./build -DMOHAA_RUST_TARGET=${{ matrix.architecture.rust_target }} ${{ env.CMAKE_PARAM }} ./source
 
     - name: Build
       working-directory: ${{github.workspace}}

@@ -1,0 +1,42 @@
+[package]
+name = "renderer-wgpu"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wgpu = { version = "24", default-features = false, features = ["wgsl"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "tga", "png", "dds"] }
+pollster = "0.4"
+bytemuck = { version = "1", features = ["derive"] }
+
+[build-dependencies]
+cc = "1"
+bindgen = "0.72"
+pkg-config = "0.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { version = "24", default-features = false, features = ["metal"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# wgpu 24 calls the explicit Vulkan feature vulkan-portability.
+wgpu = { version = "24", default-features = false, features = ["vulkan-portability"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wgpu = { version = "24", default-features = false, features = ["dx12"] }
+
+
+
+[lints.rust]
+non_snake_case = "allow"
+
+# SDL requires window creation on the main thread on macOS.
+[[test]]
+name = "ordered_frame"
+harness = false

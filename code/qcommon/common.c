@@ -24,6 +24,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "q_shared.h"
 #include "qcommon.h"
 #include "q_version.h"
+#include "../sys/sys_local.h"
 #include <setjmp.h>
 #ifndef _WIN32
 #include <netinet/in.h>
@@ -2214,22 +2215,51 @@ int Com_ModifyMsec( int msec ) {
 
 /*
 =================
-Com_TimeVal
+Com_WaitForFrame
 =================
 */
-
-int Com_TimeVal(int minMsec)
+static void Com_WaitForFrame(void)
 {
-	int timeVal;
+	static double deadline;
+	static int previousFps;
+	static int64_t lastFrameStart;
+	int64_t now = Sys_Microseconds();
+	int fpsLimit = 0;
 
-	timeVal = Sys_Milliseconds() - com_frameTime;
+	if (!com_timedemo->integer && !com_dedicated->integer) {
+		if (com_minimized->integer && com_maxfpsMinimized->integer > 0)
+			fpsLimit = com_maxfpsMinimized->integer;
+		else if (com_unfocused->integer && com_maxfpsUnfocused->integer > 0)
+			fpsLimit = com_maxfpsUnfocused->integer;
+		else
+			fpsLimit = com_maxfps->integer;
+	}
 
-	if(timeVal >= minMsec)
-		timeVal = 0;
-	else
-		timeVal = minMsec - timeVal;
+	if (fpsLimit > 0) {
+		double period = 1000000.0 / fpsLimit;
+		if (fpsLimit != previousFps)
+			deadline = lastFrameStart;
+		deadline += period;
+		// Keep the fractional deadline across frames, but discard missed frames after a stall.
+		if (deadline + period <= now)
+			deadline = now;
+	} else {
+		int interval = !com_timedemo->integer && com_dedicated->integer ? SV_FrameMsec() : 1;
+		deadline = lastFrameStart + (int64_t)interval * 1000;
+	}
+	previousFps = fpsLimit;
 
-	return timeVal;
+	for (;;) {
+		int packetWait = com_sv_running->integer ? SV_SendQueuedPackets() : INT_MAX;
+		now = Sys_Microseconds();
+		double remaining = deadline - now;
+		int wait = remaining > 0 ? (int)ceil(remaining / 1000.0) : 0;
+		NET_Sleep(com_busyWait->integer ? 0 : Q_min(wait, packetWait));
+		now = Sys_Microseconds();
+		if (now >= deadline)
+			break;
+	}
+	lastFrameStart = now;
 }
 
 /*
@@ -2239,9 +2269,7 @@ Com_Frame
 */
 void Com_Frame( void ) {
 
-	int		msec, minMsec;
-	int		timeVal, timeValSV;
-	static int	lastTime = 0, bias = 0;
+	int		msec, lastTime;
  
 	int		timeBeforeFirstEvents;
 	int		timeBeforeServer;
@@ -2294,60 +2322,15 @@ void Com_Frame( void ) {
 		timeBeforeFirstEvents = Sys_Milliseconds ();
 	}
 
-    // Figure out how much time we have
-    if (!com_timedemo->integer)
-    {
-        if (com_dedicated->integer)
-            minMsec = SV_FrameMsec();
-        else
-        {
-            if (com_minimized->integer && com_maxfpsMinimized->integer > 0)
-                minMsec = 1000 / com_maxfpsMinimized->integer;
-            else if (com_unfocused->integer && com_maxfpsUnfocused->integer > 0)
-                minMsec = 1000 / com_maxfpsUnfocused->integer;
-            else if (com_maxfps->integer > 0)
-                minMsec = 1000 / com_maxfps->integer;
-            else
-                minMsec = 1;
-
-            timeVal = com_frameTime - lastTime;
-            bias += timeVal - minMsec;
-
-            if (bias > minMsec)
-                bias = minMsec;
-
-            // Adjust minMsec if previous frame took too long to render so
-            // that framerate is stable at the requested value.
-            minMsec -= bias;
-        }
-    }
-    else
-        minMsec = 1;
-
-    do
-    {
-        if (com_sv_running->integer)
-        {
-            timeValSV = SV_SendQueuedPackets();
-
-            timeVal = Com_TimeVal(minMsec);
-
-            if (timeValSV < timeVal)
-                timeVal = timeValSV;
-        }
-        else
-            timeVal = Com_TimeVal(minMsec);
-
-        if (com_busyWait->integer || timeVal < 1)
-            NET_Sleep(0);
-        else
-            NET_Sleep(timeVal - 1);
-    } while (Com_TimeVal(minMsec));
+    Com_WaitForFrame();
 
     IN_Frame();
 
     lastTime = com_frameTime;
     com_frameTime = Com_EventLoop();
+    if (com_cl_running && com_cl_running->integer) {
+        CL_FlushUIEvents();
+    }
 
     msec = com_frameTime - lastTime;
 

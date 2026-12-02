@@ -22,6 +22,27 @@ Powered by [ioquake3](https://github.com/ioquake/ioq3) and the [F.A.K.K SDK](htt
 
 *OpenMoHAA is an independent project and is not affiliated with or endorsed by Electronic Arts.*
 
+## What's New in This Port
+
+This public fork builds on upstream [OpenMoHAA](https://github.com/openmoh/openmohaa) with native Rust engine acceleration and a modern GPU renderer (`renderer_wgpu`), while preserving full compatibility with **Allied Assault**, **Spearhead**, and **Breakthrough**:
+
+- **Native `wgpu` Renderer (`cl_renderer wgpu`):** Runs natively on **Metal** (macOS / Apple Silicon), **Vulkan** (Linux), and **DirectX 12** (Windows) via `renderer_wgpu` dynamic plugin loading.
+  - **Modern Native Image Quality:** 4× MSAA (`r_wgpu_msaa`, default `4`), 16× anisotropic filtering (`r_wgpu_anisotropy`, default `16`), alpha-weighted mipmaps, FidelityFX CAS sharpening (`r_wgpu_sharpen`, default `0.35`), quarter-res HDR bloom (`r_wgpu_bloom`, default `0.25`), and live GPU brightness (`r_gamma`).
+  - **Full Expansion & UI Parity:** Accurate `.jpg`/`.tga`/`.dds` asset precedence and shader resolution for Allied Assault, Spearhead, and Breakthrough menus, HUD, cinematics, and seamless in-game `vid_restart` / Video Options changes.
+  - **Optional Experimental Hybrid Raytracing (`r_wgpu_rt`, default `0`):** GPU BVH raytraced sun shadows, AO, reflections, and GI can be enabled via `+set r_wgpu_rt 1`.
+- **Rust-Accelerated Core Subsystems (`USE_RUST_CORE=ON`):** Modular Rust workspace (`rust/crates/mohaa-*`) accelerating PAK archive I/O, LZ77, Huffman, collision/trace (`cm`), skeletor bone pose & skinning (with NEON SIMD), networking snapshots, audio decoding/mixing, simulation, and rendering helpers via `mohaa-ffi`.
+- **macOS & Input Polish:** Native Apple Silicon (`arm64`) `.app` bundle staging, reliable SDL2 window/fullscreen handling, and UI/mouse input fixes.
+
+> [!IMPORTANT]
+> **Retail game files are not included in this repository.** Just like upstream OpenMoHAA, you must supply your own legal copy of the Medal of Honor: Allied Assault (`main/`, `mainta/`, `maintt/`) game data via `+set fs_basepath /path/to/gamedata`.
+
+### Quick Launch (`wgpu` Renderer)
+
+```sh
+# Allied Assault (0 = Allied Assault, 1 = Spearhead, 2 = Breakthrough)
+openmohaa +set fs_basepath /path/to/gamedata +set com_target_game 0 +set cl_renderer wgpu
+```
+
 ## Getting started
 
 - 📦 [Installing OpenMoHAA](docs/markdown/01-intro/01-installation.md)

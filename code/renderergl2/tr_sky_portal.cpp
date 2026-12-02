@@ -182,11 +182,6 @@ void R_Sky_Render()
 
     R_RotateForViewer();
 
-    viewParms_t temp = backEnd.viewParms;
-
-    R_SetupProjection(&temp, r_znear->value, 0, qfalse);
-
-    GL_SetProjectionMatrix( temp.projectionMatrix );
 }
 
 /*

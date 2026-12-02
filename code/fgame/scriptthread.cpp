@@ -5098,88 +5098,36 @@ void ScriptThread::GetAreaEntities(Event *ev)
 
 void ScriptThread::GetEntArray(Event *ev)
 {
-    str name = ev->GetString(1);
-    str key  = ev->GetString(2);
+    const str       name     = ev->GetString(1);
+    const const_str key      = ev->GetConstString(2);
+    const int       getter   = Event::FindGetterEventNum(key);
+    ScriptVariable  array, index, value;
+    int             count = 0;
 
-    ScriptVariable array;
-    ScriptVariable index, value;
-    gentity_t     *gentity = globals.gentities;
-
-    Event   *event       = new Event(key, EV_GETTER);
-    qboolean useEvent    = event != NULL;
-    qboolean createEvent = false;
-
-    if (!event->eventnum) {
-        delete event;
-        useEvent = false;
-    }
-
-    int x = 0;
-
-    for (int i = 0; i < globals.num_entities; i++, gentity++) {
-        ScriptVariable returnValue;
-
-        if (!gentity->inuse || gentity->entity == NULL) {
+    for (int i = 0; i < globals.num_entities; ++i) {
+        const gentity_t& gentity = globals.gentities[i];
+        Entity *entity = gentity.entity;
+        if (!gentity.inuse || !entity) {
             continue;
         }
 
-        if (createEvent) {
-            event       = new Event(key, EV_GETTER);
-            createEvent = false;
-        }
-
-        Entity *entity = gentity->entity;
-
-        if (useEvent) {
-            createEvent = true;
-        }
-
-        if (!useEvent) {
-            // Now look for variables if predefined keys are not specified
-
-            ScriptVariableList *vars = entity->Vars();
-
-            if (vars == NULL) {
-                continue;
-            }
-
-            // Get the variable from the key
-            ScriptVariable *variable = vars->GetVariable(key);
-
-            if (variable == NULL) {
-                continue;
-            }
-
-            // Check if it matches with the name
-            if (variable->stringValue() == name) {
+        if (getter && entity->classinfo()->GetDef(getter)) {
+            Event event(getter);
+            event.fromScript = true;
+            entity->ProcessScriptEvent(event);
+            if (!event.NumArgs() || event.GetValue(1).stringValue() != name) {
                 continue;
             }
         } else {
-            const char *value = NULL;
-
-            returnValue = entity->ProcessEventReturn(event);
-
-            if (!event->NumArgs()) {
-                continue;
-            }
-
-            value = returnValue.stringValue();
-
-            if (value == NULL) {
-                continue;
-            }
-
-            if (strcmp(value, name) != 0) {
+            const ScriptVariable *variable = entity->vars ? entity->vars->GetVariable(key) : NULL;
+            if (!variable || variable->stringValue() != name) {
                 continue;
             }
         }
 
-        index.setIntValue(x);
+        index.setIntValue(count++);
         value.setListenerValue(entity);
-
-        array.setArrayAt(index, value);
-
-        x++;
+        array.setArrayAtRef(index, value);
     }
 
     ev->AddValue(array);

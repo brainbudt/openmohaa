@@ -81,12 +81,11 @@ struct openal_channel {
     int song_number;
 
     fade_t fading;
-    int    fade_time;
+    float  fade_time;
     int    fade_start_time;
 
     ALuint   source;
-    ALuint   buffer;
-    ALubyte *bufferdata;
+    ALuint   boundBuffer; // Borrowed from the resident sfx.
 
 public:
     void         play();
@@ -125,7 +124,7 @@ public:
     virtual void set_sample_offset(U32 offset);
     void         set_sample_ms_offset(U32 offset);
     virtual void set_sample_loop_count(S32 count);
-    void         set_sample_loop_block(S32 start_offset, S32 end_offset);
+    virtual void set_sample_loop_block(S32 start_offset, S32 end_offset);
 
     U32 sample_status();
 
@@ -143,7 +142,9 @@ private:
     unsigned int currentBuf;
     unsigned int sampleLoopCount;
     unsigned int sampleLooped;
-    unsigned int streamNextOffset;
+    int streamRate;
+    unsigned int nextFrame, loopStart, loopEnd;
+    unsigned int frameStart[MAX_STREAM_BUFFERS], frameCount[MAX_STREAM_BUFFERS];
     bool         streaming;
 
 public:
@@ -153,11 +154,13 @@ public:
     void stop() override;
     bool set_sfx(sfx_t *pSfx) override;
     void set_sample_loop_count(S32 count) override;
+    void set_sample_loop_block(S32 start, S32 end) override;
     void update() override;
     U32  sample_offset() override;
     void set_sample_offset(U32 offset) override;
 
     bool queue_stream(const char *fileName);
+    bool has_stream() const { return streaming; }
 
 protected:
     U32 buffer_frequency() const override;
@@ -165,9 +168,8 @@ protected:
 private:
     void clear_stream();
 
-    unsigned int getQueueLength() const;
-    unsigned int getCurrentStreamPosition() const;
-    unsigned int getBitsPerSample() const;
+    bool queue_buffer();
+    bool seek_stream(unsigned int frame);
 };
 
 struct openal_movie_channel : public openal_channel {
@@ -201,6 +203,7 @@ extern "C" {
 
     qboolean S_OPENAL_Init();
     void     S_OPENAL_Shutdown();
+    void     S_OPENAL_ReleaseSfx(sfx_t *sfx);
     void     S_OPENAL_StartSound(
             const vec3_t vOrigin,
             int          iEntNum,

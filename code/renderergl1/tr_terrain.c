@@ -48,8 +48,8 @@ static vec3_t g_vViewVector;
 
 static int    g_terVisCount;
 static float  g_fCheck;
-static size_t g_nTris;
-static size_t g_nVerts;
+size_t g_nTris;
+size_t g_nVerts;
 static int    g_nMerge;
 static int    g_nSplit;
 unsigned int  g_uiTerDist;
@@ -686,16 +686,19 @@ static void R_PreTessellateTerrain()
 
     R_IssuePendingRenderCommands();
 
-    if (ter_maxtris->integer < 4 * numTerrainPatches) {
-        ri.Cvar_SetValue("ter_maxtris", 4 * numTerrainPatches);
-    } else if (ter_maxtris->integer > 65535) {
-        ri.Cvar_SetValue("ter_maxtris", 65535);
+    if (numTerrainPatches > MAX_TERRAIN_TRIS / 4) {
+        ri.Error(ERR_DROP, "Too many patches for 16-bit terrain pools: %zu", numTerrainPatches);
+        return;
     }
+    const int minTris = (int)numTerrainPatches * 4;
+    const int maxTris = Q_max(minTris, Q_min(ter_maxtris->integer, MAX_TERRAIN_TRIS));
+    if (maxTris != ter_maxtris->integer) {
+        ri.Cvar_SetValue("ter_maxtris", maxTris);
+    }
+    ri.Printf(PRINT_DEVELOPER, "Using ter_maxtris = %d\n", maxTris);
 
-    ri.Printf(PRINT_DEVELOPER, "Using ter_maxtris = %d\n", ter_maxtris->integer);
-
-    g_nTris  = ter_maxtris->integer * 2 + 1;
-    g_nVerts = ter_maxtris->integer + 1;
+    g_nTris  = maxTris * 2 + 1;
+    g_nVerts = maxTris + 1;
     g_pTris  = ri.Hunk_Alloc(g_nTris * sizeof(terraTri_t), h_dontcare);
     g_pVert  = ri.Hunk_Alloc(g_nVerts * sizeof(terrainVert_t), h_dontcare);
 
@@ -1637,7 +1640,7 @@ void R_InitTerrain()
     ter_cautiousframes = ri.Cvar_Get("ter_cautiousframes", "1", CVAR_ARCHIVE);
 
     ter_maxtris = ri.Cvar_Get("ter_maxtris", "24576", CVAR_TERRAIN_LATCH);
-    ri.Cvar_CheckRange(ter_maxtris, 16384, 65536, qtrue);
+    ri.Cvar_CheckRange(ter_maxtris, 16384, MAX_TERRAIN_TRIS, qtrue);
 
     ter_count = ri.Cvar_Get("ter_count", "0", 0);
 
@@ -1676,10 +1679,12 @@ void R_TerrainFree()
     if (g_pVert) {
         ri.Free(g_pVert);
         g_pVert = NULL;
+        g_nVerts = 0;
     }
     if (g_pTris) {
         ri.Free(g_pTris);
         g_pTris = NULL;
+        g_nTris = 0;
     }
 }
 

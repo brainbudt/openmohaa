@@ -1817,11 +1817,11 @@ static	void R_LoadNodesAndLeafsOld(gamelump_t* nodeLump, gamelump_t* leafLump) {
 
     in = nodeLump->buffer;
     if (nodeLump->length % sizeof(dnode_t) ||
-        leafLump->length % sizeof(dleaf_t)) {
+        leafLump->length % sizeof(*inLeaf)) {
         ri.Error(ERR_DROP, "LoadMap: funny lump size in %s", s_worldData.name);
     }
     numNodes = nodeLump->length / sizeof(dnode_t);
-    numLeafs = leafLump->length / sizeof(dleaf_t);
+    numLeafs = leafLump->length / sizeof(*inLeaf);
 
     out = ri.Hunk_Alloc((numNodes + numLeafs) * sizeof(*out), h_dontcare);
 
@@ -2193,12 +2193,25 @@ R_LoadLump
 Loads a lump from the BSP file
 ==================
 */
-int R_LoadLump(fileHandle_t handle, lump_t* lump, gamelump_t* glump, int size)
+#ifdef USE_RUST_CORE
+#include "mohaa_rust.h"
+typedef mohaa_bsp_file_t renderBspFile_t;
+#else
+typedef fileHandle_t renderBspFile_t;
+#endif
+
+static int R_LoadLump(renderBspFile_t handle, lump_t* lump, gamelump_t* glump, int size)
 {
     glump->buffer = NULL;
     glump->length = lump->filelen;
 
     if (lump->filelen) {
+#ifdef USE_RUST_CORE
+        const byte *data = mohaa_bsp_lump(handle, lump->fileofs, lump->filelen);
+        if (!data) ri.Error(ERR_DROP, "R_LoadLump: lump outside BSP");
+        glump->buffer = ri.Hunk_AllocateTempMemory(lump->filelen);
+        Com_Memcpy(glump->buffer, data, lump->filelen);
+#else
         glump->buffer = ri.Hunk_AllocateTempMemory(lump->filelen);
 
         if (ri.FS_Seek(handle, lump->fileofs, FS_SEEK_SET) < 0) {
@@ -2206,6 +2219,7 @@ int R_LoadLump(fileHandle_t handle, lump_t* lump, gamelump_t* glump, int size)
         }
 
         ri.FS_Read(glump->buffer, lump->filelen, handle);
+#endif
 
         if (size) {
             return lump->filelen / size;
@@ -2244,7 +2258,7 @@ Called directly from cgame
 void RE_LoadWorldMap( const char *name ) {
     int			i;
     dheader_t	header;
-    fileHandle_t	h;
+    renderBspFile_t	h;
     int				length;
     vec3_t			vDefSundir;
     gamelump_t		lump, lump2, lump3;
@@ -2263,12 +2277,26 @@ void RE_LoadWorldMap( const char *name ) {
     tr.worldMapLoaded = qtrue;
 
     // load it
+#ifdef USE_RUST_CORE
+    length = ri.FS_ReadFile(name, &h.data);
+    h.length = length;
+#else
     length = ri.FS_OpenFile(name, &h, qtrue, qtrue);
-    if (length <= 0) {
+#endif
+    if (length < 0) {
         ri.Error(ERR_DROP, "RE_LoadWorldMap: %s not found", name);
     }
 
+#ifdef USE_RUST_CORE
+    if ((size_t)length < sizeof(header)) {
+        ri.FS_FreeFile(h.data);
+        ri.Error(ERR_DROP, "RE_LoadWorldMap: truncated BSP header");
+    }
+    Com_Memcpy(&header, h.data, sizeof(header));
+#else
+    if (!length) ri.Error(ERR_DROP, "RE_LoadWorldMap: %s not found", name);
     ri.FS_Read(&header, sizeof(dheader_t), h);
+#endif
 
     for (i=0 ; i<sizeof(dheader_t)/4 ; i++) {
         ((int *)&header)[i] = LittleLong ( ((int *)&header)[i]);
@@ -2432,7 +2460,11 @@ void RE_LoadWorldMap( const char *name ) {
     // only set tr.world now that we know the entire level has loaded properly
     tr.world = &s_worldData;
 
+#ifdef USE_RUST_CORE
+    ri.FS_FreeFile(h.data);
+#else
     ri.FS_CloseFile(h);
+#endif
 
     ri.UI_LoadResource("*111");
     R_Sphere_InitLights();

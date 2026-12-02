@@ -23,405 +23,22 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "snd_local.h"
 #include "cl_ui.h"
 
-byte *data_p;
-byte *iff_end;
-byte *last_chunk;
-byte *iff_data;
-int   iff_chunk_len;
+#include "snd_codec.h"
 
 qboolean S_LoadMP3(const char *fileName, sfx_t *sfx);
 
-/*
-==============
-GetLittleShort
-==============
-*/
-short int GetLittleShort()
+// Alias points use file frames. Keep the source rate with its registry slot
+// until the resident OpenAL buffer is created (or recreated).
+static int downsampledSourceRate[MAX_SFX];
+
+int S_ResidentLoopFrame(const sfx_t *sfx, int frame)
 {
-    union {
-        short value;
-        byte  bytes[2];
-    } val;
-
-#ifdef Q3_LITTLE_ENDIAN
-    val.bytes[0] = data_p[0];
-    val.bytes[1] = data_p[1];
-#else
-    val.bytes[0] = data_p[1];
-    val.bytes[1] = data_p[0];
-#endif
-
-    data_p += sizeof(short);
-    return val.value;
-}
-
-/*
-==============
-GetLittleLong
-==============
-*/
-int GetLittleLong()
-{
-    union {
-        int  value;
-        byte bytes[4];
-    } val;
-
-#ifdef Q3_LITTLE_ENDIAN
-    val.bytes[0] = data_p[0];
-    val.bytes[1] = data_p[1];
-    val.bytes[2] = data_p[2];
-    val.bytes[3] = data_p[3];
-#else
-    val.bytes[0] = data_p[3];
-    val.bytes[1] = data_p[2];
-    val.bytes[2] = data_p[1];
-    val.bytes[3] = data_p[0];
-#endif
-
-    data_p += sizeof(int);
-    return val.value;
-}
-
-/*
-==============
-SetLittleShort
-==============
-*/
-void SetLittleShort(int i)
-{
-    union {
-        short value;
-        byte  bytes[2];
-    } val;
-
-    val.value = i;
-
-#ifdef Q3_LITTLE_ENDIAN
-    data_p[0] = val.bytes[0];
-    data_p[1] = val.bytes[1];
-#else
-    data_p[0] = val.bytes[1];
-    data_p[1] = val.bytes[0];
-#endif
-
-    data_p += sizeof(short);
-}
-
-/*
-==============
-SetLittleLong
-==============
-*/
-void SetLittleLong(int i)
-{
-    union {
-        int  value;
-        byte bytes[4];
-    } val;
-
-    val.value = i;
-
-#ifdef Q3_LITTLE_ENDIAN
-    data_p[0] = val.bytes[0];
-    data_p[1] = val.bytes[1];
-    data_p[2] = val.bytes[2];
-    data_p[3] = val.bytes[3];
-#else
-    data_p[0] = val.bytes[3];
-    data_p[1] = val.bytes[2];
-    data_p[2] = val.bytes[1];
-    data_p[3] = val.bytes[0];
-#endif
-
-    data_p += sizeof(int);
-}
-
-/*
-==============
-FindNextChunk
-==============
-*/
-void FindNextChunk(const char *name)
-{
-    int value;
-
-    while (1) {
-        data_p = last_chunk;
-
-        if (last_chunk >= (byte *)iff_end) {
-            break;
-        }
-
-        data_p = last_chunk + 4;
-        value  = GetLittleLong();
-
-        iff_chunk_len = value;
-        if (value < 0) {
-            break;
-        }
-
-        data_p -= 8;
-        value++;
-        value &= ~1;
-
-        last_chunk = data_p + value + 8;
-        if (!strncmp((const char *)data_p, name, 4u)) {
-            return;
-        }
-    }
-
-    data_p = NULL;
-}
-
-/*
-==============
-FindChunk
-==============
-*/
-void FindChunk(const char *name)
-{
-    last_chunk = iff_data;
-    FindNextChunk(name);
-}
-
-/*
-==============
-DumpChunks
-==============
-*/
-void DumpChunks()
-{
-    char str[5];
-
-    str[4] = 0;
-
-    data_p = iff_data;
-    do {
-        memcpy(str, data_p, 4);
-        data_p += 4;
-
-        iff_chunk_len = GetLittleLong();
-
-        Com_Printf("0x%p : %s (%d)\n", data_p - 4, str, iff_chunk_len);
-
-        data_p += (iff_chunk_len + 1) & ~1;
-    } while (data_p < (byte *)iff_end);
-}
-
-/*
-==============
-GetWavinfo
-==============
-*/
-wavinfo_t GetWavinfo(const char *name, byte *wav, int wavlength)
-{
-    wavinfo_t info;
-    int       samples;
-    short     bytealign;
-
-    memset(&info, 0, sizeof(wavinfo_t));
-
-    if (!wav) {
-        return info;
-    }
-
-    iff_data = wav;
-    iff_end  = &wav[wavlength];
-    FindChunk("RIFF");
-
-    if (!data_p || strncmp((const char *)data_p + 8, "WAVE", 4u)) {
-        Com_Printf("Missing RIFF/WAVE chunks\n");
-        return info;
-    }
-
-    iff_data = data_p + 12;
-    FindChunk("fmt ");
-    if (!data_p) {
-        Com_Printf("Missing fmt chunk\n");
-        return info;
-    }
-
-    data_p += 8;
-
-    info.format = GetLittleShort();
-    if (info.format == 17) {
-        info.channels = GetLittleShort();
-        info.rate     = (float)GetLittleLong();
-        data_p += 4;
-
-        bytealign  = GetLittleShort();
-        info.width = (float)GetLittleShort() / 8.f;
-        data_p += 2;
-
-        FindChunk("data");
-        if (!data_p) {
-            Com_Printf("Missing data chunk\n");
-            return info;
-        }
-
-        data_p += 4;
-        if (info.width >= 1.0) {
-            samples = (int)((float)GetLittleLong() / info.width);
-        } else {
-            samples = (int)((float)GetLittleLong() * info.width);
-        }
-
-        if (!info.samples) {
-            info.samples = samples;
-        } else if (samples < info.samples) {
-            Com_Error(ERR_DROP, "Sound %s has a bad loop length", name);
-        }
-
-        info.dataofs   = data_p - wav;
-        info.datasize  = iff_chunk_len - bytealign + info.dataofs;
-        info.dataalign = (bytealign / info.channels - 4) / 4 * 8 + 1;
-    } else if (info.format == 1) {
-        info.channels = GetLittleShort();
-        info.rate     = (float)GetLittleLong();
-        data_p += 4;
-
-        bytealign  = GetLittleShort();
-        info.width = (float)GetLittleShort() / 8.f;
-
-        FindChunk("data");
-        if (!data_p) {
-            Com_Printf("Missing data chunk\n");
-            return info;
-        }
-
-        data_p += 4;
-        samples = (float)GetLittleLong() / info.width;
-
-        if (!info.samples) {
-            info.samples = samples;
-        } else if (samples < info.samples) {
-            Com_Error(ERR_DROP, "Sound %s has a bad loop length", name);
-        }
-
-        info.dataofs   = data_p - wav;
-        info.datasize  = iff_chunk_len;
-        info.dataalign = (bytealign / info.channels - 4) / 4 * 8 + 1;
-        // dataalign should always be 1
-        assert(info.dataalign == 1);
-    } else {
-        Com_Printf("Microsoft PCM format only\n");
-        return info;
-    }
-
-    return info;
-}
-
-/*
-==============
-DownSampleWav
-==============
-*/
-qboolean DownSampleWav(wavinfo_t *info, byte *wav, int wavlength, int newkhz, byte **newdata)
-{
-    int   newdatasize;
-    byte *datap;
-    int   i;
-    int   ii;
-    int   error;
-    int   width;
-    int   oldsamples;
-    int   oldrate;
-
-    newdatasize = 0;
-    datap       = &wav[info->dataofs];
-
-    if (info->channels > 1) {
-        Com_DPrintf("Could not downsample WAV file. Stereo WAVs not supported!\n");
-        return 0;
-    }
-
-    if (info->format != 1 || !info->dataofs) {
-        Com_DPrintf("Could not downsample WAV file. Not PCM format!\n");
-        return 0;
-    }
-
-    if (info->rate <= newkhz) {
-        return 0;
-    }
-
-    error = 0;
-    width = info->width;
-    for (i = 0; i < info->samples; i++) {
-        error += newkhz;
-        while (error > info->rate) {
-            error -= info->rate;
-            newdatasize += width;
-        }
-    }
-
-    oldsamples    = info->samples;
-    oldrate       = info->rate;
-    info->samples = newdatasize / width;
-    info->rate    = (float)newkhz;
-    newdatasize += info->dataofs;
-
-    *newdata = (byte *)Z_TagMalloc(newdatasize, TAG_SOUND);
-    memcpy(*newdata, wav, info->dataofs);
-
-    iff_data = *newdata;
-    iff_end  = *newdata + newdatasize;
-    FindChunk("RIFF");
-
-    if (!data_p || strncmp((const char *)data_p + 8, "WAVE", 4u)) {
-        Com_DPrintf("Missing RIFF/WAVE chunks\n");
-        return 0;
-    }
-
-    iff_data = data_p + 12;
-    FindChunk("fmt ");
-    if (!data_p) {
-        Com_DPrintf("Missing fmt chunk\n");
-        return 0;
-    }
-
-    data_p += 12;
-    SetLittleShort((int)info->rate);
-    data_p += 8;
-
-    FindChunk("data");
-    if (!data_p) {
-        Com_DPrintf("Missing data chunk\n");
-        return 0;
-    }
-
-    data_p += 4;
-    SetLittleLong((int)(info->samples * info->width));
-
-    error = 0;
-    for (i = 0; i < oldsamples; i++) {
-        error += newkhz;
-        while (error > oldrate) {
-            error -= oldrate;
-            for (ii = 0; ii < width; ii++) {
-                data_p[ii] = datap[ii];
-            }
-
-            data_p += width;
-        }
-
-        datap += width;
-    }
-
-    assert(iff_end - data_p == 0);
-
-    return newdatasize;
-}
-
-/*
-==============
-DownSampleWav_MILES
-==============
-*/
-int DownSampleWav_MILES(wavinfo_t *info, byte *wav, int wavlength, int newkhz, byte **newdata)
-{
-    // Fallback to software downsampling
-    return DownSampleWav(info, wav, wavlength, newkhz, newdata);
+    const int sourceRate = downsampledSourceRate[sfx - s_knownSfx];
+    if (!sourceRate || frame < 0)
+        return frame;
+
+    // The phase accumulator emits floor(input frames * output rate / input rate).
+    return (int)((int64_t)frame * (int)sfx->info.rate / sourceRate);
 }
 
 /*
@@ -431,13 +48,11 @@ S_LoadSound
 */
 qboolean S_LoadSound(const char *fileName, sfx_t *sfx, int streamed, qboolean force_load)
 {
-    int          size;
-    fileHandle_t file_handle;
+
     char         tempName[MAX_RES_NAME + 1];
     int          realKhz;
 
-    sfx->buffer = 0;
-
+    downsampledSourceRate[sfx - s_knownSfx] = 0;
     if (fileName[0] == '*') {
         return qfalse;
     }
@@ -459,30 +74,33 @@ qboolean S_LoadSound(const char *fileName, sfx_t *sfx, int streamed, qboolean fo
         return S_LoadMP3(fileName, sfx);
     }
 
-    size = FS_FOpenFileRead(fileName, &file_handle, qfalse, qtrue);
-    if (size <= 0) {
-        if (file_handle) {
-            FS_FCloseFile(file_handle);
-        }
+    snd_stream_t *stream = S_WAV_CodecOpenStream(fileName);
+    if (!stream) {
         return qfalse;
     }
-
-    sfx->data = (byte *)Z_TagMalloc(size, TAG_SOUND);
-
-    FS_Read(sfx->data, size, file_handle);
-    FS_FCloseFile(file_handle);
-    sfx->info = GetWavinfo(fileName, sfx->data, size);
-
-    if (sfx->info.channels != 1 && !streamed) {
+    const snd_info_t pcm = stream->info;
+    if (pcm.channels != 1) {
+        S_WAV_CodecCloseStream(stream);
         Com_Printf("%s is a stereo wav file\n", fileName);
+        return qfalse;
+    }
+    sfx->data = (byte *)Z_TagMalloc(pcm.size, TAG_SOUND);
+    const int bytes = S_WAV_CodecReadStream(stream, pcm.size, sfx->data);
+    S_WAV_CodecCloseStream(stream);
+    if (bytes != pcm.size) {
         Z_Free(sfx->data);
         sfx->data = NULL;
         return qfalse;
     }
 
-    if (!sfx->info.dataofs) {
-        sfx->iFlags |= SFX_FLAG_NO_OFFSET;
-    }
+    sfx->info = {};
+    sfx->info.format = pcm.width == 0.5f ? 17 : 1;
+    sfx->info.channels = pcm.channels;
+    sfx->info.rate = pcm.rate;
+    sfx->info.width = pcm.width;
+    sfx->info.samples = pcm.samples;
+    sfx->info.dataalign = pcm.dataalign;
+    sfx->info.datasize = pcm.size;
 
     switch (s_khz->integer) {
     case 11:
@@ -497,21 +115,23 @@ qboolean S_LoadSound(const char *fileName, sfx_t *sfx, int streamed, qboolean fo
         break;
     }
 
-    if (!(sfx->iFlags & SFX_FLAG_STREAMED) && realKhz < sfx->info.rate) {
-        byte *newdata;
-        int   newdatasize;
-
-        newdata = NULL;
-        if (sfx->iFlags & SFX_FLAG_NO_OFFSET) {
-            newdatasize = DownSampleWav_MILES(&sfx->info, sfx->data, size, realKhz, &newdata);
-        } else {
-            newdatasize = DownSampleWav(&sfx->info, sfx->data, size, realKhz, &newdata);
+    if (sfx->info.format == 1 && realKhz < pcm.rate) {
+        // Downsample mono PCM in place. The write cursor never passes the input.
+        int samples = 0;
+        int64_t phase = 0;
+        const int width = (int)pcm.width;
+        for (int i = 0; i < pcm.samples; ++i) {
+            phase += realKhz;
+            if (phase >= pcm.rate) {
+                phase -= pcm.rate;
+                memmove(sfx->data + samples++ * width, sfx->data + i * width, width);
+            }
         }
-
-        if (newdatasize) {
-            Z_Free(sfx->data);
-            sfx->data          = newdata;
-            sfx->info.datasize = newdatasize;
+        if (samples > 0) {
+            downsampledSourceRate[sfx - s_knownSfx] = pcm.rate;
+            sfx->info.samples = samples;
+            sfx->info.rate = realKhz;
+            sfx->info.datasize = samples * width;
         }
     }
 
@@ -557,8 +177,14 @@ qboolean S_LoadMP3(const char *fileName, sfx_t *sfx)
     sfx->data   = (byte *)Z_TagMalloc(length, TAG_SOUND);
     sfx->length = length;
     sfx->width  = 1;
-    FS_Read(sfx->data, length, file_handle);
+    const size_t read = FS_Read(sfx->data, length, file_handle);
     FS_FCloseFile(file_handle);
+    if (read != (size_t)length) {
+        Z_Free(sfx->data);
+        sfx->data = NULL;
+        sfx->length = 0;
+        return qfalse;
+    }
 
     sfx->iFlags |= SFX_FLAG_MP3;
 

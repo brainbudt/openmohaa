@@ -24,6 +24,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 //
 
 #include "g_local.h"
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_sim.h"
+#endif
 #include "navigate.h"
 #include "misc.h"
 #include "doors.h"
@@ -64,7 +67,6 @@ static qboolean pathnodescalculated  = false;
 int             ai_maxnode;
 
 MapCell   PathSearch::PathMap[PATHMAP_GRIDSIZE][PATHMAP_GRIDSIZE];
-PathNode *PathSearch::open;
 int       PathSearch::findFrame;
 qboolean  PathSearch::m_bNodesloaded;
 qboolean  PathSearch::m_NodeCheckFailed;
@@ -301,6 +303,50 @@ PathInfo *PathSearch::GeneratePathAway(PathInfo *path)
     return current_path;
 }
 
+namespace {
+class PathFrontier {
+#ifdef USE_RUST_CORE
+    MohaaSimFrontier *heap = MOHAA_SIM_AVAILABLE() ? mohaa_sim_frontier_new() : nullptr;
+public:
+    ~PathFrontier() { if (heap) mohaa_sim_frontier_free(heap); }
+#endif
+private:
+    PathNode *head = nullptr;
+public:
+    void Insert(PathNode *node) {
+#ifdef USE_RUST_CORE
+        if (heap) { mohaa_sim_frontier_put(heap, (uintptr_t)node, node->f); return; }
+#endif
+        PathNode *next = head, *prev = nullptr;
+        while (next && next->f < node->f) {
+            prev = next;
+            next = next->NextNode;
+        }
+        node->NextNode = next;
+        node->PrevNode = prev;
+        if (next) next->PrevNode = node;
+        if (prev) prev->NextNode = node;
+        else head = node;
+    }
+    void Remove(PathNode *node) {
+#ifdef USE_RUST_CORE
+        if (heap) { mohaa_sim_frontier_remove(heap, (uintptr_t)node); return; }
+#endif
+        if (node->PrevNode) node->PrevNode->NextNode = node->NextNode;
+        else head = node->NextNode;
+        if (node->NextNode) node->NextNode->PrevNode = node->PrevNode;
+    }
+    PathNode *Pop() {
+#ifdef USE_RUST_CORE
+        if (heap) return (PathNode *)mohaa_sim_frontier_pop(heap);
+#endif
+        PathNode *node = head;
+        if (node) Remove(node);
+        return node;
+    }
+};
+}
+
 int PathSearch::FindPath(
     const vec3_t start,
     const vec3_t end,
@@ -315,8 +361,6 @@ int PathSearch::FindPath(
     int        g;
     PathNode  *NewNode;
     pathway_t *pathway;
-    PathNode  *prev;
-    PathNode  *next;
     int        f;
     vec2_t     delta;
     PathNode  *to;
@@ -351,7 +395,7 @@ int PathSearch::FindPath(
     }
 
     findFrame++;
-    open = NULL;
+    PathFrontier frontier;
 
     VectorSub2D(Node->origin, start, path_startdir);
     Node->g = VectorNormalize2D(path_startdir);
@@ -367,16 +411,12 @@ int PathSearch::FindPath(
     Node->NextNode  = NULL;
     Node->m_PathPos = start;
 
-    open = Node;
+    Node->f = 0;
+    frontier.Insert(Node);
 
-    while (open) {
-        Node         = open;
-        open->inopen = false;
-        open         = Node->NextNode;
-
-        if (open) {
-            open->PrevNode = NULL;
-        }
+    while (PathNode *selected = frontier.Pop()) {
+        Node = selected;
+        Node->inopen = false;
 
         if (Node == to) {
             path_start = start;
@@ -403,41 +443,26 @@ int PathSearch::FindPath(
 
             g = (int)(pathway->dist + Node->g + 1.0f);
 
-            if (NewNode->findCount == findFrame) {
-                if (NewNode->g <= g) {
-                    continue;
-                }
-
-                if (NewNode->inopen) {
-                    NewNode->inopen = false;
-                    next            = NewNode->NextNode;
-                    prev            = NewNode->PrevNode;
-
-                    if (next) {
-                        next->PrevNode = prev;
-                    }
-
-                    if (prev) {
-                        prev->NextNode = next;
-                    } else {
-                        open = next;
-                    }
-                }
+            if (NewNode->findCount == findFrame && NewNode->g <= g) {
+                continue;
             }
 
             VectorSub2D(end, pathway->pos2, delta);
-            NewNode->h = VectorLength2D(delta);
+            float h = VectorLength2D(delta);
 
-            f = (int)((float)g + NewNode->h);
+            f = (int)((float)g + h);
 
             if (f >= maxPath) {
-                last_error = "specified path distance exceeded";
-                return 0;
+                continue;
             }
 
             if (pathway->fallheight <= fallheight
                 && (!ent || !ent->IsSubclassOfSentient() || !pathway->badPlaceTeam[static_cast<Sentient *>(ent)->m_Team]
                 )) {
+                if (NewNode->findCount == findFrame && NewNode->inopen) {
+                    frontier.Remove(NewNode);
+                }
+                NewNode->h         = h;
                 NewNode->m_Depth   = Node->m_Depth + 1;
                 NewNode->Parent    = Node;
                 NewNode->pathway   = i;
@@ -447,36 +472,7 @@ int PathSearch::FindPath(
                 NewNode->findCount = findFrame;
                 NewNode->inopen    = true;
 
-                if (!open) {
-                    NewNode->NextNode = NULL;
-                    NewNode->PrevNode = NULL;
-                    open              = NewNode;
-                    continue;
-                }
-
-                if (open->f >= f) {
-                    NewNode->NextNode = open;
-                    NewNode->PrevNode = NULL;
-
-                    open->PrevNode = NewNode;
-                    open           = NewNode;
-                    continue;
-                }
-
-                prev = open;
-                for (next = open->NextNode; next; next = next->NextNode) {
-                    if (next->f >= f) {
-                        break;
-                    }
-                    prev = next;
-                }
-
-                NewNode->NextNode = next;
-                if (next) {
-                    next->PrevNode = NewNode;
-                }
-                prev->NextNode    = NewNode;
-                NewNode->PrevNode = prev;
+                frontier.Insert(NewNode);
             }
         }
     }
@@ -500,8 +496,6 @@ int PathSearch::FindPathNear(
     int        g;
     PathNode  *NewNode;
     pathway_t *pathway;
-    PathNode  *prev;
-    PathNode  *next;
     int        f;
     vec2_t     dir;
     vec2_t     delta;
@@ -530,7 +524,7 @@ int PathSearch::FindPathNear(
     }
 
     findFrame++;
-    open = NULL;
+    PathFrontier frontier;
 
     VectorSub2D(Node->origin, start, path_startdir);
     VectorSub2D(end, start, delta);
@@ -546,16 +540,12 @@ int PathSearch::FindPathNear(
     Node->NextNode  = NULL;
     Node->m_PathPos = start;
 
-    open = Node;
+    Node->f = 0;
+    frontier.Insert(Node);
 
-    while (open) {
-        Node         = open;
-        open->inopen = false;
-        open         = Node->NextNode;
-
-        if (open) {
-            open->PrevNode = NULL;
-        }
+    while (PathNode *selected = frontier.Pop()) {
+        Node = selected;
+        Node->inopen = false;
 
         VectorSub2D(end, Node->m_PathPos, delta);
 
@@ -575,41 +565,26 @@ int PathSearch::FindPathNear(
 
             g = (int)(pathway->dist + Node->g + 1.0f);
 
-            if (NewNode->findCount == findFrame) {
-                if (NewNode->g <= g) {
-                    continue;
-                }
-
-                if (NewNode->inopen) {
-                    NewNode->inopen = false;
-                    next            = NewNode->NextNode;
-                    prev            = NewNode->PrevNode;
-
-                    if (next) {
-                        next->PrevNode = prev;
-                    }
-
-                    if (prev) {
-                        prev->NextNode = next;
-                    } else {
-                        open = next;
-                    }
-                }
+            if (NewNode->findCount == findFrame && NewNode->g <= g) {
+                continue;
             }
 
             VectorSub2D(end, pathway->pos2, delta);
-            NewNode->h = VectorLength2D(delta);
+            float h = VectorLength2D(delta);
 
-            f = (int)((float)g + NewNode->h);
+            f = (int)((float)g + h);
 
             if (f >= maxPath) {
-                last_error = "specified path distance exceeded";
-                return 0;
+                continue;
             }
 
             if (pathway->fallheight <= fallheight
                 && (!ent || !ent->IsSubclassOfSentient() || !pathway->badPlaceTeam[static_cast<Sentient *>(ent)->m_Team]
                 )) {
+                if (NewNode->findCount == findFrame && NewNode->inopen) {
+                    frontier.Remove(NewNode);
+                }
+                NewNode->h         = h;
                 NewNode->m_Depth   = Node->m_Depth + 1;
                 NewNode->Parent    = Node;
                 NewNode->pathway   = i;
@@ -619,36 +594,7 @@ int PathSearch::FindPathNear(
                 NewNode->findCount = findFrame;
                 NewNode->inopen    = true;
 
-                if (!open) {
-                    NewNode->NextNode = NULL;
-                    NewNode->PrevNode = NULL;
-                    open              = NewNode;
-                    continue;
-                }
-
-                if (open->f >= f) {
-                    NewNode->NextNode = open;
-                    NewNode->PrevNode = NULL;
-
-                    open->PrevNode = NewNode;
-                    open           = NewNode;
-                    continue;
-                }
-
-                prev = open;
-                for (next = open->NextNode; next; next = next->NextNode) {
-                    if (next->f >= f) {
-                        break;
-                    }
-                    prev = next;
-                }
-
-                NewNode->NextNode = next;
-                if (next) {
-                    next->PrevNode = NewNode;
-                }
-                prev->NextNode    = NewNode;
-                NewNode->PrevNode = prev;
+                frontier.Insert(NewNode);
             }
         }
     }
@@ -672,8 +618,6 @@ int PathSearch::FindPathAway(
     int        g;
     PathNode  *NewNode;
     pathway_t *pathway;
-    PathNode  *prev;
-    PathNode  *next;
     int        f;
     float      fBias;
     vec2_t     delta;
@@ -699,7 +643,7 @@ int PathSearch::FindPathAway(
     }
 
     findFrame++;
-    open = NULL;
+    PathFrontier frontier;
 
     VectorSub2D(Node->origin, start, path_startdir);
     VectorSub2D(start, avoid, delta);
@@ -717,16 +661,12 @@ int PathSearch::FindPathAway(
     Node->NextNode  = NULL;
     Node->m_PathPos = start;
 
-    open = Node;
+    Node->f = 0;
+    frontier.Insert(Node);
 
-    while (open) {
-        Node         = open;
-        open->inopen = false;
-        open         = Node->NextNode;
-
-        if (open) {
-            open->PrevNode = NULL;
-        }
+    while (PathNode *selected = frontier.Pop()) {
+        Node = selected;
+        Node->inopen = false;
 
         VectorSub2D(Node->m_PathPos, avoid, delta);
 
@@ -754,35 +694,21 @@ int PathSearch::FindPathAway(
 
             g = (int)(pathway->dist + Node->g + 1.0f);
 
-            if (NewNode->findCount == findFrame) {
-                if (NewNode->g <= g) {
-                    continue;
-                }
-
-                if (NewNode->inopen) {
-                    NewNode->inopen = false;
-                    next            = NewNode->NextNode;
-                    prev            = NewNode->PrevNode;
-
-                    if (next) {
-                        next->PrevNode = prev;
-                    }
-
-                    if (prev) {
-                        prev->NextNode = next;
-                    } else {
-                        open = next;
-                    }
-                }
+            if (NewNode->findCount == findFrame && NewNode->g <= g) {
+                continue;
             }
 
             VectorSub2D(pathway->pos2, avoid, delta);
-            NewNode->h = VectorNormalize2D(delta);
-            NewNode->h += fBias - DotProduct2D(delta, vPreferredDir);
+            float h = VectorNormalize2D(delta);
+            h += fBias - DotProduct2D(delta, vPreferredDir);
 
-            f = (int)((float)g + NewNode->h);
+            f = (int)((float)g + h);
 
             if (pathway->fallheight <= fallheight) {
+                if (NewNode->findCount == findFrame && NewNode->inopen) {
+                    frontier.Remove(NewNode);
+                }
+                NewNode->h         = h;
                 NewNode->m_Depth   = Node->m_Depth + 1;
                 NewNode->Parent    = Node;
                 NewNode->pathway   = i;
@@ -792,36 +718,7 @@ int PathSearch::FindPathAway(
                 NewNode->findCount = findFrame;
                 NewNode->inopen    = true;
 
-                if (!open) {
-                    NewNode->NextNode = NULL;
-                    NewNode->PrevNode = NULL;
-                    open              = NewNode;
-                    continue;
-                }
-
-                if (open->f >= f) {
-                    NewNode->NextNode = open;
-                    NewNode->PrevNode = NULL;
-
-                    open->PrevNode = NewNode;
-                    open           = NewNode;
-                    continue;
-                }
-
-                prev = open;
-                for (next = open->NextNode; next; next = next->NextNode) {
-                    if (next->f >= f) {
-                        break;
-                    }
-                    prev = next;
-                }
-
-                NewNode->NextNode = next;
-                if (next) {
-                    next->PrevNode = NewNode;
-                }
-                prev->NextNode    = NewNode;
-                NewNode->PrevNode = prev;
+                frontier.Insert(NewNode);
             }
         }
     }
@@ -837,7 +734,6 @@ PathNode *PathSearch::FindCornerNodeForWall(
     int        i, g;
     PathNode  *NewNode;
     pathway_t *pathway;
-    PathNode  *prev, *next;
     int        f;
     vec2_t     delta;
     vec2_t     dir;
@@ -876,7 +772,7 @@ PathNode *PathSearch::FindCornerNodeForWall(
     }
 
     findFrame++;
-    open = NULL;
+    PathFrontier frontier;
 
     VectorSub2D(Node->origin, start, path_startdir);
     Node->g = VectorNormalize2D(path_startdir);
@@ -891,16 +787,12 @@ PathNode *PathSearch::FindCornerNodeForWall(
     Node->NextNode  = 0;
     Node->m_PathPos = start;
 
-    open = Node;
+    Node->f = 0;
+    frontier.Insert(Node);
 
-    while (open) {
-        Node         = open;
-        open->inopen = false;
-        open         = Node->NextNode;
-
-        if (open) {
-            open->PrevNode = NULL;
-        }
+    while (PathNode *selected = frontier.Pop()) {
+        Node = selected;
+        Node->inopen = false;
 
         if (Node->Parent && DotProduct(Node->m_PathPos, plane) - plane[3] < 0) {
             VectorSub2D(Node->m_PathPos, start, delta);
@@ -921,38 +813,23 @@ PathNode *PathSearch::FindCornerNodeForWall(
 
             g = (int)(pathway->dist + Node->g + 1.0f);
 
-            if (NewNode->findCount == findFrame) {
-                if (NewNode->g <= g) {
-                    continue;
-                }
-
-                if (NewNode->inopen) {
-                    NewNode->inopen = false;
-                    next            = NewNode->NextNode;
-                    prev            = NewNode->PrevNode;
-
-                    if (next) {
-                        next->PrevNode = prev;
-                    }
-
-                    if (prev) {
-                        prev->NextNode = next;
-                    } else {
-                        open = next;
-                    }
-                }
+            if (NewNode->findCount == findFrame && NewNode->g <= g) {
+                continue;
             }
 
             VectorSub2D(end, pathway->pos2, dir);
-            NewNode->h = VectorNormalize2D(dir);
+            float h = VectorNormalize2D(dir);
 
-            f = (int)((float)g + NewNode->h);
+            f = (int)((float)g + h);
 
             if (f >= maxPath) {
-                last_error = "specified path distance exceeded";
-                return 0;
+                continue;
             }
 
+            if (NewNode->findCount == findFrame && NewNode->inopen) {
+                frontier.Remove(NewNode);
+            }
+            NewNode->h         = h;
             NewNode->m_Depth   = Node->m_Depth + 1;
             NewNode->Parent    = Node;
             NewNode->pathway   = i;
@@ -962,36 +839,7 @@ PathNode *PathSearch::FindCornerNodeForWall(
             NewNode->findCount = findFrame;
             NewNode->inopen    = true;
 
-            if (!open) {
-                NewNode->NextNode = NULL;
-                NewNode->PrevNode = NULL;
-                open              = NewNode;
-                continue;
-            }
-
-            if (open->f >= f) {
-                NewNode->NextNode = open;
-                NewNode->PrevNode = NULL;
-
-                open->PrevNode = NewNode;
-                open           = NewNode;
-                continue;
-            }
-
-            prev = open;
-            for (next = open->NextNode; next; next = next->NextNode) {
-                if (next->f >= f) {
-                    break;
-                }
-                prev = next;
-            }
-
-            NewNode->NextNode = next;
-            if (next) {
-                next->PrevNode = NewNode;
-            }
-            prev->NextNode    = NewNode;
-            NewNode->PrevNode = prev;
+            frontier.Insert(NewNode);
         }
     }
 
@@ -1810,7 +1658,6 @@ CLASS_DECLARATION(Class, PathSearch, NULL) {
 PathSearch::PathSearch()
 {
     memset(pathnodes, 0, sizeof(pathnodes));
-    open      = 0;
     findFrame = 0;
 }
 

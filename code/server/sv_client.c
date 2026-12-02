@@ -300,11 +300,15 @@ challenge_t* FindChallenge(netadr_t from, qboolean connecting) {
 
 		g_gamespyId = (g_gamespyId + 1) % MAX_GAMESPY_IDS;
 		challenge->gamespyId = g_gamespyId;
-		SV_CreateGamespyChallenge(challenge->gsChallenge);
+		byte randomLetters[8];
+		Com_RandomBytes(randomLetters, sizeof(randomLetters));
+		for (size_t n = 0; n < sizeof(randomLetters); ++n)
+			challenge->gsChallenge[n] = 'A' + randomLetters[n] % 26;
+		challenge->gsChallenge[sizeof(randomLetters)] = '\0';
 	}
 
 	// always generate a new challenge number, so the client cannot circumvent sv_maxping
-	challenge->challenge = ( (rand() << 16) ^ rand() ) ^ svs.time;
+	Com_RandomBytes((byte *)&challenge->challenge, sizeof(challenge->challenge));
 	challenge->wasrefused = qfalse;
 	challenge->time = svs.time;
 
@@ -764,7 +768,7 @@ void SV_DropClient( client_t *drop, const char *reason ) {
 	// This prevents SV_AddServerCommand() from making another recursive call to SV_DropClient()
 	// if the client lacks sufficient space for another reliable command
 	// it also guarantees that the client receives both the print and disconnect commands
-	drop->reliableSequence = drop->reliableAcknowledge;
+	drop->reliableSent = drop->reliableSequence = drop->reliableAcknowledge;
 	// Setting the gamestate message number to -1 ensures that SV_AddServerCommand()
 	// will not call SV_DropClient() again, even though it is unlikely the client
 	// will receive many server commands during the drop
@@ -846,21 +850,19 @@ static void SV_SendClientGameState( client_t *client ) {
 	// gamestate message was not just sent, forcing a retransmit
 	client->gamestateMessageNum = client->netchan.outgoingSequence;
 
-	MSG_Init( &msg, msgBuffer, sizeof( msgBuffer ) );
+	MSG_Init( &msg, msgBuffer, sizeof(msgBuffer) - 4 );
 
 	// NOTE, MRE: all server->client messages now acknowledge
 	// let the client know which reliable clientCommands we have received
 	MSG_WriteLong( &msg, client->lastClientCommand );
 
 	// send any server commands waiting to be sent first.
-	// we have to do this cause we send the client->reliableSequence
-	// with a gamestate and it sets the clc.serverCommandSequence at
-	// the client side
-	SV_UpdateServerCommandsToClient( client, &msg );
+	// The gamestate sets the client command cursor to the last included command.
+	int lastWritten = SV_UpdateServerCommandsToClient(client, &msg);
 
 	// send the gamestate
     MSG_WriteSVC( &msg, svc_gamestate );
-	MSG_WriteLong( &msg, client->reliableSequence );
+	MSG_WriteLong(&msg, lastWritten);
 
 	// write the configstrings
 	for ( start = 0 ; start < MAX_CONFIGSTRINGS ; start++ ) {
@@ -895,6 +897,8 @@ static void SV_SendClientGameState( client_t *client ) {
 
 	// deliver this to the client
 	SV_SendMessageToClient( &msg, client );
+	if (!msg.overflowed && lastWritten > client->reliableSent)
+		client->reliableSent = lastWritten;
 }
 
 
@@ -1312,7 +1316,7 @@ int SV_SendDownloadMessages(void)
 		
 		if(cl->state && *cl->downloadName)
 		{
-			MSG_Init(&msg, msgBuffer, sizeof(msgBuffer));
+			MSG_Init(&msg, msgBuffer, sizeof(msgBuffer) - 4);
 			MSG_WriteLong(&msg, cl->lastClientCommand);
 			
 			retval = SV_WriteDownloadToClient(cl, &msg);
@@ -1896,7 +1900,7 @@ static void SV_UserMove( client_t *cl, msg_t *msg, qboolean delta ) {
 	// also use the message acknowledge
 	key ^= cl->messageAcknowledge;
 	// also use the last acknowledged server command in the key
-	key ^= MSG_HashKey(cl->reliableCommands[ cl->reliableAcknowledge & (MAX_RELIABLE_COMMANDS-1) ], 32);
+	key ^= MSG_HashKey(cl->reliableCommands[ SV_RELIABLE_SLOT(cl->reliableAcknowledge) ], 32);
 
 	MSG_ReadDeltaEyeInfo( msg, &cl->lastEyeinfo, &cl->lastEyeinfo );
 
@@ -2098,32 +2102,16 @@ void SV_ExecuteClientMessage( client_t *cl, msg_t *msg ) {
 	MSG_Bitstream(msg);
 
 	serverId = MSG_ReadLong( msg );
+	int messageAck = MSG_ReadLong(msg);
+	int reliableAck = MSG_ReadLong(msg);
+	if (msg->readcount > msg->cursize || messageAck < 0 ||
+	    messageAck >= cl->netchan.outgoingSequence ||
+	    reliableAck < cl->reliableAcknowledge || reliableAck > cl->reliableSent ||
+	    cl->reliableSequence - reliableAck > MAX_RELIABLE_COMMANDS)
+		return;
 	cl->serverIdAcknowledge = serverId;
-	cl->messageAcknowledge = MSG_ReadLong( msg );
-
-	if (cl->messageAcknowledge < 0) {
-		// usually only hackers create messages like this
-		// it is more annoying for them to let them hanging
-#ifndef NDEBUG
-		SV_DropClient( cl, "DEBUG: illegible client message" );
-#endif
-		return;
-	}
-
-	cl->reliableAcknowledge = MSG_ReadLong( msg );
-
-	// NOTE: when the client message is fux0red the acknowledgement numbers
-	// can be out of range, this could cause the server to send thousands of server
-	// commands which the server thinks are not yet acknowledged in SV_UpdateServerCommandsToClient
-	if ((cl->reliableSequence - cl->reliableAcknowledge >= MAX_RELIABLE_COMMANDS) || (cl->reliableSequence - cl->reliableAcknowledge < 0)) {
-		// usually only hackers create messages like this
-		// it is more annoying for them to let them hanging
-#ifndef NDEBUG
-		SV_DropClient( cl, "DEBUG: illegible client message" );
-#endif
-		cl->reliableAcknowledge = cl->reliableSequence;
-		return;
-	}
+	cl->messageAcknowledge = messageAck;
+	cl->reliableAcknowledge = reliableAck;
 	// if this is a usercmd from a previous gamestate,
 	// ignore it or retransmit the current gamestate
 	// 

@@ -174,8 +174,7 @@ void RecastPather::FindPathAway(
     const PathSearchParameter& parameters
 )
 {
-    Vector               recastStart, recastAvoid, recastEnd;
-    Vector               dirNormalized;
+    Vector               recastAvoid;
     dtPolyRef            startRef, endRef;
     vec3_t               startPt, endPt;
     const dtQueryFilter *filter = navigationMap.GetQueryFilter();
@@ -189,12 +188,7 @@ void RecastPather::FindPathAway(
     startAngle = DEG2RAD(preferredDir.toYaw());
     startPitch = DEG2RAD(preferredDir.toPitch());
 
-    dirNormalized = preferredDir;
-    dirNormalized.normalize();
-
-    ConvertGameToRecastCoord(start, recastStart);
     ConvertGameToRecastCoord(avoid, recastAvoid);
-    ConvertGameToRecastCoord(avoid + dirNormalized * radius, recastEnd);
 
     startRef = detourData->corridor.getFirstPoly();
     dtVcopy(startPt, detourData->corridor.getPos());
@@ -218,29 +212,15 @@ void RecastPather::FindPathAway(
                 && endRef) {
                 dtPolyRef polys[MAX_NPOLYS];
                 int       nPolys = 0;
-                navigationMap.GetNavMeshQuery()->findPath(
-                    startRef, endRef, startPt, endPt, filter, polys, &nPolys, ARRAY_LEN(polys) - 1
+                dtStatus status = navigationMap.GetNavMeshQuery()->findPath(
+                    startRef, endRef, startPt, endPt, filter, polys, &nPolys, ARRAY_LEN(polys)
                 );
-
-                if (nPolys) {
-                    vec3_t   closestPos;
-                    dtStatus status;
-
-                    if (polys[nPolys - 1] != endRef) {
-                        status = navigationMap.GetNavMeshQuery()->closestPointOnPoly(
-                            polys[nPolys - 1], endPt, closestPos, 0
-                        );
-                        if (dtStatusFailed(status)) {
-                            VectorCopy(endPt, closestPos);
-                        }
-                    } else {
-                        VectorCopy(endPt, closestPos);
-                    }
-
-                    moving = true;
-                    detourData->corridor.setCorridor(closestPos, polys, nPolys);
+                if (dtStatusFailed(status) || !nPolys || polys[nPolys - 1] != endRef) {
+                    continue;
                 }
 
+                moving = true;
+                detourData->corridor.setCorridor(endPt, polys, nPolys);
                 return;
             }
         }
@@ -256,25 +236,21 @@ bool RecastPather::TestPath(const Vector& start, const Vector& end, const PathSe
     ConvertGameToRecastCoord(start, recastStart);
     ConvertGameToRecastCoord(end, recastEnd);
 
-    dtPolyRef nearestStartRef, nearestEndRef;
+    dtPolyRef nearestStartRef = 0, nearestEndRef = 0;
     vec3_t    nearestStartPt, nearestEndPt;
-    navigationMap.GetNavMeshQuery()->findNearestPoly(
-        recastStart, DETOUR_EXTENT, filter, &nearestStartRef, nearestStartPt
-    );
-    navigationMap.GetNavMeshQuery()->findNearestPoly(recastEnd, DETOUR_EXTENT, filter, &nearestEndRef, nearestEndPt);
-
-    dtPolyRef polys[MAX_NPOLYS];
-    int       nPolys;
-    status = navigationMap.GetNavMeshQuery()->findPath(
-        nearestStartRef, nearestEndRef, nearestStartPt, nearestEndPt, filter, polys, &nPolys, 256
-    );
-
-    if (!(status & DT_SUCCESS)) {
-        // Invalid path
+    auto *query = navigationMap.GetNavMeshQuery();
+    if (dtStatusFailed(query->findNearestPoly(recastStart, DETOUR_EXTENT, filter, &nearestStartRef, nearestStartPt))
+        || !nearestStartRef
+        || dtStatusFailed(query->findNearestPoly(recastEnd, DETOUR_EXTENT, filter, &nearestEndRef, nearestEndPt))
+        || !nearestEndRef) {
         return false;
     }
 
-    return true;
+    dtPolyRef polys[MAX_NPOLYS];
+    int nPolys = 0;
+    status = query->findPath(nearestStartRef, nearestEndRef, nearestStartPt, nearestEndPt, filter,
+                             polys, &nPolys, ARRAY_LEN(polys));
+    return dtStatusSucceed(status) && nPolys > 0 && polys[nPolys - 1] == nearestEndRef;
 }
 
 static bool overOffmeshConnection(
@@ -396,84 +372,59 @@ void RecastPather::Clear()
 
 PathNav RecastPather::GetNode(unsigned int index) const
 {
-    PathNav               nav;
-    Vector                target;
-    Vector                delta;
-    Vector                agentPos;
-    const dtPathCorridor *inCorridor;
-    const dtPolyRef      *path;
-    int                   npath;
-
-    inCorridor = &detourData->corridor;
-
-    path  = inCorridor->getPath();
-    npath = inCorridor->getPathCount();
-    if (npath <= 0) {
+    PathNav nav{};
+    const dtPathCorridor& corridor = detourData->corridor;
+    const int count = corridor.getPathCount();
+    if (count <= 0 || index >= static_cast<unsigned>(count)) {
         return {};
     }
 
-    if (index + 1 == npath) {
-        // Just return the target pos
-        ConvertRecastToGameCoord(inCorridor->getTarget(), nav.origin);
-        //ConvertRecastToGameCoord(agent->npos, agentPos);
-        agentPos = lastorg;
-
-        nav.dir[0] = nav.origin[0] - agentPos[0];
-        nav.dir[1] = nav.origin[1] - agentPos[1];
-        nav.dist   = VectorLength2D(nav.dir);
+    const dtPolyRef *path = corridor.getPath();
+    const dtNavMesh *mesh = navigationMap.GetNavMesh();
+    Vector target;
+    if (index + 1 == static_cast<unsigned>(count)) {
+        ConvertRecastToGameCoord(corridor.getTarget(), nav.origin);
+        nav.dir[0] = nav.origin[0] - lastorg[0];
+        nav.dir[1] = nav.origin[1] - lastorg[1];
+        nav.dist = VectorLength2D(nav.dir);
         VectorNormalize2D(nav.dir);
-
         return nav;
     }
 
-    const dtMeshTile *tile;
-    const dtPoly     *poly;
-    if (navigationMap.GetNavMesh()->getTileAndPolyByRef(path[index], &tile, &poly) != DT_SUCCESS) {
-        return {};
-    }
-
-    const unsigned int tileId = (unsigned int)(poly - tile->polys);
-
-    if (poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION) {
-        dtOffMeshConnection *con = &tile->offMeshCons[tileId - tile->header->offMeshBase];
-        Vector               start, end;
-
-        ConvertRecastToGameCoord(&con->pos[0], start);
-        ConvertRecastToGameCoord(&con->pos[3], end);
-
-        nav.origin = start;
-        nav.dir[0] = end[0] - start[0];
-        nav.dir[1] = end[1] - start[1];
-        VectorNormalize2D(nav.dir);
-        nav.dist = delta.length();
-    } else {
-        const dtPolyDetail *dm = &tile->detailMeshes[tileId];
-        Vector              middle[1];
-
-        for (int i = 0; i < 1; i++) {
-            for (int j = 0; j < dm->triCount; ++j) {
-                const unsigned char *t = &tile->detailTris[(dm->triBase + j) * 4];
-                for (int k = 0; k < 3; ++k) {
-                    if (t[k] < poly->vertCount) {
-                        middle[i] += &tile->verts[poly->verts[t[k]] * 3];
-                    } else {
-                        middle[i] += &tile->detailVerts[(dm->vertBase + t[k] - poly->vertCount) * 3];
-                    }
-                }
-            }
-
-            middle[i] /= dm->triCount * 3;
+    // Ground nodes use polygon centers. Off-mesh links follow corridor direction.
+    for (unsigned i = index; i <= index + 1; ++i) {
+        if (i + 1 == static_cast<unsigned>(count)) {
+            ConvertRecastToGameCoord(corridor.getTarget(), target);
+            break;
+        }
+        const dtMeshTile *tile;
+        const dtPoly *poly;
+        if (dtStatusFailed(mesh->getTileAndPolyByRef(path[i], &tile, &poly))) {
+            return {};
         }
 
-        ConvertRecastToGameCoord(middle[0], nav.origin);
-        ConvertRecastToGameCoord(middle[1], target);
-
-        delta      = target - nav.origin;
-        nav.dir[0] = delta[0];
-        nav.dir[1] = delta[1];
-        VectorNormalize2D(nav.dir);
-        nav.dist = delta.length();
+        vec3_t point;
+        if (poly->getType() == DT_POLYTYPE_OFFMESH_CONNECTION) {
+            vec3_t end;
+            if (dtStatusFailed(mesh->getOffMeshConnectionPolyEndPoints(i ? path[i - 1] : 0, path[i], point, end))) {
+                return {};
+            }
+            if (i == index) {
+                ConvertRecastToGameCoord(point, nav.origin);
+                ConvertRecastToGameCoord(end, target);
+                break;
+            }
+        } else {
+            dtCalcPolyCenter(point, poly->verts, poly->vertCount, tile->verts);
+        }
+        ConvertRecastToGameCoord(point, i == index ? nav.origin : target);
     }
+
+    const Vector delta = target - nav.origin;
+    nav.dir[0] = delta[0];
+    nav.dir[1] = delta[1];
+    VectorNormalize2D(nav.dir);
+    nav.dist = delta.length();
 
     return nav;
 }

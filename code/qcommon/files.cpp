@@ -29,9 +29,19 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
  *****************************************************************************/
 
 
+#include <cstdint>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+
 #include "q_shared.h"
 #include "qcommon.h"
 #include "unzip.h"
+
+#ifdef USE_RUST_CORE
+#include "mohaa_rust.h"
+#include <climits>
+#endif
 
 #ifndef _WIN32
 #   include <sys/types.h>
@@ -222,6 +232,9 @@ typedef struct fileInPack_s {
 } fileInPack_t;
 
 typedef struct {
+#ifdef USE_RUST_CORE
+	mohaa_pak_t		*rustPak;
+#endif
 	char			pakPathname[MAX_OSPATH];	// c:\quake3\baseq3
 	char			pakFilename[MAX_OSPATH];	// c:\quake3\baseq3\pak0.pk3
 	char			pakBasename[MAX_OSPATH];	// pak0
@@ -232,6 +245,7 @@ typedef struct {
 	int				numfiles;					// number of files in pk3
 	int				referenced;					// referenced file flags
 	int				hashSize;					// hash table size (power of 2)
+	uint64_t        lookupBit;
 	fileInPack_t*	*hashTable;					// hash table
 	fileInPack_t*	buildBuffer;				// buffer with the filenames etc.
 } pack_t;
@@ -266,7 +280,7 @@ static	searchpath_t	*fs_searchpaths;
 static	int			fs_readCount;			// total bytes read
 static	int			fs_loadCount;			// total files read
 static	int			fs_loadStack;			// total files in memory
-static	int			fs_packFiles = 0;		// total number of files in packs
+static	uint64_t	fs_packFiles = 0;		// total number of files in packs
 
 static cvar_t *fs_pathVars[16];
 
@@ -280,6 +294,9 @@ cvar_t* fs_mapdir;
 typedef union qfile_gus {
 	FILE*		o;
 	unzFile		z;
+#ifdef USE_RUST_CORE
+	mohaa_pak_reader_t *reader;
+#endif
 } qfile_gut;
 
 typedef struct qfile_us {
@@ -288,6 +305,10 @@ typedef struct qfile_us {
 } qfile_ut;
 
 typedef struct {
+#ifdef USE_RUST_CORE
+	mohaa_pak_t *rustPak;
+	size_t      rustOrdinal;
+#endif
 	qfile_ut	handleFiles;
 	qboolean	handleSync;
 	int			baseOffset;
@@ -435,7 +456,11 @@ static fileHandle_t	FS_HandleForFile(void) {
 	int		i;
 
 	for ( i = 1 ; i < MAX_FILE_HANDLES ; i++ ) {
-		if ( fsh[i].handleFiles.file.o == NULL ) {
+		if (
+#ifdef USE_RUST_CORE
+			!fsh[i].rustPak &&
+#endif
+			fsh[i].handleFiles.file.o == NULL ) {
 			return i;
 		}
 	}
@@ -994,9 +1019,17 @@ void FS_FCloseFile( fileHandle_t f ) {
 	}
 
 	if (fsh[f].zipFile == qtrue) {
-		unzCloseCurrentFile( fsh[f].handleFiles.file.z );
-		if ( fsh[f].handleFiles.unique ) {
-			unzClose( fsh[f].handleFiles.file.z );
+#ifdef USE_RUST_CORE
+		if ( fsh[f].rustPak ) {
+			if ( fsh[f].handleFiles.file.reader )
+				mohaa_pak_reader_close( fsh[f].handleFiles.file.reader );
+		} else
+#endif
+		{
+			unzCloseCurrentFile( fsh[f].handleFiles.file.z );
+			if ( fsh[f].handleFiles.unique ) {
+				unzClose( fsh[f].handleFiles.file.z );
+			}
 		}
 		Com_Memset( &fsh[f], 0, sizeof( fsh[f] ) );
 		return;
@@ -1302,9 +1335,62 @@ Returns filesize and an open FILE pointer.
 */
 extern qboolean		com_fullyInitialized;
 
-long FS_FOpenFileReadDir(const char *filename, searchpath_t *search, fileHandle_t *file, qboolean uniqueFILE, qboolean unpure)
+// Keys borrow mounted names until shutdown. Packs sharing a bit after the 64th
+// mount can only cause extra probes. The search path still decides the winner.
+static unsigned char FS_FoldNameByte(unsigned char c, bool path) {
+	if (path && (c == '\\' || c == ':')) return '/';
+	return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+}
+
+template<bool path> struct FS_NameHash {
+	size_t operator()(std::string_view name) const {
+		size_t hash = 2166136261u;
+		for (unsigned char c : name)
+			hash = (hash ^ FS_FoldNameByte(c, path)) * 16777619u;
+		return hash;
+	}
+};
+
+template<bool path> struct FS_NameEqual {
+	bool operator()(std::string_view a, std::string_view b) const {
+		if (a.size() != b.size()) return false;
+		for (size_t i = 0; i < a.size(); ++i)
+			if (FS_FoldNameByte(a[i], path) != FS_FoldNameByte(b[i], path)) return false;
+		return true;
+	}
+};
+
+static std::unordered_map<std::string_view, uint64_t, FS_NameHash<true>, FS_NameEqual<true>> fs_pakIndex;
+static unsigned fs_mountedPaks;
+
+static uint64_t FS_PakCandidates(const char *name) {
+	auto match = fs_pakIndex.find(name);
+	return match == fs_pakIndex.end() ? 0 : match->second;
+}
+
+// The caller has already stripped the optional leading separator.
+static fileInPack_t *FS_FindPakFile( pack_t *pak, const char *filename ) {
+#ifdef USE_RUST_CORE
+	if ( pak->rustPak ) {
+		size_t ordinal;
+		if ( filename[0] != '/' && filename[0] != '\\' &&
+			mohaa_pak_find( pak->rustPak, filename, strlen( filename ), &ordinal ) == MOHAA_OK ) {
+			return &pak->buildBuffer[ordinal];
+		}
+		return NULL;
+	}
+#endif
+	const long hash = FS_HashFileName( filename, pak->hashSize );
+	for ( fileInPack_t *entry = pak->hashTable[hash]; entry; entry = entry->next ) {
+		if ( !FS_FilenameCompare( entry->name, filename ) ) {
+			return entry;
+		}
+	}
+	return NULL;
+}
+
+long FS_FOpenFileReadDir(const char *filename, searchpath_t *search, fileHandle_t *file, qboolean uniqueFILE, qboolean unpure, bool wholeFile = false)
 {
-	long			hash;
 	pack_t		*pak;
 	fileInPack_t	*pakFile;
 	directory_t	*dir;
@@ -1349,33 +1435,10 @@ long FS_FOpenFileReadDir(const char *filename, searchpath_t *search, fileHandle_
 		// is the element a pak file?
 		if(search->pack)
 		{
-			hash = FS_HashFileName(filename, search->pack->hashSize);
-
-			if(search->pack->hashTable[hash])
-			{
-				// look through all the pak file elements
-				pak = search->pack;
-				pakFile = pak->hashTable[hash];
-
-				do
-				{
-					// case and separator insensitive comparisons
-					if(!FS_FilenameCompare(pakFile->name, filename))
-					{
-						// found it!
-						if(pakFile->len)
-							return pakFile->len;
-						else
-						{
-							// It's not nice, but legacy code depends
-							// on positive value if file exists no matter
-							// what size
-							return 1;
-						}
-					}
-
-					pakFile = pakFile->next;
-				} while(pakFile != NULL);
+			pakFile = FS_FindPakFile( search->pack, filename );
+			if ( pakFile ) {
+				// Legacy existence queries return a positive result for empty files.
+				return pakFile->len ? pakFile->len : 1;
 			}
 		}
 		else if(search->dir)
@@ -1406,89 +1469,78 @@ long FS_FOpenFileReadDir(const char *filename, searchpath_t *search, fileHandle_
 	// is the element a pak file?
 	if(search->pack)
 	{
-		hash = FS_HashFileName(filename, search->pack->hashSize);
+		pak = search->pack;
+		if ( (!unpure && !FS_PakIsPure( pak )) || !(pakFile = FS_FindPakFile( pak, filename )) ) {
+			*file = 0;
+			return -1;
+		}
 
-		if(search->pack->hashTable[hash])
+		// Shaders, configs and other files loaded from every PK3 do not count as general references.
+		len = strlen(filename);
+
+		if (!(pak->referenced & FS_GENERAL_REF))
 		{
-			// disregard if it doesn't match one of the allowed pure pak files
-			if(!unpure && !FS_PakIsPure(search->pack))
+			if(!FS_IsExt(filename, ".shader", len) &&
+			   !FS_IsExt(filename, ".txt", len) &&
+			   !FS_IsExt(filename, ".cfg", len) &&
+			   !FS_IsExt(filename, ".config", len) &&
+			   !FS_IsExt(filename, ".bot", len) &&
+			   !FS_IsExt(filename, ".arena", len) &&
+			   !FS_IsExt(filename, ".menu", len) &&
+			   Q_stricmp(filename, "vm/qagame.qvm") != 0 &&
+			   !strstr(filename, "levelshots"))
 			{
+				pak->referenced |= FS_GENERAL_REF;
+			}
+		}
+
+		if(strstr(filename, "cgame.qvm"))
+			pak->referenced |= FS_CGAME_REF;
+		if(strstr(filename, "ui.qvm"))
+			pak->referenced |= FS_UI_REF;
+
+		long fileLength = pakFile->len;
+		fileHandleData_t &handle = fsh[*file];
+		Q_strncpyz( handle.name, filename, sizeof(handle.name) );
+#ifdef USE_RUST_CORE
+		if ( pak->rustPak ) {
+			const size_t ordinal = pakFile - pak->buildBuffer;
+			mohaa_pak_entry_t entry;
+			const auto status = wholeFile
+				? mohaa_pak_entry_info( pak->rustPak, ordinal, &entry )
+				: mohaa_pak_reader_open( pak->rustPak, ordinal, &handle.handleFiles.file.reader );
+			if ( status != MOHAA_OK ) {
+				Com_Memset( &handle, 0, sizeof(handle) );
 				*file = 0;
+				Com_Error( ERR_DROP, "Couldn't open %s in %s (PK3 status %d)", filename, pak->pakFilename, status );
 				return -1;
 			}
-
-			// look through all the pak file elements
-			pak = search->pack;
-			pakFile = pak->hashTable[hash];
-
-			do
-			{
-				// case and separator insensitive comparisons
-				if(!FS_FilenameCompare(pakFile->name, filename))
-				{
-					// found it!
-
-					// mark the pak as having been referenced and mark specifics on cgame and ui
-					// shaders, txt, arena files  by themselves do not count as a reference as 
-					// these are loaded from all pk3s 
-					// from every pk3 file.. 
-					len = strlen(filename);
-
-					if (!(pak->referenced & FS_GENERAL_REF))
-					{
-						if(!FS_IsExt(filename, ".shader", len) &&
-						   !FS_IsExt(filename, ".txt", len) &&
-						   !FS_IsExt(filename, ".cfg", len) &&
-						   !FS_IsExt(filename, ".config", len) &&
-						   !FS_IsExt(filename, ".bot", len) &&
-						   !FS_IsExt(filename, ".arena", len) &&
-						   !FS_IsExt(filename, ".menu", len) &&
-						   Q_stricmp(filename, "vm/qagame.qvm") != 0 &&
-						   !strstr(filename, "levelshots"))
-						{
-							pak->referenced |= FS_GENERAL_REF;
-						}
-					}
-
-					if(strstr(filename, "cgame.qvm"))
-						pak->referenced |= FS_CGAME_REF;
-					if(strstr(filename, "ui.qvm"))
-						pak->referenced |= FS_UI_REF;
-
-					if(uniqueFILE)
-					{
-						// open a new file on the pakfile
-						fsh[*file].handleFiles.file.z = unzOpen(pak->pakFilename);
-
-						if(fsh[*file].handleFiles.file.z == NULL)
-							Com_Error(ERR_FATAL, "Couldn't open %s", pak->pakFilename);
-					}
-					else
-						fsh[*file].handleFiles.file.z = pak->handle;
-
-					Q_strncpyz(fsh[*file].name, filename, sizeof(fsh[*file].name));
-					fsh[*file].zipFile = qtrue;
-
-					// set the file position in the zip file (also sets the current file info)
-					unzSetOffset(fsh[*file].handleFiles.file.z, pakFile->pos);
-
-					// open the file in the zip
-					unzOpenCurrentFile(fsh[*file].handleFiles.file.z);
-					fsh[*file].zipFilePos = pakFile->pos;
-					fsh[*file].zipFileLen = pakFile->len;
-
-					if(fs_debug->integer)
-					{
-						Com_Printf("FS_FOpenFileRead: %s (found in '%s')\n", 
-								filename, pak->pakFilename);
-					}
-
-					return pakFile->len;
-				}
-
-				pakFile = pakFile->next;
-			} while(pakFile != NULL);
+			if ( wholeFile ) {
+				fileLength = entry.uncompressed_size;  // validated to fit int at mount
+			}
+			handle.rustPak = pak->rustPak;
+			handle.rustOrdinal = ordinal;
+		} else
+#endif
+		{
+			if ( uniqueFILE ) {
+				handle.handleFiles.file.z = unzOpen( pak->pakFilename );
+				if ( !handle.handleFiles.file.z )
+					Com_Error( ERR_FATAL, "Couldn't open %s", pak->pakFilename );
+			} else {
+				handle.handleFiles.file.z = pak->handle;
+			}
+			unzSetOffset( handle.handleFiles.file.z, pakFile->pos );
+			unzOpenCurrentFile( handle.handleFiles.file.z );
+			handle.zipFilePos = pakFile->pos;
 		}
+		handle.zipFile = qtrue;
+		handle.zipFileLen = fileLength;
+
+		if ( fs_debug->integer ) {
+			Com_Printf( "FS_FOpenFileRead: %s (found in '%s')\n", filename, pak->pakFilename );
+		}
+		return fileLength;
 	}
 	else if(search->dir)
 	{
@@ -1557,7 +1609,7 @@ Used for streaming data out of either a
 separate file or a ZIP file.
 ===========
 */
-long FS_FOpenFileRead(const char *filename, fileHandle_t *file, qboolean uniqueFILE, qboolean quiet)
+static long FS_OpenRead(const char *filename, fileHandle_t *file, qboolean uniqueFILE, qboolean quiet, bool wholeFile)
 {
 	searchpath_t *search;
 	long len;
@@ -1567,13 +1619,15 @@ long FS_FOpenFileRead(const char *filename, fileHandle_t *file, qboolean uniqueF
 		Com_Error(ERR_FATAL, "Filesystem call made without initialization");
 
 	isLocalConfig = !strcmp(filename, "autoexec.cfg") || !strcmp(filename, Q3CONFIG_CFG);
+	const char *qpath = filename + (filename[0] == '/' || filename[0] == '\\');
+	const uint64_t candidates = isLocalConfig ? 0 : FS_PakCandidates(qpath);
 	for(search = fs_searchpaths; search; search = search->next)
 	{
 		// autoexec.cfg and q3config.cfg can only be loaded outside of pk3 files.
-		if (isLocalConfig && search->pack)
+		if (search->pack && !(search->pack->lookupBit & candidates))
 			continue;
 
-		len = FS_FOpenFileReadDir(filename, search, file, uniqueFILE, qfalse);
+		len = FS_FOpenFileReadDir(filename, search, file, uniqueFILE, qfalse, wholeFile);
 
 		if(file == NULL)
 		{
@@ -1608,6 +1662,10 @@ long FS_FOpenFileRead(const char *filename, fileHandle_t *file, qboolean uniqueF
 		// If we've got here, it doesn't exist
 		return 0;
 	}
+}
+
+long FS_FOpenFileRead(const char *filename, fileHandle_t *file, qboolean uniqueFILE, qboolean quiet) {
+	return FS_OpenRead(filename, file, uniqueFILE, quiet, false);
 }
 
 size_t FS_Read( void *buffer, size_t len, fileHandle_t f ) {
@@ -1652,6 +1710,20 @@ size_t FS_Read( void *buffer, size_t len, fileHandle_t f ) {
 		}
 		return len;
 	} else {
+#ifdef USE_RUST_CORE
+		if ( fsh[f].rustPak ) {
+			size_t count;
+			const auto status = mohaa_pak_reader_read( fsh[f].handleFiles.file.reader, buf, len, &count );
+			if ( status != MOHAA_OK ) {
+				char failedName[MAX_ZPATH];
+				Q_strncpyz( failedName, fsh[f].name, sizeof(failedName) );
+				FS_FCloseFile( f );
+				Com_Error( ERR_DROP, "Couldn't read %s (PK3 status %d)", failedName, status );
+				return 0;
+			}
+			return count;
+		}
+#endif
 		return unzReadCurrentFile(fsh[f].handleFiles.file.z, buffer, ( unsigned int )len);
 	}
 }
@@ -1735,6 +1807,31 @@ int FS_Seek( fileHandle_t f, long offset, int origin ) {
 	}
 
 	if (fsh[f].zipFile == qtrue) {
+#ifdef USE_RUST_CORE
+		if ( fsh[f].rustPak ) {
+			const long length = fsh[f].zipFileLen;
+			long base;
+			switch ( origin ) {
+			case FS_SEEK_SET: base = 0; break;
+			case FS_SEEK_CUR: base = FS_FTell( f ); break;
+			case FS_SEEK_END: base = length; break;
+			default:
+				Com_Error( ERR_FATAL, "Bad origin in FS_Seek" );
+				return -1;
+			}
+			// Saturate before adding so even LONG_MIN and LONG_MAX are safe.
+			const long target = offset < -base ? 0 : offset > length - base ? length : base + offset;
+			const auto status = mohaa_pak_reader_seek_abs( fsh[f].handleFiles.file.reader, target );
+			if ( status != MOHAA_OK ) {
+				char failedName[MAX_ZPATH];
+				Q_strncpyz( failedName, fsh[f].name, sizeof(failedName) );
+				FS_FCloseFile( f );
+				Com_Error( ERR_DROP, "Couldn't seek %s (PK3 status %d)", failedName, status );
+				return -1;
+			}
+			return offset;
+		}
+#endif
 		//FIXME: this is really, really crappy
 		//(but better than what was here before)
 		byte	buffer[PK3_SEEK_BUFFER_SIZE];
@@ -1827,9 +1924,6 @@ CONVENIENCE FUNCTIONS FOR ENTIRE FILES
 
 int	FS_FileIsInPAK(const char *filename, int *pChecksum ) {
 	searchpath_t	*search;
-	pack_t			*pak;
-	fileInPack_t	*pakFile;
-	long			hash = 0;
 
 	if ( !fs_searchpaths ) {
 		Com_Error( ERR_FATAL, "Filesystem call made without initialization\n" );
@@ -1855,31 +1949,14 @@ int	FS_FileIsInPAK(const char *filename, int *pChecksum ) {
 	// search through the path, one element at a time
 	//
 
+	const uint64_t candidates = FS_PakCandidates(filename);
 	for ( search = fs_searchpaths ; search ; search = search->next ) {
-		//
-		if (search->pack) {
-			hash = FS_HashFileName(filename, search->pack->hashSize);
-		}
-		// is the element a pak file?
-		if ( search->pack && search->pack->hashTable[hash] ) {
-			// disregard if it doesn't match one of the allowed pure pak files
-			if ( !FS_PakIsPure(search->pack) ) {
-				continue;
+		pack_t *pak = search->pack;
+		if ( pak && (pak->lookupBit & candidates) && FS_PakIsPure( pak ) && FS_FindPakFile( pak, filename ) ) {
+			if ( pChecksum ) {
+				*pChecksum = pak->pure_checksum;
 			}
-
-			// look through all the pak file elements
-			pak = search->pack;
-			pakFile = pak->hashTable[hash];
-			do {
-				// case and separator insensitive comparisons
-				if ( !FS_FilenameCompare( pakFile->name, filename ) ) {
-					if (pChecksum) {
-						*pChecksum = pak->pure_checksum;
-					}
-					return 1;
-				}
-				pakFile = pakFile->next;
-			} while(pakFile != NULL);
+			return 1;
 		}
 	}
 	return -1;
@@ -1893,7 +1970,7 @@ Filename are relative to the quake search path
 a null buffer will just return the file length without loading
 ============
 */
-long FS_ReadFileEx( const char *qpath, void **buffer, qboolean quiet ) {
+static long FS_ReadWholeFile( const char *qpath, void **buffer, qboolean quiet, bool cacheBsp ) {
 	fileHandle_t	h;
 	byte*			buf;
 	qboolean		isConfig;
@@ -1961,7 +2038,7 @@ long FS_ReadFileEx( const char *qpath, void **buffer, qboolean quiet ) {
 	}
 
 	// look for it in the filesystem or pack files
-	len = FS_FOpenFileRead( qpath, &h, qfalse, qtrue );
+	len = FS_OpenRead( qpath, &h, qfalse, qtrue, true );
 	if ( h == 0 ) {
 		if ( buffer ) {
 			*buffer = NULL;
@@ -1992,7 +2069,24 @@ long FS_ReadFileEx( const char *qpath, void **buffer, qboolean quiet ) {
 	buf = (byte*)Hunk_AllocateTempMemory(len+1);
 	*buffer = buf;
 
-	FS_Read (buf, len, h);
+#ifdef USE_RUST_CORE
+	if ( fsh[h].rustPak ) {
+		size_t count;
+		const auto readAll = cacheBsp ? mohaa_pak_bsp_cache_store : mohaa_pak_read_all;
+		const auto status = readAll( fsh[h].rustPak, fsh[h].rustOrdinal, buf, len, &count );
+		fs_readCount += len;
+		if ( status != MOHAA_OK || count != static_cast<size_t>(len) ) {
+			FS_FCloseFile( h );
+			FS_FreeFile( buf );
+			*buffer = NULL;
+			Com_Error( ERR_DROP, "Couldn't read %s (PK3 status %d)", qpath, status );
+			return -1;
+		}
+	} else
+#endif
+	{
+		FS_Read( buf, len, h );
+	}
 
 	// guarantee that it will have a trailing 0 for string operations
 	buf[len] = 0;
@@ -2016,6 +2110,16 @@ Filename are relative to the quake search path
 a null buffer will just return the file length without loading
 ============
 */
+long FS_ReadFileEx( const char *qpath, void **buffer, qboolean quiet ) {
+	return FS_ReadWholeFile( qpath, buffer, quiet, false );
+}
+
+#ifdef USE_RUST_CORE
+extern "C" long FS_ReadCollisionBsp( const char *qpath, void **buffer ) {
+	return FS_ReadWholeFile( qpath, buffer, qtrue, !(com_dedicated && com_dedicated->integer) );
+}
+#endif
+
 long FS_ReadFile( const char *qpath, void **buffer ) {
 	return FS_ReadFileEx( qpath, buffer, qfalse );
 }
@@ -2140,8 +2244,75 @@ Creates a new pak_t in the search chain for the contents
 of a zip file.
 =================
 */
+#ifdef USE_RUST_CORE
+static pack_t *FS_LoadRustZipFile( const char *zipfile, const char *basename ) {
+	mohaa_pak_t *archive;
+	const auto status = mohaa_pak_open( zipfile, strlen( zipfile ), &archive );
+	if ( status != MOHAA_OK ) {
+		Com_DPrintf( "Rust PK3 reader declined %s (status %d)\n", zipfile, status );
+		return NULL;
+	}
+
+	size_t count;
+	uint32_t checksum, pureChecksum;
+	if ( mohaa_pak_entry_count( archive, &count ) != MOHAA_OK ||
+		count > INT_MAX / sizeof(fileInPack_t) ||
+		mohaa_pak_checksum( archive, &checksum ) != MOHAA_OK ||
+		mohaa_pak_pure_checksum( archive, fs_checksumFeed, &pureChecksum ) != MOHAA_OK ) {
+		mohaa_pak_free( archive );
+		return NULL;
+	}
+
+	size_t bytes = count * sizeof(fileInPack_t);
+	for ( size_t i = 0; i < count; ++i ) {
+		mohaa_pak_entry_t entry;
+		if ( mohaa_pak_entry_info( archive, i, &entry ) != MOHAA_OK ||
+			entry.uncompressed_size >= INT_MAX || entry.name_len >= MAX_ZPATH ||
+			entry.name_len >= INT_MAX - bytes ) {
+			mohaa_pak_free( archive );
+			return NULL;
+		}
+		bytes += entry.name_len + 1;
+	}
+
+	auto *pack = static_cast<pack_t *>( Z_Malloc( sizeof(pack_t) ) );
+	pack->rustPak = archive;
+	pack->numfiles = count;
+	pack->checksum = checksum;
+	pack->pure_checksum = pureChecksum;
+	Q_strncpyz( pack->pakFilename, zipfile, sizeof(pack->pakFilename) );
+	Q_strncpyz( pack->pakBasename, basename, sizeof(pack->pakBasename) );
+	const size_t basenameLen = strlen( pack->pakBasename );
+	if ( basenameLen > 4 && !Q_stricmp( pack->pakBasename + basenameLen - 4, ".pk3" ) ) {
+		pack->pakBasename[basenameLen - 4] = '\0';
+	}
+
+	pack->buildBuffer = static_cast<fileInPack_t *>( Z_Malloc( bytes ? bytes : 1 ) );
+	char *name = reinterpret_cast<char *>( pack->buildBuffer + count );
+	for ( size_t i = 0; i < count; ++i ) {
+		mohaa_pak_entry_t entry;
+		if ( mohaa_pak_entry_info( archive, i, &entry ) != MOHAA_OK ) {
+			Z_Free( pack->buildBuffer );
+			Z_Free( pack );
+			mohaa_pak_free( archive );
+			return NULL;
+		}
+		pack->buildBuffer[i].name = name;
+		pack->buildBuffer[i].len = entry.uncompressed_size;
+		Com_Memcpy( name, entry.name, entry.name_len );
+		name[entry.name_len] = '\0';
+		name += entry.name_len + 1;
+	}
+	return pack;
+}
+#endif
+
 static pack_t *FS_LoadZipFile( const char *zipfile, const char *basename )
 {
+#ifdef USE_RUST_CORE
+	// Do not fall back to legacy minizip on rejected/corrupt archives.
+	return FS_LoadRustZipFile( zipfile, basename );
+#endif
 	fileInPack_t	*buildBuffer;
 	pack_t			*pack;
 	unzFile			uf;
@@ -2159,22 +2330,24 @@ static pack_t *FS_LoadZipFile( const char *zipfile, const char *basename )
 	fs_numHeaderLongs = 0;
 
 	uf = unzOpen(zipfile);
+	if (!uf) return NULL;
 	err = unzGetGlobalInfo (uf,&gi);
 
-	if (err != UNZ_OK)
+	if (err != UNZ_OK) {
+		unzClose(uf);
 		return NULL;
-
-	fs_packFiles += gi.number_entry;
+	}
 
 	len = 0;
 	unzGoToFirstFile(uf);
 	for (i = 0; i < gi.number_entry; i++)
 	{
 		err = unzGetCurrentFileInfo(uf, &file_info, filename_inzip, sizeof(filename_inzip), NULL, 0, NULL, 0);
-		if (err != UNZ_OK) {
-			break;
+		if (err != UNZ_OK || file_info.size_filename >= sizeof(filename_inzip)) {
+			unzClose(uf);
+			return NULL;
 		}
-		len += strlen(filename_inzip) + 1;
+		len += file_info.size_filename + 1;
 		unzGoToNextFile(uf);
 	}
 
@@ -2213,7 +2386,7 @@ static pack_t *FS_LoadZipFile( const char *zipfile, const char *basename )
 	for (i = 0; i < gi.number_entry; i++)
 	{
 		err = unzGetCurrentFileInfo(uf, &file_info, filename_inzip, sizeof(filename_inzip), NULL, 0, NULL, 0);
-		if (err != UNZ_OK) {
+		if (err != UNZ_OK || file_info.size_filename >= sizeof(filename_inzip)) {
 			break;
 		}
 		if (file_info.uncompressed_size > 0) {
@@ -2232,6 +2405,14 @@ static pack_t *FS_LoadZipFile( const char *zipfile, const char *basename )
 		buildBuffer[i].next = pack->hashTable[hash];
 		pack->hashTable[hash] = &buildBuffer[i];
 		unzGoToNextFile(uf);
+	}
+
+	if (i != gi.number_entry) {
+		Z_Free(fs_headerLongs);
+		Z_Free(buildBuffer);
+		Z_Free(pack);
+		unzClose(uf);
+		return NULL;
 	}
 
 	pack->checksum = Com_BlockChecksum( &fs_headerLongs[ 1 ], 4 * ( fs_numHeaderLongs - 1 ) );
@@ -2255,7 +2436,14 @@ Frees a pak structure and releases all associated resources
 
 static void FS_FreePak(pack_t *thepak)
 {
-	unzClose(thepak->handle);
+#ifdef USE_RUST_CORE
+	if ( thepak->rustPak ) {
+		mohaa_pak_free( thepak->rustPak );
+	} else
+#endif
+	{
+		unzClose(thepak->handle);
+	}
 	Z_Free(thepak->buildBuffer);
 	Z_Free(thepak);
 }
@@ -2318,7 +2506,10 @@ static int FS_ReturnPath( const char *zname, char *zpath, int *depth ) {
 		}
 		at++;
 	}
-	strcpy(zpath, zname);
+	Q_strncpyz(zpath, zname, MAX_ZPATH);
+	if (len >= MAX_ZPATH) {
+		len = MAX_ZPATH - 1;
+	}
 	zpath[len] = 0;
 	*depth = newdep;
 
@@ -2330,21 +2521,13 @@ static int FS_ReturnPath( const char *zname, char *zpath, int *depth ) {
 FS_AddFileToList
 ==================
 */
-static int FS_AddFileToList( char *name, char **list, int nfiles ) {
-	int		i;
+using FS_ListNames = std::unordered_set<std::string_view, FS_NameHash<false>, FS_NameEqual<false>>;
 
-	if ( nfiles == MAX_FOUND_FILES - 1 ) {
-		return nfiles;
-	}
-	for ( i = 0 ; i < nfiles ; i++ ) {
-		if ( !Q_stricmp( name, list[i] ) ) {
-			return nfiles;		// allready in list
-		}
-	}
-	list[nfiles] = CopyString( name );
-	nfiles++;
-
-	return nfiles;
+static int FS_AddFileToList(const char *name, char **list, int nfiles, FS_ListNames &seen) {
+	if (nfiles == MAX_FOUND_FILES - 1 || seen.find(name) != seen.end()) return nfiles;
+	list[nfiles] = CopyString(name);
+	seen.insert(list[nfiles]); // borrowed until FS_FreeFileList
+	return nfiles + 1;
 }
 
 /*
@@ -2359,6 +2542,7 @@ char **FS_ListFilteredFiles( const char *path, const char *extension, const char
 	int				nfiles;
 	char			**listCopy;
 	char			*list[MAX_FOUND_FILES];
+	FS_ListNames seen;
 	searchpath_t	*search;
 	int				i;
 	int				pathLength;
@@ -2386,31 +2570,25 @@ char **FS_ListFilteredFiles( const char *path, const char *extension, const char
 	}
 
 	pathLength = strlen( path );
-	if ( path[pathLength-1] == '\\' || path[pathLength-1] == '/' ) {
+	if ( pathLength && (path[pathLength-1] == '\\' || path[pathLength-1] == '/') ) {
 		pathLength--;
 	}
-	extensionLength = strlen( extension );
 	nfiles = 0;
 	FS_ReturnPath(path, zpath, &pathDepth);
 
 	do {
 		// enumerate extensions
-		pExtToken = strstr(pExtension, ";");
-		if (pExtToken) {
-			extensionLength = pExtToken - pExtension;
-			strncpy(currentExtension, pExtension, extensionLength);
-			currentExtension[extensionLength] = 0;
-			pExtToken++;
+		pExtToken = strchr(pExtension, ';');
+		size_t tokenLength = pExtToken ? (size_t)(pExtToken - pExtension) : strlen(pExtension);
+		if (pExtToken) ++pExtToken;
+		if (tokenLength >= sizeof(currentExtension)) {
+			pExtension = pExtToken;
+			continue;
 		}
-		else {
-			strcpy(currentExtension, pExtension);
-			extensionLength = strlen(currentExtension);
-		}
-
-		bDirSearch = qfalse;
-		if (currentExtension[0] == '/') {
-			bDirSearch = extension[1] == 0;
-		}
+		memcpy(currentExtension, pExtension, tokenLength);
+		currentExtension[tokenLength] = 0;
+		extensionLength = (int)tokenLength;
+		bDirSearch = currentExtension[0] == '/' && currentExtension[1] == 0;
 
 		//
 		// search through the path, one element at a time, adding to list
@@ -2453,7 +2631,7 @@ char **FS_ListFilteredFiles( const char *path, const char *extension, const char
 						if (!Com_FilterPath( filter, zpath, qfalse ))
 							continue;
 						// unique the match
-						nfiles = FS_AddFileToList( zpath, list, nfiles );
+						nfiles = FS_AddFileToList( zpath, list, nfiles, seen );
 					}
 					else {
 						// check for extension match
@@ -2462,7 +2640,7 @@ char **FS_ListFilteredFiles( const char *path, const char *extension, const char
 							continue;
 						}
 
-						if ( Q_stricmp( name + length - extensionLength, extension ) ) {
+						if ( Q_stricmp( name + length - extensionLength, currentExtension ) ) {
 							continue;
 						}
 						// unique the match
@@ -2472,13 +2650,14 @@ char **FS_ListFilteredFiles( const char *path, const char *extension, const char
 							temp++; // include the '/'
 						}
 
+						if (temp > length || (bDirSearch && temp == length)) continue;
 						if (bDirSearch) {
 							strcpy(zpath, name + temp);
 							zpath[length - temp - 1] = 0;
-							nfiles = FS_AddFileToList(zpath, list, nfiles);
+							nfiles = FS_AddFileToList(zpath, list, nfiles, seen);
 						}
 						else {
-							nfiles = FS_AddFileToList(name + temp, list, nfiles);
+							nfiles = FS_AddFileToList(name + temp, list, nfiles, seen);
 						}
 					}
 				}
@@ -2493,11 +2672,11 @@ char **FS_ListFilteredFiles( const char *path, const char *extension, const char
 					continue;
 				} else {
 					netpath = FS_BuildOSPath( search->dir->path, search->dir->gamedir, path );
-					sysFiles = Sys_ListFiles( netpath, extension, filter, &numSysFiles, wantSubs );
+					sysFiles = Sys_ListFiles( netpath, currentExtension, filter, &numSysFiles, wantSubs );
 					for ( i = 0 ; i < numSysFiles ; i++ ) {
 						// unique the match
 						name = sysFiles[i];
-						nfiles = FS_AddFileToList( name, list, nfiles );
+						nfiles = FS_AddFileToList( name, list, nfiles, seen );
 					}
 					Sys_FreeFileList( sysFiles );
 				}
@@ -3184,6 +3363,10 @@ void FS_AddGameDirectory(const char *path, const char *dir) {
 			// store the game name for downloading
 			Q_strncpyz(pak->pakGamename, dir, sizeof(pak->pakGamename));
 
+			pak->lookupBit = uint64_t(1) << (fs_mountedPaks++ % 64);
+			for (int i = 0; i < pak->numfiles; ++i) {
+				fs_pakIndex[pak->buildBuffer[i].name] |= pak->lookupBit;
+			}
 			fs_packFiles += pak->numfiles;
 
 			search = (searchpath_t*)Z_Malloc(sizeof(searchpath_t));
@@ -3444,21 +3627,30 @@ Frees all resources.
 void FS_Shutdown( qboolean closemfp ) {
 	searchpath_t	*p, *next;
 	int	i;
+#ifdef USE_RUST_CORE
+	mohaa_pak_bsp_cache_clear();
+#endif
 
 	for(i = 0; i < MAX_FILE_HANDLES; i++) {
-		if (fsh[i].fileSize) {
+		if (fsh[i].fileSize
+#ifdef USE_RUST_CORE
+			|| fsh[i].rustPak
+#endif
+		) {
 			FS_FCloseFile(i);
 		}
 	}
+
+	fs_pakIndex.clear();
+	fs_mountedPaks = 0;
+	fs_packFiles = 0;
 
 	// free everything
 	for ( p = fs_searchpaths ; p ; p = next ) {
 		next = p->next;
 
 		if ( p->pack ) {
-			unzClose(p->pack->handle);
-			Z_Free( p->pack->buildBuffer );
-			Z_Free( p->pack );
+			FS_FreePak( p->pack );
 		}
 		if ( p->dir ) {
 			Z_Free( p->dir );
@@ -3686,7 +3878,7 @@ static void FS_Startup(const char* gameName)
 		missingFiles = Sys_FOpen( "\\missing.txt", "ab" );
 	}
 #endif
-	Com_Printf( "%d files in pk3 files\n", fs_packFiles );
+	Com_Printf( "%llu files in pk3 files\n", static_cast<unsigned long long>(fs_packFiles) );
 
 	SaveRegistryInfo( qtrue, "basepath", fs_basepath->string, 128 );
 }
@@ -4255,6 +4447,17 @@ int		FS_FOpenFileByMode( const char *qpath, fileHandle_t *f, fsMode_t mode ) {
 int		FS_FTell( fileHandle_t f ) {
 	int pos;
 	if (fsh[f].zipFile == qtrue) {
+#ifdef USE_RUST_CORE
+		if ( fsh[f].rustPak ) {
+			uint64_t offset;
+			const auto status = mohaa_pak_reader_tell( fsh[f].handleFiles.file.reader, &offset );
+			if ( status != MOHAA_OK ) {
+				Com_Error( ERR_DROP, "Couldn't tell %s (PK3 status %d)", fsh[f].name, status );
+				return -1;
+			}
+			return offset;
+		}
+#endif
 		pos = unztell(fsh[f].handleFiles.file.z);
 	} else {
 		pos = ftell(fsh[f].handleFiles.file.o);
@@ -4263,7 +4466,8 @@ int		FS_FTell( fileHandle_t f ) {
 }
 
 void	FS_Flush( fileHandle_t f ) {
-	fflush(fsh[f].handleFiles.file.o);
+	if (f > 0 && f < MAX_FILE_HANDLES && !fsh[f].zipFile && fsh[f].handleFiles.file.o)
+		fflush(fsh[f].handleFiles.file.o);
 }
 
 void	FS_FilenameCompletion( const char *dir, const char *ext,

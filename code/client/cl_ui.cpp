@@ -1219,12 +1219,11 @@ getDefaultDMBoxRectangle
 */
 static UIRect2D getDefaultDMBoxRectangle(void)
 {
-    float width;
-    float screenWidth = getScreenWidth();
-
-    width = screenWidth * uid.scaleRes[0] * ui_compass_scale->value * 0.2f;
-
-    return UIRect2D(width, 0, (screenWidth - (width + 192.0f)) * uid.scaleRes[0], 120.0f * uid.scaleRes[1]);
+    const float screenWidth = getScreenWidth();
+    const float left = screenWidth * ui_compass_scale->value * 0.2f;
+    return UIRect2D(
+        left * uid.scaleRes[0], 0, (screenWidth - left - 192.0f) * uid.scaleRes[0], 120.0f * uid.scaleRes[1]
+    );
 }
 
 /*
@@ -1809,6 +1808,13 @@ qboolean UI_FullscreenMenuUp()
     }
 
     return qfalse;
+}
+
+void CL_FlushUIEvents(void)
+{
+    if (cls.uiStarted) {
+        uWinMan.FlushMouseEvents();
+    }
 }
 
 /*
@@ -4170,6 +4176,7 @@ UI_ClearState
 */
 void UI_ClearState(void)
 {
+    uWinMan.ClearMouseEvents();
     S_FadeSound(0.0);
     UI_ClearCenterPrint();
 

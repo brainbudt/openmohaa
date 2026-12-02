@@ -38,9 +38,11 @@ public:
 
 private:
     void Draw(void) override;
+    qboolean KeyEvent(int key, unsigned int time) override;
     void CharEvent(int ch) override;
     void Pressed(Event *ev);
     void Released(Event *ev);
+    void Toggle(void);
     void UpdateCvar(void);
     void MouseEntered(Event *ev);
     void MouseExited(Event *ev);

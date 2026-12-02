@@ -29,7 +29,7 @@ static char *s_shaderText;
 // dynamically allocated memory if it is valid.
 static	shaderStage_t	stages[MAX_SHADER_STAGES];		
 static	shader_t		shader;
-static	texModInfo_t	texMods[MAX_SHADER_STAGES][TR_MAX_TEXMODS];
+static	texModInfo_t	texMods[MAX_SHADER_STAGES][2][TR_MAX_TEXMODS];
 static	int				shader_realLightmapIndex;
 
 #define FILE_HASH_SIZE		1024
@@ -190,6 +190,23 @@ static unsigned NameToAFunc( const char *funcname )
 	else if ( !Q_stricmp( funcname, "GE128" ) )
 	{
 		return GLS_ATEST_GE_80;
+	}
+
+	else if ( !Q_stricmp( funcname, "LT_FOLIAGE1" ) )
+	{
+		return GLS_ATEST_LT_FOLIAGE1;
+	}
+	else if ( !Q_stricmp( funcname, "GE_FOLIAGE1" ) )
+	{
+		return GLS_ATEST_GE_FOLIAGE1;
+	}
+	else if ( !Q_stricmp( funcname, "LT_FOLIAGE2" ) )
+	{
+		return GLS_ATEST_LT_FOLIAGE2;
+	}
+	else if ( !Q_stricmp( funcname, "GE_FOLIAGE2" ) )
+	{
+		return GLS_ATEST_GE_FOLIAGE2;
 	}
 
 	ri.Printf( PRINT_WARNING, "WARNING: invalid alphaFunc name '%s' in shader '%s'\n", funcname, shader.name );
@@ -395,19 +412,19 @@ static void ParseWaveForm( char **text, waveForm_t *wave )
 ParseTexMod
 ===================
 */
-static void ParseTexMod( char *_text, shaderStage_t *stage )
+static void ParseTexMod( char *_text, textureBundle_t *bundle )
 {
 	const char *token;
 	char **text = &_text;
 	texModInfo_t *tmi;
 
-	if ( stage->bundle[0].numTexMods == TR_MAX_TEXMODS ) {
+	if ( bundle->numTexMods >= TR_MAX_TEXMODS ) {
 		ri.Error( ERR_DROP, "ERROR: too many tcMod stages in shader '%s'", shader.name );
 		return;
 	}
 
-	tmi = &stage->bundle[0].texMods[stage->bundle[0].numTexMods];
-	stage->bundle[0].numTexMods++;
+	tmi = &bundle->texMods[bundle->numTexMods++];
+	Com_Memset(tmi, 0, sizeof(*tmi));
 
 	token = COM_ParseExt( text, qfalse );
 
@@ -620,6 +637,35 @@ static void ParseTexMod( char *_text, shaderStage_t *stage )
 }
 
 
+// Consume only texture directives so stage-wide settings after an excess bundle still apply.
+static qboolean SkipIgnoredBundleCommand(const char *token, char **text)
+{
+	if (!Q_stricmp(token, "map") || !Q_stricmpn(token, "clampmap", 8) || !Q_stricmp(token, "videoMap")) {
+		COM_ParseExt(text, qfalse);
+	} else if (!Q_stricmp(token, "tcGen") || !Q_stricmp(token, "texgen")) {
+		if (!Q_stricmp(COM_ParseExt(text, qfalse), "vector")) {
+			vec3_t unused;
+			ParseVector(text, 3, unused);
+			ParseVector(text, 3, unused);
+		}
+	} else if (!Q_stricmp(token, "animMap") || !Q_stricmp(token, "animMapOnce") ||
+			!Q_stricmp(token, "animMapPhase") || !Q_stricmp(token, "tcMod")) {
+		// Stop at the stage boundary even when the closing brace is on this line.
+		char *before;
+		do {
+			before = *text;
+			token = COM_ParseExt(text, qfalse);
+			if (!strcmp(token, "}")) {
+				*text = before;
+				break;
+			}
+		} while (token[0]);
+	} else {
+		return qfalse;
+	}
+	return qtrue;
+}
+
 /*
 ===================
 ParseStage
@@ -635,6 +681,7 @@ static qboolean ParseStage( shaderStage_t *stage, char **text )
 	//=========================
 	int colorBits;
 	int cntBundle = 0;
+	qboolean ignoreBundle = qfalse;
 	int depthTestBits = 0;
 	int fogBits = 0;
 	qboolean shouldProcess = qtrue;
@@ -655,6 +702,8 @@ static qboolean ParseStage( shaderStage_t *stage, char **text )
 		{
 			break;
 		}
+		if (ignoreBundle && SkipIgnoredBundleCommand(token, text))
+			continue;
 		//
 		// map <name>
 		//
@@ -1733,7 +1782,7 @@ static qboolean ParseStage( shaderStage_t *stage, char **text )
 				Q_strcat( buffer, sizeof (buffer), " " );
 			}
 
-			ParseTexMod( buffer, stage );
+			ParseTexMod( buffer, &stage->bundle[cntBundle] );
 
 			continue;
 		}
@@ -1840,22 +1889,16 @@ static qboolean ParseStage( shaderStage_t *stage, char **text )
 		}
 		else if (!Q_stricmp(token, "nextBundle"))
 		{
-			//if (!qglActiveTextureARB) {
-			//	ri.Printf(PRINT_ALL, "WARNING: " PRODUCT_NAME " requires a video card with multitexturing capability\n");
-			//	return qfalse;
-			//}
-
 			token = COM_ParseExt(text, qfalse);
-			if (token[0] && !Q_stricmp(token, "add")) {
-				//stage->multitextureEnv = GL_ADD;
+			// Higher slots serve GL2 material maps.
+			if (cntBundle == ARRAY_LEN(texMods[0]) - 1) {
+				if (!ignoreBundle)
+					ri.Printf(PRINT_WARNING, "WARNING: ignoring extra texture bundles in shader '%s' (maximum %d)\n",
+						shader.name, (int)ARRAY_LEN(texMods[0]));
+				ignoreBundle = qtrue;
 			} else {
-				//stage->multitextureEnv = GL_MODULATE;
-			}
-
-			cntBundle++;
-			if (cntBundle > NUM_TEXTURE_BUNDLES) {
-				ri.Printf(PRINT_WARNING, "WARNING: too many nextBundle commands in shader '%s'\n", shader.name);
-				return qfalse;
+				cntBundle++;
+				stage->multitextureEnv = !Q_stricmp(token, "add") ? GL_ADD : GL_MODULATE;
 			}
 			continue;
 		}
@@ -2577,6 +2620,12 @@ static qboolean ParseShader( char **text )
 			shader.isPortal = qtrue;
 			continue;
 		}
+		else if ( !Q_stricmp( token, "portalsky" ) )
+		{
+			shader.isPortalSky = qtrue;
+			shader.sort = SS_ENVIRONMENT;
+			continue;
+		}
 		// skyparms <cloudheight> <outerbox> <innerbox>
 		else if ( !Q_stricmp( token, "skyparms" ) )
 		{
@@ -2684,7 +2733,7 @@ static qboolean ParseShader( char **text )
 	//
 	// ignore shaders that don't have any stages, unless it is a sky or fog
 	//
-	if ( s == 0 && !shader.isSky && !(shader.contentFlags & CONTENTS_FOG ) ) {
+	if ( s == 0 && !shader.isPortalSky && !shader.isSky && !(shader.contentFlags & CONTENTS_FOG ) ) {
 		return qfalse;
 	}
 
@@ -3014,6 +3063,13 @@ static int CollapseStagesToGLSL(void)
 		skip = qtrue;
 	}
 
+	for (i = 0; i < MAX_SHADER_STAGES && stages[i].active; i++) {
+		if (stages[i].multitextureEnv) {
+			skip = qtrue;
+			break;
+		}
+	}
+
 	if (!skip)
 	{
 		// if 2+ stages and first stage is lightmap, switch them
@@ -3264,7 +3320,7 @@ static int CollapseStagesToGLSL(void)
 			if (!pStage->active)
 				continue;
 
-			if (pStage->adjustColorsForFog)
+			if (pStage->multitextureEnv || pStage->adjustColorsForFog)
 				continue;
 
 			if (pStage->bundle[TB_DIFFUSEMAP].tcGen != TCGEN_LIGHTMAP)
@@ -3297,7 +3353,7 @@ static int CollapseStagesToGLSL(void)
 			if (!pStage->active)
 				continue;
 
-			if (pStage->adjustColorsForFog)
+			if (pStage->multitextureEnv || pStage->adjustColorsForFog)
 				continue;
 
 			if (pStage->rgbGen == CGEN_LIGHTING_DIFFUSE)
@@ -3470,6 +3526,10 @@ static shader_t *GeneratePermanentShader( void ) {
 
 		for ( b = 0 ; b < NUM_TEXTURE_BUNDLES ; b++ ) {
 			size = newShader->stages[i]->bundle[b].numTexMods * sizeof( texModInfo_t );
+			if (!size) {
+				newShader->stages[i]->bundle[b].texMods = NULL;
+				continue;
+			}
 			newShader->stages[i]->bundle[b].texMods = ri.Hunk_Alloc( size, h_low );
 			Com_Memcpy( newShader->stages[i]->bundle[b].texMods, stages[i].bundle[b].texMods, size );
 		}
@@ -3534,6 +3594,8 @@ static void VertexLightingCollapse( void ) {
 		}
 
 		stages[0].bundle[0] = bestStage->bundle[0];
+		stages[0].bundle[1] = bestStage->bundle[1];
+		stages[0].multitextureEnv = bestStage->multitextureEnv;
 		stages[0].stateBits &= ~( GLS_DSTBLEND_BITS | GLS_SRCBLEND_BITS );
 		stages[0].stateBits |= GLS_DEPTHMASK_TRUE;
 		if ( shader.lightmapIndex == LIGHTMAP_NONE ) {
@@ -3580,13 +3642,76 @@ FixFatLightmapTexCoords
 Handle edge cases of altering lightmap texcoords for fat lightmap atlas
 =================
 */
-static void FixFatLightmapTexCoords(void)
+static void FixBundleLightmapTexCoords(textureBundle_t *bundle, int lightmapnum)
 {
 	texModInfo_t *tmi;
+	int i, size;
+
+	if ( bundle->isLightmap ) {
+		// fix tcMod transform for internal lightmaps, it may be used by q3map2 lightstyles
+		if ( bundle->tcGen == TCGEN_LIGHTMAP ) {
+			for ( i = 0; i < bundle->numTexMods; i++ ) {
+				tmi = &bundle->texMods[i];
+
+				if ( tmi->type == TMOD_TRANSFORM ) {
+					tmi->translate[0] /= (float)tr.fatLightmapCols;
+					tmi->translate[1] /= (float)tr.fatLightmapRows;
+				}
+			}
+		}
+
+		// fix tcGen environment for internal lightmaps to be limited to the sub-image of the atlas
+		// this is done last so other tcMods are applied first in the 0.0 to 1.0 space
+		if ( bundle->tcGen == TCGEN_ENVIRONMENT_MAPPED ) {
+			if ( bundle->numTexMods == TR_MAX_TEXMODS ) {
+				ri.Printf( PRINT_DEVELOPER, "WARNING: too many tcmods to fix lightmap texcoords for r_mergeLightmaps in shader '%s'", shader.name );
+			} else {
+				tmi = &bundle->texMods[bundle->numTexMods];
+				bundle->numTexMods++;
+
+				tmi->matrix[0][0] = 1.0f / tr.fatLightmapCols;
+				tmi->matrix[0][1] = 0;
+				tmi->matrix[1][0] = 0;
+				tmi->matrix[1][1] = 1.0f / tr.fatLightmapRows;
+
+				tmi->translate[0] = ( lightmapnum % tr.fatLightmapCols ) / (float)tr.fatLightmapCols;
+				tmi->translate[1] = ( lightmapnum / tr.fatLightmapCols ) / (float)tr.fatLightmapRows;
+
+				tmi->type = TMOD_TRANSFORM;
+			}
+		}
+	}
+	// add a tcMod transform for external lightmaps to convert back to the original texcoords
+	else if ( bundle->tcGen == TCGEN_LIGHTMAP ) {
+		if ( bundle->numTexMods == TR_MAX_TEXMODS ) {
+			ri.Printf( PRINT_DEVELOPER, "WARNING: too many tcmods to fix lightmap texcoords for r_mergeLightmaps in shader '%s'", shader.name );
+		} else {
+			size = bundle->numTexMods * sizeof( texModInfo_t );
+
+			if ( size ) {
+				memmove( &bundle->texMods[1], &bundle->texMods[0], size );
+			}
+
+			tmi = &bundle->texMods[0];
+			bundle->numTexMods++;
+
+			tmi->matrix[0][0] = tr.fatLightmapCols;
+			tmi->matrix[0][1] = 0;
+			tmi->matrix[1][0] = 0;
+			tmi->matrix[1][1] = tr.fatLightmapRows;
+
+			tmi->translate[0] = -( lightmapnum % tr.fatLightmapCols );
+			tmi->translate[1] = -( lightmapnum / tr.fatLightmapCols );
+
+			tmi->type = TMOD_TRANSFORM;
+		}
+	}
+}
+
+static void FixFatLightmapTexCoords(void)
+{
 	int lightmapnum;
 	int stage;
-	int size;
-	int i;
 
 	if ( !r_mergeLightmaps->integer || tr.fatLightmapCols <= 0) {
 		return;
@@ -3611,65 +3736,9 @@ static void FixFatLightmapTexCoords(void)
 			break;
 		}
 
-		if ( pStage->bundle[0].isLightmap ) {
-			// fix tcMod transform for internal lightmaps, it may be used by q3map2 lightstyles
-			if ( pStage->bundle[0].tcGen == TCGEN_LIGHTMAP ) {
-				for ( i = 0; i < pStage->bundle[0].numTexMods; i++ ) {
-					tmi = &pStage->bundle[0].texMods[i];
-
-					if ( tmi->type == TMOD_TRANSFORM ) {
-						tmi->translate[0] /= (float)tr.fatLightmapCols;
-						tmi->translate[1] /= (float)tr.fatLightmapRows;
-					}
-				}
-			}
-
-			// fix tcGen environment for internal lightmaps to be limited to the sub-image of the atlas
-			// this is done last so other tcMods are applied first in the 0.0 to 1.0 space
-			if ( pStage->bundle[0].tcGen == TCGEN_ENVIRONMENT_MAPPED ) {
-				if ( pStage->bundle[0].numTexMods == TR_MAX_TEXMODS ) {
-					ri.Printf( PRINT_DEVELOPER, "WARNING: too many tcmods to fix lightmap texcoords for r_mergeLightmaps in shader '%s'", shader.name );
-				} else {
-					tmi = &pStage->bundle[0].texMods[pStage->bundle[0].numTexMods];
-					pStage->bundle[0].numTexMods++;
-
-					tmi->matrix[0][0] = 1.0f / tr.fatLightmapCols;
-					tmi->matrix[0][1] = 0;
-					tmi->matrix[1][0] = 0;
-					tmi->matrix[1][1] = 1.0f / tr.fatLightmapRows;
-
-					tmi->translate[0] = ( lightmapnum % tr.fatLightmapCols ) / (float)tr.fatLightmapCols;
-					tmi->translate[1] = ( lightmapnum / tr.fatLightmapCols ) / (float)tr.fatLightmapRows;
-
-					tmi->type = TMOD_TRANSFORM;
-				}
-			}
-		}
-		// add a tcMod transform for external lightmaps to convert back to the original texcoords
-		else if ( pStage->bundle[0].tcGen == TCGEN_LIGHTMAP ) {
-			if ( pStage->bundle[0].numTexMods == TR_MAX_TEXMODS ) {
-				ri.Printf( PRINT_DEVELOPER, "WARNING: too many tcmods to fix lightmap texcoords for r_mergeLightmaps in shader '%s'", shader.name );
-			} else {
-				size = pStage->bundle[0].numTexMods * sizeof( texModInfo_t );
-
-				if ( size ) {
-					memmove( &pStage->bundle[0].texMods[1], &pStage->bundle[0].texMods[0], size );
-				}
-
-				tmi = &pStage->bundle[0].texMods[0];
-				pStage->bundle[0].numTexMods++;
-
-				tmi->matrix[0][0] = tr.fatLightmapCols;
-				tmi->matrix[0][1] = 0;
-				tmi->matrix[1][0] = 0;
-				tmi->matrix[1][1] = tr.fatLightmapRows;
-
-				tmi->translate[0] = -( lightmapnum % tr.fatLightmapCols );
-				tmi->translate[1] = -( lightmapnum / tr.fatLightmapCols );
-
-				tmi->type = TMOD_TRANSFORM;
-			}
-		}
+		FixBundleLightmapTexCoords(&pStage->bundle[0], lightmapnum);
+		if (pStage->multitextureEnv)
+			FixBundleLightmapTexCoords(&pStage->bundle[1], lightmapnum);
 	}
 }
 
@@ -3690,7 +3759,9 @@ static void InitShaderEx( const char *name, int lightmapIndex, int realLightmapI
 	shader_realLightmapIndex = realLightmapIndex;
 
 	for ( i = 0 ; i < MAX_SHADER_STAGES ; i++ ) {
-		stages[i].bundle[0].texMods = texMods[i];
+		for (int b = 0; b < ARRAY_LEN(texMods[i]); ++b) {
+			stages[i].bundle[b].texMods = texMods[i][b];
+		}
 
 		// default normal/specular
 		VectorSet4(stages[i].normalScale, 0.0f, 0.0f, 0.0f, 0.0f);
@@ -3737,7 +3808,7 @@ static shader_t *FinishShader( void ) {
 	//
 	// set sky stuff appropriate
 	//
-	if ( shader.isSky ) {
+	if ( shader.isSky || shader.isPortalSky ) {
 		shader.sort = SS_ENVIRONMENT;
 	}
 
@@ -3795,6 +3866,15 @@ static shader_t *FinishShader( void ) {
 		//
 		// default texture coordinate generation
 		//
+		if (!pStage->bundle[1].image[0]) {
+			pStage->multitextureEnv = 0;
+		} else if (pStage->multitextureEnv) {
+			if (pStage->bundle[1].tcGen == TCGEN_BAD) {
+				pStage->bundle[1].tcGen = pStage->bundle[1].isLightmap ? TCGEN_LIGHTMAP : TCGEN_TEXTURE;
+			}
+			if (pStage->bundle[1].isLightmap)
+				hasLightmapStage = qtrue;
+		}
 		if ( pStage->bundle[0].isLightmap ) {
 			if ( pStage->bundle[0].tcGen == TCGEN_BAD ) {
 				pStage->bundle[0].tcGen = TCGEN_LIGHTMAP;
@@ -3899,7 +3979,7 @@ static shader_t *FinishShader( void ) {
 	shader.numUnfoggedPasses = stage;
 
 	// fogonly shaders don't have any normal passes
-	if (stage == 0 && !shader.isSky)
+	if (stage == 0 && !shader.isPortalSky && !shader.isSky)
 		shader.sort = SS_FOG;
 
 	// determine which stage iterator function is appropriate
@@ -4704,7 +4784,7 @@ void R_InitShaders( void ) {
 //=========================
 
 static void CreateMultistageFromBundle() {
-	int stage, bundle;
+	int stage;
 	int i;
 
 	for (stage = 0; stage < MAX_SHADER_STAGES; stage++ ) {
@@ -4714,7 +4794,8 @@ static void CreateMultistageFromBundle() {
 			break;
 		}
 
-		if (pStage->bundle[TB_LIGHTMAP].isLightmap) {
+		if (pStage->bundle[TB_LIGHTMAP].isLightmap && !pStage->bundle[TB_LIGHTMAP].numTexMods
+			&& pStage->multitextureEnv != GL_ADD && pStage->bundle[1].tcGen == TCGEN_BAD) {
 			shaderStage_t* newStage = NULL;
 
 			for (i = stage; i < MAX_SHADER_STAGES; i++) {
@@ -4731,7 +4812,7 @@ static void CreateMultistageFromBundle() {
 				newStage->bundle[TB_COLORMAP] = pStage->bundle[TB_LIGHTMAP];
 				memset(&newStage->bundle[TB_LIGHTMAP], 0, sizeof(textureBundle_t));
 				memset(&pStage->bundle[TB_LIGHTMAP], 0, sizeof(textureBundle_t));
-				stage = i;
+				newStage->multitextureEnv = pStage->multitextureEnv = 0;
 			}
 		}
 	}

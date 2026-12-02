@@ -406,7 +406,7 @@ float CM_CheckTerrainTriSpherePoint(const pointtrace_t *pt, vec3_t v)
 
     VectorSubtract(pt->vStart, v, vDir);
 
-    fRadSq = Square(sphere.radius);
+    fRadSq = Square(pt->tw->sphere.radius);
     fLenSq = VectorLengthSquared(vDir);
 
     if (fLenSq <= fRadSq) {
@@ -426,31 +426,11 @@ float CM_CheckTerrainTriSpherePoint(const pointtrace_t *pt, vec3_t v)
     }
 
     fSq = sqrt(fDiscr);
+    fFrac = (-fB - fSq) / fA;
+    if (fFrac < 0 || fFrac > 1) return pt->tw->trace.fraction;
+    f = fFrac - pt->fSurfaceClipEpsilon;
+    return f < 0 ? 0 : f;
 
-    if (fA > 0) {
-        fFrac = (-fB - fSq) / fA - pt->fSurfaceClipEpsilon;
-
-        if (fFrac >= 0.0f && fFrac <= pt->tw->trace.fraction) {
-            return fFrac;
-        }
-
-        fFrac = -fB + fSq;
-    } else {
-        fFrac = (-fB + fSq) / fA - pt->fSurfaceClipEpsilon;
-
-        if (fFrac >= 0.0f && fFrac <= pt->tw->trace.fraction) {
-            return fFrac;
-        }
-
-        fFrac = -fB - fSq;
-    }
-
-    f = fFrac / fA - pt->fSurfaceClipEpsilon;
-    if (f < 0 || f > pt->tw->trace.fraction) {
-        f = pt->tw->trace.fraction;
-    }
-
-    return f;
 }
 
 /*
@@ -515,17 +495,17 @@ float CM_CheckTerrainTriSphereEdge(
     VectorMA(vDirTrace, -S, vDirEdge, vRFromT_Const);
     VectorMA(vDeltaStart, -T, vDirEdge, vRFromT_Scale);
 
-    fRadSq    = Square(sphere.radius);
+    fRadSq    = Square(pt->tw->sphere.radius);
     fLengthSq = VectorLengthSquared(vRFromT_Const);
 
     if (fLengthSq <= fRadSq) {
         if (S < 0 || S > 1) {
-            return CM_CheckTerrainTriSpherePoint(pt, v0);
+            return CM_CheckTerrainTriSpherePoint(pt, S < 0 ? v0 : v1);
         }
 
         pt->tw->trace.startsolid = qtrue;
         pt->tw->trace.allsolid   = qtrue;
-        return 1;
+        return 0;
     }
 
     fDot          = DotProduct(vRFromT_Scale, vRFromT_Const);
@@ -589,55 +569,40 @@ float CM_CheckTerrainTriSphere(pointtrace_t *pt, float x0, float y0, int iPlane)
     d2    = DotProduct(pt->vEnd, plane) - plane[3];
 
     // if completely in front of face, no intersection with the entire brush
-    if (d1 > sphere.radius && (d2 >= sphere.radius + SURFACE_CLIP_EPSILON || d2 >= d1)) {
+    if (d1 > pt->tw->sphere.radius && (d2 >= pt->tw->sphere.radius + SURFACE_CLIP_EPSILON || d2 >= d1)) {
         return pt->tw->trace.fraction;
     }
 
     // if it doesn't cross the plane, the plane isn't relevent
-    if (d1 <= -sphere.radius && d2 <= -sphere.radius) {
+    if (d1 <= -pt->tw->sphere.radius && d2 <= -pt->tw->sphere.radius) {
         return pt->tw->trace.fraction;
     }
 
-#if 0
-    if (d1 <= d2) {
-        return pt->tw->trace.fraction;
-    }
-
-    fMaxFraction            = SURFACE_CLIP_EPSILON / (d1 - d2);
-    pt->fSurfaceClipEpsilon = fMaxFraction;
-    fSpherePlane            = (d1 - sphere.radius) / (d1 - d2) - fMaxFraction;
-
-    if (fSpherePlane < 0) {
-        fSpherePlane = 0;
-    }
-#endif
-
-    fMaxFraction            = SURFACE_CLIP_EPSILON / (d1 - d2);
-    pt->fSurfaceClipEpsilon = fMaxFraction;
-
-    // Fixed in OPM
-    //  Also check when leaving the terrain (usually from below).
-    // crosses face
-    if (d1 > d2) { // enter
-        fSpherePlane = (d1 - sphere.radius) / (d1 - d2) - fMaxFraction;
-
-        if (fSpherePlane < 0) {
+    /* Test the actual contact point on the triangle. Apply the movement
+       epsilon only to the reported time, never to the edge classification. */
+    {
+        float radius = pt->tw->sphere.radius;
+        float contactDist, contactTime;
+        vec3_t travel;
+        VectorSubtract(pt->vEnd, pt->vStart, travel);
+        float length = VectorLength(travel);
+        pt->fSurfaceClipEpsilon = length > 0 ? SURFACE_CLIP_EPSILON / length : 0;
+        if (fabsf(d1) <= radius) {
+            contactTime = 0;
+            contactDist = d1;
             fSpherePlane = 0;
+        } else {
+            contactDist = d1 > 0 ? radius : -radius;
+            if (d1 == d2) return pt->tw->trace.fraction;
+            contactTime = (d1 - contactDist) / (d1 - d2);
+            if (contactTime < 0 || contactTime > 1) return pt->tw->trace.fraction;
+            fMaxFraction = SURFACE_CLIP_EPSILON / fabsf(d1 - d2);
+            fSpherePlane = fmaxf(0, contactTime - fMaxFraction);
         }
-    } else {
-        fSpherePlane = (d1 + sphere.radius) / (d1 - d2) - fMaxFraction;
-
-        if (fSpherePlane > 1) {
-            fSpherePlane = 1;
-        }
+        if (fSpherePlane >= pt->tw->trace.fraction) return pt->tw->trace.fraction;
+        d1 = pt->vStart[0] + travel[0] * contactTime - contactDist * plane[0] - x0;
+        d2 = pt->vStart[1] + travel[1] * contactTime - contactDist * plane[1] - y0;
     }
-
-    if (fSpherePlane >= pt->tw->trace.fraction) {
-        return pt->tw->trace.fraction;
-    }
-
-    d1 = (pt->vEnd[0] - pt->vStart[0]) * fSpherePlane + pt->vEnd[0] - sphere.radius * plane[0] - x0;
-    d2 = (pt->vEnd[1] - pt->vStart[1]) * fSpherePlane + pt->vEnd[1] - sphere.radius * plane[1] - y0;
 
     eMode = pt->tc->squares[pt->i][pt->j].eMode;
 
@@ -704,6 +669,10 @@ float CM_CheckTerrainTriSphere(pointtrace_t *pt, float x0, float y0, int iPlane)
 
     if (bFitsX && bFitsY) {
         if (bFitsDiag) {
+            if (fabsf(DotProduct(pt->vStart, plane) - plane[3]) <= pt->tw->sphere.radius) {
+                pt->tw->trace.startsolid = qtrue;
+                pt->tw->trace.allsolid = VectorCompare(pt->vStart, pt->vEnd);
+            }
             return fSpherePlane;
         }
 
@@ -1221,9 +1190,9 @@ void CM_TraceThroughTerrainCollide(traceWork_t *tw, terrainCollide_t *tc)
     VectorCopy(tw->start, pt.vStart);
     VectorCopy(tw->end, pt.vEnd);
 
-    if (sphere.use && cm_ter_usesphere->integer) {
-        VectorSubtract(tw->start, sphere.offset, pt.vStart);
-        VectorSubtract(tw->end, sphere.offset, pt.vEnd);
+    if (tw->sphere.use && cm_ter_usesphere->integer) {
+        VectorSubtract(tw->start, tw->sphere.offset, pt.vStart);
+        VectorSubtract(tw->end, tw->sphere.offset, pt.vEnd);
         CM_TraceCylinderThroughTerrainCollide(&pt, tw, tc);
     } else if (tw->isPoint) {
         VectorCopy(tw->start, pt.vStart);
@@ -1281,9 +1250,9 @@ qboolean CM_PositionTestInTerrainCollide(traceWork_t *tw, terrainCollide_t *tc)
     VectorCopy(tw->start, pt.vStart);
     VectorCopy(tw->end, pt.vEnd);
 
-    if (sphere.use && cm_ter_usesphere->integer) {
-        VectorSubtract(tw->start, sphere.offset, pt.vStart);
-        VectorSubtract(tw->end, sphere.offset, pt.vEnd);
+    if (tw->sphere.use && cm_ter_usesphere->integer) {
+        VectorSubtract(tw->start, tw->sphere.offset, pt.vStart);
+        VectorSubtract(tw->end, tw->sphere.offset, pt.vEnd);
         CM_TraceCylinderThroughTerrainCollide(&pt, tw, tc);
         return tw->trace.startsolid;
     } else if (tw->isPoint) {
@@ -1315,218 +1284,10 @@ qboolean CM_PositionTestInTerrainCollide(traceWork_t *tw, terrainCollide_t *tc)
     return qfalse;
 }
 
-/*
-====================
-CM_SightTracePointThroughTerrainCollide
-====================
-*/
-qboolean CM_SightTracePointThroughTerrainCollide(pointtrace_t *pt)
-{
-    int   i0, j0;
-    int   i1, j1;
-    int   di, dj;
-    float fx, fy;
-    float dx, dy, dx2, dy2;
-    float d1, d2;
-
-    fx = (pt->vStart[0] - pt->tc->vBounds[0][0]) * (SURFACE_CLIP_EPSILON / 8);
-    fy = (pt->vStart[1] - pt->tc->vBounds[0][1]) * (SURFACE_CLIP_EPSILON / 8);
-    i0 = (int)floor(fx);
-    j0 = (int)floor(fy);
-    i1 = (int)floor((pt->vEnd[0] - pt->tc->vBounds[0][0]) * (SURFACE_CLIP_EPSILON / 8));
-    j1 = (int)floor((pt->vEnd[1] - pt->tc->vBounds[0][1]) * (SURFACE_CLIP_EPSILON / 8));
-
-    if (CM_CheckStartInsideTerrain(pt, i0, j0, fx - i0, fy - j0)) {
-        return qfalse;
-    }
-
-    if (i0 == i1) {
-        if (i0 < 0 || i0 > 7) {
-            return qtrue;
-        }
-
-        if (j0 == j1) {
-            if (j0 < 0 || j0 > 7) {
-                return qtrue;
-            }
-
-            pt->i = i0;
-            pt->j = j0;
-            return !CM_TestTerrainCollideSquare(pt);
-        } else if (j0 >= j1) {
-            if (j0 > 7) {
-                j0 = 7;
-            }
-            if (j1 < 0) {
-                j1 = 0;
-            }
-
-            pt->i = i0;
-            for (pt->j = j0; pt->j >= j1; pt->j--) {
-                if (CM_TestTerrainCollideSquare(pt)) {
-                    return qfalse;
-                }
-            }
-        } else {
-            if (j0 < 0) {
-                j0 = 0;
-            }
-            if (j1 > 7) {
-                j1 = 7;
-            }
-
-            pt->i = i0;
-            for (pt->j = j0; pt->j <= j1; pt->j++) {
-                if (CM_TestTerrainCollideSquare(pt)) {
-                    return qfalse;
-                }
-            }
-        }
-    } else if (j0 == j1) {
-        if (j0 < 0 || j0 > 7) {
-            return qtrue;
-        }
-
-        if (i0 >= i1) {
-            if (i0 > 7) {
-                i0 = 7;
-            }
-            if (i1 < 0) {
-                i1 = 0;
-            }
-
-            pt->j = j0;
-            for (pt->i = i0; pt->i >= i1; pt->i--) {
-                if (CM_TestTerrainCollideSquare(pt)) {
-                    return qfalse;
-                }
-            }
-        } else {
-            if (i0 < 0) {
-                i0 = 0;
-            }
-            if (i1 > 7) {
-                i1 = 7;
-            }
-
-            pt->j = j0;
-            for (pt->i = i0; pt->i <= i1; pt->i++) {
-                if (CM_TestTerrainCollideSquare(pt)) {
-                    return qfalse;
-                }
-            }
-        }
-    } else {
-        dx = pt->vEnd[0] - pt->vStart[0];
-        dy = pt->vEnd[1] - pt->vStart[1];
-
-        if (dx > 0) {
-            d1  = 1;
-            di  = i1 - i0;
-            dx2 = (i0 + 1 - fx) * dy;
-        } else {
-            d1  = -1;
-            di  = i0 - i1;
-            dx  = -dx;
-            dx2 = (fx - i0) * dy;
-        }
-
-        if (dy > 0) {
-            d2  = 1;
-            dj  = di + j1 - j0 + 1;
-            dy2 = (j0 + 1 - fy) * dx;
-        } else {
-            d2  = -1;
-            dy  = -dy;
-            dj  = di + j0 - j1 + 1;
-            dy2 = (fy - j0) * dx;
-            dx2 = -dx2;
-        }
-
-        pt->i = i0;
-        pt->j = j0;
-
-        while (1) {
-            if (pt->i >= 0 && pt->i <= 7 && pt->j >= 0 && pt->j <= 7) {
-                if (CM_TestTerrainCollideSquare(pt)) {
-                    return qfalse;
-                }
-            }
-
-            dj--;
-            if (!dj) {
-                break;
-            }
-
-            if (dx2 < dy2) {
-                dy2 -= dx2;
-                dx2 = dy;
-                pt->i += d1;
-            } else {
-                dx2 -= dy2;
-                dy2 = dx;
-                pt->j += d2;
-            }
-        }
-    }
-
-    return qtrue;
-}
-
-/*
-====================
-CM_SightTraceThroughTerrainCollide
-====================
-*/
 qboolean CM_SightTraceThroughTerrainCollide(traceWork_t *tw, terrainCollide_t *tc)
 {
-    int          i;
-    pointtrace_t pt;
-
-    if (tw->bounds[0][0] >= tc->vBounds[1][0] || tw->bounds[1][0] <= tc->vBounds[0][0]) {
-        return qfalse;
-    }
-
-    if (tw->bounds[0][1] >= tc->vBounds[1][1] || tw->bounds[1][1] <= tc->vBounds[0][1]) {
-        return qfalse;
-    }
-
-    if (tw->bounds[0][2] >= tc->vBounds[1][2] || tw->bounds[1][2] <= tc->vBounds[0][2]) {
-        return qfalse;
-    }
-
-    pt.tw = tw;
-    pt.tc = tc;
-    VectorCopy(tw->start, pt.vStart);
-    VectorCopy(tw->end, pt.vEnd);
-
-    if (tw->isPoint) {
-        VectorCopy(tw->start, pt.vStart);
-        VectorCopy(tw->end, pt.vEnd);
-        return CM_SightTracePointThroughTerrainCollide(&pt);
-    } else {
-        if (tc->squares[0][0].plane[0][2] >= 0) {
-            for (i = 0; i < 4; i++) {
-                VectorAdd(tw->start, tw->offsets[i], pt.vStart);
-                VectorAdd(tw->end, tw->offsets[i], pt.vEnd);
-
-                if (!CM_SightTracePointThroughTerrainCollide(&pt)) {
-                    return qfalse;
-                }
-            }
-        } else {
-            for (i = 4; i < 8; i++) {
-                VectorAdd(tw->start, tw->offsets[i], pt.vStart);
-                VectorAdd(tw->end, tw->offsets[i], pt.vEnd);
-
-                if (!CM_SightTracePointThroughTerrainCollide(&pt)) {
-                    return qfalse;
-                }
-            }
-        }
-    }
-
-    return qtrue;
+    CM_TraceThroughTerrainCollide(tw, tc);
+    return !tw->trace.startsolid && !tw->trace.allsolid && tw->trace.fraction == 1;
 }
 
 /*

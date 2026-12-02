@@ -26,6 +26,12 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "qcommon.h"
 #include "skeletor.h"
 
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_skeletor.h"
+static_assert(offsetof(skanGameFrame, nFrameNum) == 0 && offsetof(skanGameFrame, nPrevFrameIndex) == 2 &&
+              offsetof(skanGameFrame, pChannelData) == 4 && sizeof(skanGameFrame) == 8);
+#endif
+
 char            *skelBone_Names[8];
 ChannelNameTable skeletor_c::m_channelNames;
 ChannelNameTable skeletor_c::m_boneNames;
@@ -165,6 +171,11 @@ void SkeletorLoadBonesFromBuffer(skelChannelList_c *boneList, skelHeaderGame_t *
 
 float *DecodeRLEPosValue(skanChannelHdr *channelFrames, int desiredFrameNum)
 {
+#ifdef USE_RUST_CORE
+    float *sample = mohaa_skeletor_decode_frame(channelFrames->ary_frames, channelFrames->nFramesInChannel, 3, desiredFrameNum);
+    static float zero[3] = {};
+    return sample ? sample : zero;
+#else
     skanGameFrame *foundFrame = channelFrames->ary_frames;
     size_t         frameSize;
     int            i;
@@ -184,10 +195,16 @@ float *DecodeRLEPosValue(skanChannelHdr *channelFrames, int desiredFrameNum)
     }
 
     return foundFrame->pChannelData;
+#endif
 }
 
 float *DecodeRLERotValue(skanChannelHdr *channelFrames, int desiredFrameNum)
 {
+#ifdef USE_RUST_CORE
+    float *sample = mohaa_skeletor_decode_frame(channelFrames->ary_frames, channelFrames->nFramesInChannel, 4, desiredFrameNum);
+    static float identity[4] = {0, 0, 0, 1};
+    return sample ? sample : identity;
+#else
     skanGameFrame *foundFrame = channelFrames->ary_frames;
     size_t         frameSize;
     int            i;
@@ -207,6 +224,7 @@ float *DecodeRLERotValue(skanChannelHdr *channelFrames, int desiredFrameNum)
     }
 
     return foundFrame->pChannelData;
+#endif
 }
 
 SkelQuat skelAnimStoreFrameList_c::GetSlerpValue(int globalChannelNum) const
@@ -657,6 +675,8 @@ SkelMat4& skelBone_Root::GetDirtyTransform(const skelAnimStoreFrameList_c *frame
 skelBone_IKshoulder::skelBone_IKshoulder()
 {
     m_wrist = NULL;
+    m_upperLength = m_lowerLength = 0.0f;
+    m_cosElbowAngle = 1.0f;
 }
 
 SkelMat4& skelBone_IKshoulder::GetDirtyTransform(const skelAnimStoreFrameList_c *frames)
@@ -680,6 +700,8 @@ SkelMat4& skelBone_IKshoulder::GetDirtyTransform(const skelAnimStoreFrameList_c 
 
     if (m_parent) {
         baseMatrix = m_parent->GetTransform(frames);
+    } else {
+        baseMatrix.MakeIdentity();
     }
 
     baseMatrix[3][0] +=
@@ -700,6 +722,13 @@ SkelMat4& skelBone_IKshoulder::GetDirtyTransform(const skelAnimStoreFrameList_c 
     VectorSubtract(targetMatrix[3], baseMatrix[3], m_cachedValue[0]);
 
     sinUpperAngle = VectorNormalize(m_cachedValue[0]);
+
+    if (sinUpperAngle <= 0.000001f || m_upperLength <= 0.000001f || m_lowerLength <= 0.000001f) {
+        m_cachedValue = baseMatrix;
+        m_cosElbowAngle = 1.0f;
+        m_isDirty = false;
+        return m_cachedValue;
+    }
 
     newBaseY = baseMatrix[2];
     newBaseZ = m_cachedValue[0];
@@ -725,7 +754,10 @@ SkelMat4& skelBone_IKshoulder::GetDirtyTransform(const skelAnimStoreFrameList_c 
     CrossProduct(newBaseY, newBaseZ, cross);
     VectorCopy(cross, m_cachedValue[2]);
 
-    cosUpperAngle = m_upperLength + m_lowerLength - 0.001;
+    cosUpperAngle = m_upperLength + m_lowerLength;
+    if (cosUpperAngle > 0.001f) {
+        cosUpperAngle -= 0.001f;
+    }
 
     if (sinUpperAngle > cosUpperAngle) {
         sinUpperAngle = cosUpperAngle;
@@ -740,14 +772,13 @@ SkelMat4& skelBone_IKshoulder::GetDirtyTransform(const skelAnimStoreFrameList_c 
     maxLength = (sinUpperAngle * sinUpperAngle + m_upperLength * m_upperLength - m_lowerLength * m_lowerLength)
               / (sinUpperAngle * m_upperLength + sinUpperAngle * m_upperLength);
 
-    if (maxLength > 1.0) {
-        maxLength = 1.0;
-    }
+    maxLength = Com_Clamp(-1.0f, 1.0f, maxLength);
 
     m_cosElbowAngle =
         -((m_lowerLength * m_lowerLength + m_upperLength * m_upperLength - sinUpperAngle * sinUpperAngle)
           / (m_upperLength * m_lowerLength + m_upperLength * m_lowerLength));
 
+    m_cosElbowAngle = Com_Clamp(-1.0f, 1.0f, m_cosElbowAngle);
     length = -sqrt(1.0 - maxLength * maxLength);
 
     cosA                = m_cachedValue[0][0];

@@ -81,10 +81,13 @@ public:
     void     GetLerpValue3(int globalChannelNum, SkelVec3 *outVec) const;
 };
 
+#include <vector>
+
 class skeletor_c
 {
 public:
     dtiki_t                *m_Tiki;
+    static int MorphSlot(const char *name);
     static ChannelNameTable m_boneNames;
     static ChannelNameTable m_channelNames;
     static skelBone_World   m_worldBone;
@@ -99,13 +102,13 @@ private:
     short int                m_targetLookDown;
     short int                m_targetLookCrossed;
     short int                m_targetBlink;
-    short int                m_timeNextBlink;
+    int                      m_timeNextBlink;
     short int                m_headBoneIndex;
     vec3_t                   m_eyeTargetPos;
     vec3_t                   m_eyePrevTargetPos;
     class skelBone_Base     *m_leftFoot;
     class skelBone_Base     *m_rightFoot;
-    skelChannelList_c        m_morphTargetList;
+    std::vector<int>         m_morphChannels;
     class skelBone_Base    **m_bone;
 
 public:

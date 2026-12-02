@@ -327,6 +327,26 @@ int CG_GetVMAnimPrefixIndex()
     return WPREFIX_UNARMED;
 }
 
+static const playerState_t *CG_ViewModelAnimState(void)
+{
+    const playerState_t *current = &cg.snap->ps;
+    const snapshot_t    *next = cg.nextSnap;
+
+    // Start confirmed local shots at arrival, while keeping other transitions on the world clock.
+    if (next && !cg.demoPlayback && !cg.nextFrameTeleport
+        && !(next->snapFlags & SNAPFLAG_NOT_ACTIVE)
+        && !(next->ps.pm_flags & PMF_NO_PREDICTION)
+        && !((cg.snap->snapFlags ^ next->snapFlags) & SNAPFLAG_SERVERCOUNT)
+        && !((current->pm_flags | next->ps.pm_flags) & PMF_SPECTATING)
+        && next->ps.stats[STAT_EQUIPPED_WEAPON] == current->stats[STAT_EQUIPPED_WEAPON]
+        && next->ps.activeItems[1] == current->activeItems[1]
+        && next->ps.iViewModelAnimChanged != current->iViewModelAnimChanged
+        && (next->ps.iViewModelAnim == VM_ANIM_FIRE || next->ps.iViewModelAnim == VM_ANIM_FIRE_SECONDARY)) {
+        return &next->ps;
+    }
+    return current;
+}
+
 void CG_ViewModelAnimation(refEntity_t *pModel)
 {
     int         i;
@@ -339,6 +359,7 @@ void CG_ViewModelAnimation(refEntity_t *pModel)
     dtiki_t    *pTiki;
     qboolean    bAnimChanged;
     qboolean    bWeaponChanged;
+    const playerState_t *animState = CG_ViewModelAnimState();
 
     fCrossblendFrac = 0.0;
     bAnimChanged    = qfalse;
@@ -372,11 +393,15 @@ void CG_ViewModelAnimation(refEntity_t *pModel)
         cgi.anim->g_iLastVMAnim                                        = 0;
     }
 
-    if (cg.snap->ps.iViewModelAnimChanged != cgi.anim->g_iLastVMAnimChanged) {
+    // After a render gap a new shot can have the same two-bit counter as the last rendered shot.
+    if (animState->iViewModelAnimChanged != cgi.anim->g_iLastVMAnimChanged
+        || (animState != &cg.snap->ps && cg.lastViewModelSnapshotNum
+            && cg.lastViewModelSnapshotNum != cgs.processedSnapshotNum)) {
         bAnimChanged                   = qtrue;
-        cgi.anim->g_iLastVMAnim        = cg.snap->ps.iViewModelAnim;
-        cgi.anim->g_iLastVMAnimChanged = cg.snap->ps.iViewModelAnimChanged;
+        cgi.anim->g_iLastVMAnim        = animState->iViewModelAnim;
+        cgi.anim->g_iLastVMAnimChanged = animState->iViewModelAnimChanged;
     }
+    cg.lastViewModelSnapshotNum = cgs.processedSnapshotNum;
 
     if (bAnimChanged) {
         switch (cgi.anim->g_iLastVMAnim) {

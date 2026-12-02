@@ -323,8 +323,8 @@ void UILanGameList::Connect(void)
         return;
     }
 
-    // FIXME: add IPv6 support
-    uii.Connect(NET_AdrToString(m_servers.ObjectAt(m_activerow + 1)->adr), netadrtype_t::NA_IP);
+    const netadr_t& address = m_servers.ObjectAt(m_activerow + 1)->adr;
+    uii.Connect(NET_AdrToStringwPort(address), address.type);
 }
 
 void UILanGameList::EventConnect(Event *ev)

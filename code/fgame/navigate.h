@@ -245,7 +245,6 @@ class PathSearch : public Listener
 
 private:
     static MapCell   PathMap[PATHMAP_GRIDSIZE][PATHMAP_GRIDSIZE];
-    static PathNode *open;
     static int       findFrame;
     static qboolean  m_bNodesloaded;
     static qboolean  m_NodeCheckFailed;

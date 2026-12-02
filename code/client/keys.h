@@ -40,6 +40,14 @@ extern	int			chat_playerNum;
 
 #if defined(APP_MODULE)
 
+// Client input extensions carried by journaled SE_KEY events.
+enum {
+	KEY_CLEAR_STATES_EVENT = -1,
+	KEY_MOUSE_COORD_BITS = 15,
+	KEY_MOUSE_COORD_BIAS = 1 << (KEY_MOUSE_COORD_BITS - 1),
+	KEY_MOUSE_COORD_MASK = (1 << KEY_MOUSE_COORD_BITS) - 1
+};
+
 int Key_StringToKeynum( const char *str );
 void Key_WriteBindings( fileHandle_t f );
 void Key_SetBinding( int keynum, const char *binding );

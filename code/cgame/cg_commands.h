@@ -49,6 +49,9 @@ TIKI file, similar to ScriptMaster in the server game dll.
 
 #include "cg_local.h"
 #include "../corepp/listener.h"
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_sim.h"
+#endif
 #include "../corepp/script.h"
 #include "../corepp/vector.h"
 #include "../qcommon/qcommon.h"
@@ -495,6 +498,9 @@ public:
 class emitterthing_t : public enttracker_t
 {
 protected:
+#ifdef USE_RUST_CORE
+    MohaaSimIndexCache timingSlots;
+#endif
     Container<emittertime_t> m_emittertimes; // A list of entity numbers and the
                                              // last time they emitted
 
@@ -522,6 +528,9 @@ inline void emitterthing_t::RemoveEntity(int entnum)
         et = &m_emittertimes.ObjectAt(num);
         if (et->entity_number == entnum) {
             m_emittertimes.RemoveObjectAt(num);
+#ifdef USE_RUST_CORE
+            timingSlots.Reset();
+#endif
         }
     }
 
@@ -530,20 +539,35 @@ inline void emitterthing_t::RemoveEntity(int entnum)
 
 inline emittertime_t *emitterthing_t::GetEmitTime(int entnum)
 {
-    int            num, count;
     emittertime_t *et;
 
-    count = m_emittertimes.NumObjects();
+#ifdef USE_RUST_CORE
+    if (MOHAA_SIM_AVAILABLE()) {
+        if (!timingSlots.index) {
+            timingSlots.index = mohaa_sim_index_new();
+            for (int i = 1; i <= m_emittertimes.NumObjects(); ++i)
+                mohaa_sim_index_intern(timingSlots.index, (uintptr_t)m_emittertimes.ObjectAt(i).entity_number, i);
+        }
+        int slot = mohaa_sim_index_get(timingSlots.index, (uintptr_t)entnum);
+        if (slot) return m_emittertimes.AddressOfObjectAt(slot);
+    } else
+#endif
+    {
+        int count = m_emittertimes.NumObjects();
 
-    for (num = 1; num <= count; num++) {
-        et = &m_emittertimes.ObjectAt(num);
-        if (et->entity_number == entnum) {
-            return et;
+        for (int num = 1; num <= count; num++) {
+            et = &m_emittertimes.ObjectAt(num);
+            if (et->entity_number == entnum) {
+                return et;
+            }
         }
     }
 
     // Add a new entry if we didn't find it already
     et                 = &m_emittertimes.ObjectAt(m_emittertimes.AddObject({}));
+#ifdef USE_RUST_CORE
+    if (timingSlots.index) mohaa_sim_index_set(timingSlots.index, (uintptr_t)entnum, m_emittertimes.NumObjects());
+#endif
     et->entity_number  = entnum;
     et->last_emit_time = cg.time;
     et->lerp_emitter   = qfalse;
@@ -750,6 +774,12 @@ private:
     cvssource_t              *m_vsssources;
     int                       m_iAllocatedvsssources;
     spawnthing_t             *m_spawnthing;
+#ifdef USE_RUST_CORE
+    MohaaSimEmitters *modelSlots = MOHAA_SIM_AVAILABLE() ? mohaa_sim_emitters_new() : nullptr;
+    MohaaSimEffects *pendingEffects = MOHAA_SIM_AVAILABLE() ? mohaa_sim_effects_new() : nullptr;
+    int indexedEmitterCount = -1;
+    int NextEmitter(dtiki_t *model, int after);
+#endif
     Container<spawnthing_t *> m_emitters; // Global emitters set up by client commands
     int                       m_seed;
     commandthing_t            m_command_time_manager; // Keeps track of entity numbers and the last
@@ -930,6 +960,10 @@ public:
     CLASS_PROTOTYPE(ClientGameCommandManager);
 
     ClientGameCommandManager();
+#ifdef USE_RUST_CORE
+    ~ClientGameCommandManager();
+    bool HasEntityWork(dtiki_t *model, int entnum);
+#endif
     void AddTempModels(void);
     void UpdateEmitter(dtiki_t *tiki, vec3_t axis[3], int entity_number, int parent_number, Vector entity_origin);
     void UpdateBeam(dtiki_t *tiki, int entity_number, spawnthing_t *beamthing);

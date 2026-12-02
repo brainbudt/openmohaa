@@ -35,8 +35,8 @@ protected:
     Container<UIListItem *> m_itemlist;
     int                     m_currentItem;
     float                   m_arrow_width;
-    UIRect2D               *m_next_arrow_region;
-    UIRect2D               *m_prev_arrow_region;
+    UIRect2D                m_next_arrow_region;
+    UIRect2D                m_prev_arrow_region;
     bool                    m_depressed;
     bool                    m_held;
     UIReggedMaterial       *m_prev_arrow;

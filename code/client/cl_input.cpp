@@ -91,7 +91,11 @@ void IN_MouseOn( void ) {
 }
 
 void IN_MouseOff( void ) {
-	in_guimouse = qfalse;
+	if( in_guimouse )
+	{
+		in_guimouse = qfalse;
+		uWinMan.ClearMouseEvents();
+	}
 }
 
 void IN_MLookDown( void ) {
@@ -227,7 +231,14 @@ float CL_KeyState( kbutton_t *key ) {
 
 
 void IN_UpDown(void) {IN_KeyDown(&in_up);}
-void IN_UpUp(void) {IN_KeyUp(&in_up);}
+void IN_UpUp(void) {
+	IN_KeyUp(&in_up);
+	// Key_ClearStates synthesizes releases with a zero timestamp.
+	if ( !in_up.active && !atoi(Cmd_Argv(2)) ) {
+		in_up.wasPressed = qfalse;
+		in_up.msec = 0;
+	}
+}
 void IN_DownDown(void) {IN_KeyDown(&in_down);}
 void IN_DownUp(void) {IN_KeyUp(&in_down);}
 void IN_LeftDown(void) {IN_KeyDown(&in_left);}
@@ -383,6 +394,10 @@ void CL_KeyMove( usercmd_t *cmd ) {
 
 
 	up += movespeed * CL_KeyState (&in_up);
+	if ( !up && in_up.wasPressed && !com_unfocused->integer ) {
+		up = 1;
+	}
+	in_up.wasPressed = qfalse;
 	up -= movespeed * CL_KeyState (&in_down);
 
 	forward += movespeed * CL_KeyState (&in_forward);
@@ -498,6 +513,14 @@ void CL_UpdateMouse() {
     IN_GetMousePosition(&cl.mousex, &cl.mousey);
 }
 
+// The movement cvars predate normalized stick input. Their default gain must
+// still produce full travel, while custom sensitivity scales proportionally.
+static signed char CL_AddJoystickMove(int keyboardMove, float scaledAxis, float defaultGain)
+{
+    const float stickMove = scaledAxis * (127.0f / 32767.0f) / defaultGain;
+    return (signed char)roundf(Q_clamp_float(keyboardMove + stickMove, -127.0f, 127.0f));
+}
+
 /*
 =================
 CL_JoystickMove
@@ -524,18 +547,18 @@ void CL_JoystickMove( usercmd_t *cmd ) {
 
 	if ( !in_strafe.active ) {
 		cl.viewangles[YAW] += anglespeed * yaw;
-		cmd->rightmove = ClampChar( cmd->rightmove + (int)right );
+		cmd->rightmove = CL_AddJoystickMove(cmd->rightmove, right, 0.25f);
 	} else {
 		cl.viewangles[YAW] += anglespeed * right;
-		cmd->rightmove = ClampChar( cmd->rightmove + (int)yaw );
+		cmd->rightmove = CL_AddJoystickMove(cmd->rightmove, yaw, 0.022f);
 	}
 
 	if ( in_mlooking ) {
 		cl.viewangles[PITCH] += anglespeed * forward;
-		cmd->forwardmove = ClampChar( cmd->forwardmove + (int)pitch );
+		cmd->forwardmove = CL_AddJoystickMove(cmd->forwardmove, pitch, 0.022f);
 	} else {
 		cl.viewangles[PITCH] += anglespeed * pitch;
-		cmd->forwardmove = ClampChar( cmd->forwardmove + (int)forward );
+		cmd->forwardmove = CL_AddJoystickMove(cmd->forwardmove, forward, 0.25f);
 	}
 
 	cmd->upmove = ClampChar( cmd->upmove + (int)up );
@@ -948,7 +971,8 @@ void CL_WritePacket( void ) {
 	Com_Memset( &nullcmd, 0, sizeof(nullcmd) );
 	oldcmd = &nullcmd;		
 		
-	MSG_Init( &buf, data, sizeof(data) );
+	// Reserve the sequence header for fragment reassembly.
+	MSG_Init( &buf, data, sizeof(data) - 4 );
 
 	MSG_Bitstream( &buf );
 	// write the current serverId so the server

@@ -43,6 +43,7 @@ Event EV_HScrollbar_Scroll
 CLASS_DECLARATION(UIWidget, UIHorizScroll, NULL) {
     {&W_LeftMouseDown,      &UIHorizScroll::MouseDown   },
     {&W_LeftMouseUp,        &UIHorizScroll::MouseUp     },
+    {&W_MouseCanceled,      &UIHorizScroll::MouseUp     },
     {&W_LeftMouseDragged,   &UIHorizScroll::MouseDragged},
     {&W_MouseEntered,       &UIHorizScroll::MouseEnter  },
     {&W_MouseExited,        &UIHorizScroll::MouseLeave  },
@@ -175,7 +176,7 @@ void UIHorizScroll::Draw(void)
     DrawBoxWithSolidBorder(arrowRect, m_background_color, m_solidbordercolor, 1, 3, m_local_alpha);
 
     DrawArrow(0, "3", m_pressed == VS_UP_ARROW);
-    DrawArrow(m_frame.size.width - m_vVirtualScale[1] * 16.f, "4", m_pressed = VS_DOWN_ARROW);
+    DrawArrow(m_frame.size.width - m_vVirtualScale[1] * 16.f, "4", m_pressed == VS_DOWN_ARROW);
     if (m_numitems > m_pagewidth) {
         DrawThumb();
     }
@@ -219,6 +220,7 @@ bool UIHorizScroll::AttemptScrollTo(int to)
         return false;
     }
 
+    m_topitem = to;
     Event ev(W_HScrollbar_Positioned);
     ev.AddInteger(m_topitem);
     SendSignal(ev);
@@ -270,13 +272,12 @@ void UIHorizScroll::MouseDown(Event *ev)
     }
 
     if (scrollrate) {
-        Event *event = new Event(EV_HScrollbar_Scroll);
-        event->AddInteger(scrollrate);
-        event->AddInteger(0);
         CancelEventsOfType(EV_HScrollbar_Scroll);
-        PostEvent(event, 0);
-
         uWinMan.setFirstResponder(this);
+        Event step(EV_HScrollbar_Scroll);
+        step.AddInteger(scrollrate);
+        step.AddInteger(0);
+        Scroll(&step);
     }
 }
 

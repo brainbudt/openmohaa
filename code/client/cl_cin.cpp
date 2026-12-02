@@ -21,11 +21,11 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
 /*****************************************************************************
- * name:		cl_cin.c
+ * name:		cl_decoder().c
  *
  * desc:		video and cinematic playback
  *
- * $Archive: /MissionPack/code/client/cl_cin.c $
+ * $Archive: /MissionPack/code/client/cl_decoder().c $
  *
  * cl_glconfig.hwtype trtypes 3dfx/ragepro need 256x256
  *
@@ -36,6 +36,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "snd_local.h"
 
 #include "cl_ui.h"
+#include <algorithm>
 
 #define MAXSIZE				8
 #define MINSIZE				4
@@ -56,7 +57,6 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #define MAX_VIDEO_HANDLES	16
 
 
-static void RoQ_init( void );
 static void CL_FinishedCinematic();
 
 /******************************************************************************
@@ -73,57 +73,45 @@ static	long				ROQ_UB_tab[256];
 static	long				ROQ_UG_tab[256];
 static	long				ROQ_VG_tab[256];
 static	long				ROQ_VR_tab[256];
-static	unsigned short		vq2[256*16*4];
-static	unsigned short		vq4[256*64*4];
-static	unsigned short		vq8[256*256*4];
-
-
 typedef struct {
-	byte				linbuf[DEFAULT_CIN_WIDTH*DEFAULT_CIN_HEIGHT*4*2];
+    unsigned int vq2[256][4], vq4[256][16], vq8[256][64];
+    alignas(4) byte		linbuf[DEFAULT_CIN_WIDTH*DEFAULT_CIN_HEIGHT*4*2];
 	byte				file[65536];
 	short				sqrTable[256];
+    short pcm[65536 * 2];
 
 	int		mcomp[256];
 	byte				*qStatus[2][32768];
 
 	long				oldXOff, oldYOff, oldysize, oldxsize;
-
-	int					currentHandle;
 } cinematics_t;
 
 typedef struct {
+	cinematics_t *decoder;
+	bool sidecar;
+	connstate_t previousState;
 	char				fileName[MAX_OSPATH];
 	int					CIN_WIDTH, CIN_HEIGHT;
 	int					xpos, ypos, width, height;
 	qboolean			looping, holdAtEnd, dirty, alterGameState, silent, shader;
 	fileHandle_t		iFile;
 	e_status			status;
-	int					startTime;
-	int					lastTime;
-	long				tfps;
+
 	long				RoQPlayed;
 	long				ROQSize;
-	unsigned int		RoQFrameSize;
+
 	long				onQuad;
 	long				numQuads;
 	long				samplesPerLine;
-	unsigned int		roq_id;
+
 	long				screenDelta;
 
-	void ( *VQ0)(byte *status, void *qdata );
-	void ( *VQ1)(byte *status, void *qdata );
-	void ( *VQNormal)(byte *status, void *qdata );
-	void ( *VQBuffer)(byte *status, void *qdata );
+	long				samplesPerPixel;
 
-	long				samplesPerPixel;				// defaults to 2
-	byte*				gray;
-	unsigned int		xsize, ysize, maxsize, minsize;
+	unsigned int		xsize, ysize;
 
-	qboolean			half, smootheddouble, inMemory;
 	long				normalBuffer0;
-	long				roq_flags;
-	long				roqF0;
-	long				roqF1;
+
 	long				t[2];
 	long				roqFPS;
 	int					playonwalls;
@@ -131,21 +119,14 @@ typedef struct {
 	long				drawX, drawY;
 
 	long realTime;
-	long currTime;
-	long soundTime;
+	int64_t currTime;
 } cin_cache;
 
-static cinematics_t		cin;
-static cin_cache		cinTable[MAX_VIDEO_HANDLES];
-static int				currentHandle = -1;
-static int				CL_handle = -1;
+static cin_cache cinTable[MAX_VIDEO_HANDLES];
+static int currentHandle = -1;
+static int CL_handle = -1;
 
-static connstate_t		oldClientState;
-
-static int				audioStartTime = 0;
-
-extern "C" int				s_soundtime;		// sample PAIRS
-
+static cinematics_t& decoder() { return *cinTable[currentHandle].decoder; }
 
 void CIN_CloseAllVideos(void) {
 	int		i;
@@ -187,156 +168,26 @@ static void RllSetupTable( void )
 	int z;
 
 	for (z=0;z<128;z++) {
-		cin.sqrTable[z] = (short)(z*z);
-		cin.sqrTable[z+128] = (short)(-cin.sqrTable[z]);
+		decoder().sqrTable[z] = (short)(z*z);
+		decoder().sqrTable[z+128] = (short)(-decoder().sqrTable[z]);
 	}
 }
 
 
 
-//-----------------------------------------------------------------------------
-// RllDecodeMonoToMono
-//
-// Decode mono source data into a mono buffer.
-//
-// Parameters:	from -> buffer holding encoded data
-//				to ->	buffer to hold decoded data
-//				size =	number of bytes of input (= # of shorts of output)
-//				signedOutput = 0 for unsigned output, non-zero for signed output
-//				flag = flags from asset header
-//
-// Returns:		Number of samples placed in output buffer
-//-----------------------------------------------------------------------------
-long RllDecodeMonoToMono(unsigned char *from,short *to,unsigned int size,char signedOutput ,unsigned short flag)
+static void decodeAudio(const byte *input, unsigned frames, unsigned channels, unsigned flags)
 {
-	unsigned int z;
-	int prev;
-	
-	if (signedOutput)	
-		prev =  flag - 0x8000;
-	else 
-		prev = flag;
-
-	for (z=0;z<size;z++) {
-		prev = to[z] = (short)(prev + cin.sqrTable[from[z]]); 
-	}
-	return size;	//*sizeof(short));
+    cinematics_t& cin = decoder();
+    short left = channels == 1 ? (short)flags : (short)(flags & 0xff00);
+    short right = (short)(flags << 8);
+    for (unsigned i = 0; i < frames; ++i) {
+        left = (short)(left + cin.sqrTable[*input++]);
+        right = channels == 1 ? left : (short)(right + cin.sqrTable[*input++]);
+        cin.pcm[i*2] = left;
+        cin.pcm[i*2+1] = right;
+    }
+    S_QueueMoviePCM(currentHandle, frames, 2, cin.pcm);
 }
-
-
-//-----------------------------------------------------------------------------
-// RllDecodeMonoToStereo
-//
-// Decode mono source data into a stereo buffer. Output is 4 times the number
-// of bytes in the input.
-//
-// Parameters:	from -> buffer holding encoded data
-//				to ->	buffer to hold decoded data
-//				size =	number of bytes of input (= 1/4 # of bytes of output)
-//				signedOutput = 0 for unsigned output, non-zero for signed output
-//				flag = flags from asset header
-//
-// Returns:		Number of samples placed in output buffer
-//-----------------------------------------------------------------------------
-long RllDecodeMonoToStereo(unsigned char *from,short *to,unsigned int size,char signedOutput,unsigned short flag)
-{
-	unsigned int z;
-	int prev;
-	
-	if (signedOutput)	
-		prev =  flag - 0x8000;
-	else 
-		prev = flag;
-
-	for (z = 0; z < size; z++) {
-		prev = (short)(prev + cin.sqrTable[from[z]]);
-		to[z*2+0] = to[z*2+1] = (short)(prev);
-	}
-	
-	return size;	// * 2 * sizeof(short));
-}
-
-
-//-----------------------------------------------------------------------------
-// RllDecodeStereoToStereo
-//
-// Decode stereo source data into a stereo buffer.
-//
-// Parameters:	from -> buffer holding encoded data
-//				to ->	buffer to hold decoded data
-//				size =	number of bytes of input (= 1/2 # of bytes of output)
-//				signedOutput = 0 for unsigned output, non-zero for signed output
-//				flag = flags from asset header
-//
-// Returns:		Number of samples placed in output buffer
-//-----------------------------------------------------------------------------
-long RllDecodeStereoToStereo(unsigned char *from,short *to,unsigned int size,char signedOutput, unsigned short flag)
-{
-	unsigned int z;
-	unsigned char *zz = from;
-	int	prevL, prevR;
-
-	if (signedOutput) {
-		prevL = (flag & 0xff00) - 0x8000;
-		prevR = ((flag & 0x00ff) << 8) - 0x8000;
-	} else {
-		prevL = flag & 0xff00;
-		prevR = (flag & 0x00ff) << 8;
-	}
-
-	for (z=0;z<size;z+=2) {
-                prevL = (short)(prevL + cin.sqrTable[*zz++]); 
-                prevR = (short)(prevR + cin.sqrTable[*zz++]);
-                to[z+0] = (short)(prevL);
-                to[z+1] = (short)(prevR);
-	}
-	
-	return (size>>1);	//*sizeof(short));
-}
-
-
-//-----------------------------------------------------------------------------
-// RllDecodeStereoToMono
-//
-// Decode stereo source data into a mono buffer.
-//
-// Parameters:	from -> buffer holding encoded data
-//				to ->	buffer to hold decoded data
-//				size =	number of bytes of input (= # of bytes of output)
-//				signedOutput = 0 for unsigned output, non-zero for signed output
-//				flag = flags from asset header
-//
-// Returns:		Number of samples placed in output buffer
-//-----------------------------------------------------------------------------
-long RllDecodeStereoToMono(unsigned char *from,short *to,unsigned int size,char signedOutput, unsigned short flag)
-{
-	unsigned int z;
-	int prevL,prevR;
-	
-	if (signedOutput) {
-		prevL = (flag & 0xff00) - 0x8000;
-		prevR = ((flag & 0x00ff) << 8) -0x8000;
-	} else {
-		prevL = flag & 0xff00;
-		prevR = (flag & 0x00ff) << 8;
-	}
-
-	for (z=0;z<size;z+=1) {
-		prevL= prevL + cin.sqrTable[from[z*2]];
-		prevR = prevR + cin.sqrTable[from[z*2+1]];
-		to[z] = (short)((prevL + prevR)/2);
-	}
-
-	return size;
-}
-
-/******************************************************************************
-*
-* Function:		
-*
-* Description:	
-*
-******************************************************************************/
 
 static void move8_32( byte *src, byte *dst, int spl )
 {
@@ -431,7 +282,21 @@ static void blit2_32( byte *src, byte *dst, int spl  )
 *
 ******************************************************************************/
 
-static void blitVQQuad32fs( byte **status, unsigned char *data )
+static bool moveQuad(byte *dst, byte code, int width, int stride)
+{
+    const cin_cache& video = cinTable[currentHandle];
+    const long base = video.normalBuffer0 > 0 ? video.screenDelta : 0;
+    const long offset = dst - decoder().linbuf + decoder().mcomp[code] - base;
+    if (offset < 0 || offset % stride + width * 4 > stride ||
+        offset + (width - 1) * stride + width * 4 > video.screenDelta)
+        return false;
+    byte *src = decoder().linbuf + base + offset;
+    if (width == 8) move8_32(src, dst, stride);
+    else move4_32(src, dst, stride);
+    return true;
+}
+
+static bool blitVQQuad32fs(byte **status, byte *data, const byte *end)
 {
 unsigned short	newd, celdata, code;
 unsigned int	index, i;
@@ -446,6 +311,7 @@ int		spl;
 	do {
 		if (!newd) { 
 			newd = 7;
+			if (end - data < 2) return false;
 			celdata = data[0] + data[1]*256;
 			data += 2;
 		} else {
@@ -457,7 +323,8 @@ int		spl;
 		
 		switch (code) {
 			case	0x8000:													// vq code
-				blit8_32( (byte *)&vq8[(*data)*128], status[index], spl );
+				if (data == end) return false;
+				blit8_32( (byte *)&decoder().vq8[*data], status[index], spl );
 				data++;
 				index += 5;
 				break;
@@ -466,6 +333,7 @@ int		spl;
 				for(i=0;i<4;i++) {
 					if (!newd) { 
 						newd = 7;
+						if (end - data < 2) return false;
 						celdata = data[0] + data[1]*256;
 						data += 2;
 					} else {
@@ -476,21 +344,26 @@ int		spl;
 
 					switch (code) {											// code in top two bits of code
 						case	0x8000:										// 4x4 vq code
-							blit4_32( (byte *)&vq4[(*data)*32], status[index], spl );
+							if (data == end) return false;
+							blit4_32( (byte *)&decoder().vq4[*data], status[index], spl );
 							data++;
 							break;
 						case	0xc000:										// 2x2 vq code
-							blit2_32( (byte *)&vq2[(*data)*8], status[index], spl );
+							if (data == end) return false;
+							blit2_32( (byte *)&decoder().vq2[*data], status[index], spl );
 							data++;
-							blit2_32( (byte *)&vq2[(*data)*8], status[index]+8, spl );
+							if (data == end) return false;
+							blit2_32( (byte *)&decoder().vq2[*data], status[index]+8, spl );
 							data++;
-							blit2_32( (byte *)&vq2[(*data)*8], status[index]+spl*2, spl );
+							if (data == end) return false;
+							blit2_32( (byte *)&decoder().vq2[*data], status[index]+spl*2, spl );
 							data++;
-							blit2_32( (byte *)&vq2[(*data)*8], status[index]+spl*2+8, spl );
+							if (data == end) return false;
+							blit2_32( (byte *)&decoder().vq2[*data], status[index]+spl*2+8, spl );
 							data++;
 							break;
 						case	0x4000:										// motion compensation
-							move4_32( status[index] + cin.mcomp[(*data)], status[index], spl );
+							if (data == end || !moveQuad(status[index], *data, 4, spl)) return false;
 							data++;
 							break;
 					}
@@ -498,7 +371,7 @@ int		spl;
 				}
 				break;
 			case	0x4000:													// motion compensation
-				move8_32( status[index] + cin.mcomp[(*data)], status[index], spl );
+				if (data == end || !moveQuad(status[index], *data, 8, spl)) return false;
 				data++;
 				index += 5;
 				break;
@@ -507,6 +380,7 @@ int		spl;
 				break;
 		}
 	} while ( status[index] != NULL );
+	return true;
 }
 
 /******************************************************************************
@@ -537,71 +411,6 @@ static void ROQ_GenYUVTables( void )
 	}
 }
 
-#define VQ2TO4(a,b,c,d) { \
-    	*c++ = a[0];	\
-	*d++ = a[0];	\
-	*d++ = a[0];	\
-	*c++ = a[1];	\
-	*d++ = a[1];	\
-	*d++ = a[1];	\
-	*c++ = b[0];	\
-	*d++ = b[0];	\
-	*d++ = b[0];	\
-	*c++ = b[1];	\
-	*d++ = b[1];	\
-	*d++ = b[1];	\
-	*d++ = a[0];	\
-	*d++ = a[0];	\
-	*d++ = a[1];	\
-	*d++ = a[1];	\
-	*d++ = b[0];	\
-	*d++ = b[0];	\
-	*d++ = b[1];	\
-	*d++ = b[1];	\
-	a += 2; b += 2; }
- 
-#define VQ2TO2(a,b,c,d) { \
-	*c++ = *a;	\
-	*d++ = *a;	\
-	*d++ = *a;	\
-	*c++ = *b;	\
-	*d++ = *b;	\
-	*d++ = *b;	\
-	*d++ = *a;	\
-	*d++ = *a;	\
-	*d++ = *b;	\
-	*d++ = *b;	\
-	a++; b++; }
-
-/******************************************************************************
-*
-* Function:		
-*
-* Description:	
-*
-******************************************************************************/
-
-static unsigned short yuv_to_rgb( long y, long u, long v )
-{ 
-	long r,g,b,YY = (long)(ROQ_YY_tab[(y)]);
-
-	r = (YY + ROQ_VR_tab[v]) >> 9;
-	g = (YY + ROQ_UG_tab[u] + ROQ_VG_tab[v]) >> 8;
-	b = (YY + ROQ_UB_tab[u]) >> 9;
-	
-	if (r<0) r = 0; if (g<0) g = 0; if (b<0) b = 0;
-	if (r > 31) r = 31; if (g > 63) g = 63; if (b > 31) b = 31;
-
-	return (unsigned short)((r<<11)+(g<<5)+(b));
-}
-
-/******************************************************************************
-*
-* Function:		
-*
-* Description:	
-*
-******************************************************************************/
 static unsigned int yuv_to_rgb24( long y, long u, long v )
 { 
 	long r,g,b,YY = (long)(ROQ_YY_tab[(y)]);
@@ -624,264 +433,31 @@ static unsigned int yuv_to_rgb24( long y, long u, long v )
 *
 ******************************************************************************/
 
-static void decodeCodeBook( byte *input, unsigned short roq_flags )
+static bool decodeCodeBook(const byte *input, unsigned size, unsigned flags)
 {
-	long	i, j, two, four;
-	unsigned short	*aptr, *bptr, *cptr, *dptr;
-	long	y0,y1,y2,y3,cr,cb;
-	byte	*bbptr, *baptr, *bcptr, *bdptr;
-	union {
-		unsigned int *i;
-		unsigned short *s;
-	} iaptr, ibptr, icptr, idptr;
-
-	if (!roq_flags) {
-		two = four = 256;
-	} else {
-		two  = roq_flags>>8;
-		if (!two) two = 256;
-		four = roq_flags&0xff;
-	}
-
-	four *= 2;
-
-	bptr = (unsigned short *)vq2;
-
-	if (!cinTable[currentHandle].half) {
-		if (!cinTable[currentHandle].smootheddouble) {
-//
-// normal height
-//
-			if (cinTable[currentHandle].samplesPerPixel==2) {
-				for(i=0;i<two;i++) {
-					y0 = (long)*input++;
-					y1 = (long)*input++;
-					y2 = (long)*input++;
-					y3 = (long)*input++;
-					cr = (long)*input++;
-					cb = (long)*input++;
-					*bptr++ = yuv_to_rgb( y0, cr, cb );
-					*bptr++ = yuv_to_rgb( y1, cr, cb );
-					*bptr++ = yuv_to_rgb( y2, cr, cb );
-					*bptr++ = yuv_to_rgb( y3, cr, cb );
-				}
-
-				cptr = (unsigned short *)vq4;
-				dptr = (unsigned short *)vq8;
-		
-				for(i=0;i<four;i++) {
-					aptr = (unsigned short *)vq2 + (*input++)*4;
-					bptr = (unsigned short *)vq2 + (*input++)*4;
-					for(j=0;j<2;j++)
-						VQ2TO4(aptr,bptr,cptr,dptr);
-				}
-			} else if (cinTable[currentHandle].samplesPerPixel==4) {
-				ibptr.s = bptr;
-				for(i=0;i<two;i++) {
-					y0 = (long)*input++;
-					y1 = (long)*input++;
-					y2 = (long)*input++;
-					y3 = (long)*input++;
-					cr = (long)*input++;
-					cb = (long)*input++;
-					*ibptr.i++ = yuv_to_rgb24( y0, cr, cb );
-					*ibptr.i++ = yuv_to_rgb24( y1, cr, cb );
-					*ibptr.i++ = yuv_to_rgb24( y2, cr, cb );
-					*ibptr.i++ = yuv_to_rgb24( y3, cr, cb );
-				}
-
-				icptr.s = vq4;
-				idptr.s = vq8;
-	
-				for(i=0;i<four;i++) {
-					iaptr.s = vq2;
-					iaptr.i += (*input++)*4;
-					ibptr.s = vq2;
-					ibptr.i += (*input++)*4;
-					for(j=0;j<2;j++) 
-						VQ2TO4(iaptr.i, ibptr.i, icptr.i, idptr.i);
-				}
-			} else if (cinTable[currentHandle].samplesPerPixel==1) {
-				bbptr = (byte *)bptr;
-				for(i=0;i<two;i++) {
-					*bbptr++ = cinTable[currentHandle].gray[*input++];
-					*bbptr++ = cinTable[currentHandle].gray[*input++];
-					*bbptr++ = cinTable[currentHandle].gray[*input++];
-					*bbptr++ = cinTable[currentHandle].gray[*input]; input +=3;
-				}
-
-				bcptr = (byte *)vq4;
-				bdptr = (byte *)vq8;
-	
-				for(i=0;i<four;i++) {
-					baptr = (byte *)vq2 + (*input++)*4;
-					bbptr = (byte *)vq2 + (*input++)*4;
-					for(j=0;j<2;j++) 
-						VQ2TO4(baptr,bbptr,bcptr,bdptr);
-				}
-			}
-		} else {
-//
-// double height, smoothed
-//
-			if (cinTable[currentHandle].samplesPerPixel==2) {
-				for(i=0;i<two;i++) {
-					y0 = (long)*input++;
-					y1 = (long)*input++;
-					y2 = (long)*input++;
-					y3 = (long)*input++;
-					cr = (long)*input++;
-					cb = (long)*input++;
-					*bptr++ = yuv_to_rgb( y0, cr, cb );
-					*bptr++ = yuv_to_rgb( y1, cr, cb );
-					*bptr++ = yuv_to_rgb( ((y0*3)+y2)/4, cr, cb );
-					*bptr++ = yuv_to_rgb( ((y1*3)+y3)/4, cr, cb );
-					*bptr++ = yuv_to_rgb( (y0+(y2*3))/4, cr, cb );
-					*bptr++ = yuv_to_rgb( (y1+(y3*3))/4, cr, cb );
-					*bptr++ = yuv_to_rgb( y2, cr, cb );
-					*bptr++ = yuv_to_rgb( y3, cr, cb );
-				}
-
-				cptr = (unsigned short *)vq4;
-				dptr = (unsigned short *)vq8;
-		
-				for(i=0;i<four;i++) {
-					aptr = (unsigned short *)vq2 + (*input++)*8;
-					bptr = (unsigned short *)vq2 + (*input++)*8;
-					for(j=0;j<2;j++) {
-						VQ2TO4(aptr,bptr,cptr,dptr);
-						VQ2TO4(aptr,bptr,cptr,dptr);
-					}
-				}
-			} else if (cinTable[currentHandle].samplesPerPixel==4) {
-				ibptr.s = bptr;
-				for(i=0;i<two;i++) {
-					y0 = (long)*input++;
-					y1 = (long)*input++;
-					y2 = (long)*input++;
-					y3 = (long)*input++;
-					cr = (long)*input++;
-					cb = (long)*input++;
-					*ibptr.i++ = yuv_to_rgb24( y0, cr, cb );
-					*ibptr.i++ = yuv_to_rgb24( y1, cr, cb );
-					*ibptr.i++ = yuv_to_rgb24( ((y0*3)+y2)/4, cr, cb );
-					*ibptr.i++ = yuv_to_rgb24( ((y1*3)+y3)/4, cr, cb );
-					*ibptr.i++ = yuv_to_rgb24( (y0+(y2*3))/4, cr, cb );
-					*ibptr.i++ = yuv_to_rgb24( (y1+(y3*3))/4, cr, cb );
-					*ibptr.i++ = yuv_to_rgb24( y2, cr, cb );
-					*ibptr.i++ = yuv_to_rgb24( y3, cr, cb );
-				}
-
-				icptr.s = vq4;
-				idptr.s = vq8;
-	
-				for(i=0;i<four;i++) {
-					iaptr.s = vq2;
-					iaptr.i += (*input++)*8;
-					ibptr.s = vq2;
-					ibptr.i += (*input++)*8;
-					for(j=0;j<2;j++) {
-						VQ2TO4(iaptr.i, ibptr.i, icptr.i, idptr.i);
-						VQ2TO4(iaptr.i, ibptr.i, icptr.i, idptr.i);
-					}
-				}
-			} else if (cinTable[currentHandle].samplesPerPixel==1) {
-				bbptr = (byte *)bptr;
-				for(i=0;i<two;i++) {
-					y0 = (long)*input++;
-					y1 = (long)*input++;
-					y2 = (long)*input++;
-					y3 = (long)*input; input+= 3;
-					*bbptr++ = cinTable[currentHandle].gray[y0];
-					*bbptr++ = cinTable[currentHandle].gray[y1];
-					*bbptr++ = cinTable[currentHandle].gray[((y0*3)+y2)/4];
-					*bbptr++ = cinTable[currentHandle].gray[((y1*3)+y3)/4];
-					*bbptr++ = cinTable[currentHandle].gray[(y0+(y2*3))/4];
-					*bbptr++ = cinTable[currentHandle].gray[(y1+(y3*3))/4];						
-					*bbptr++ = cinTable[currentHandle].gray[y2];
-					*bbptr++ = cinTable[currentHandle].gray[y3];
-				}
-
-				bcptr = (byte *)vq4;
-				bdptr = (byte *)vq8;
-	
-				for(i=0;i<four;i++) {
-					baptr = (byte *)vq2 + (*input++)*8;
-					bbptr = (byte *)vq2 + (*input++)*8;
-					for(j=0;j<2;j++) {
-						VQ2TO4(baptr,bbptr,bcptr,bdptr);
-						VQ2TO4(baptr,bbptr,bcptr,bdptr);
-					}
-				}
-			}			
-		}
-	} else {
-//
-// 1/4 screen
-//
-		if (cinTable[currentHandle].samplesPerPixel==2) {
-			for(i=0;i<two;i++) {
-				y0 = (long)*input; input+=2;
-				y2 = (long)*input; input+=2;
-				cr = (long)*input++;
-				cb = (long)*input++;
-				*bptr++ = yuv_to_rgb( y0, cr, cb );
-				*bptr++ = yuv_to_rgb( y2, cr, cb );
-			}
-
-			cptr = (unsigned short *)vq4;
-			dptr = (unsigned short *)vq8;
-	
-			for(i=0;i<four;i++) {
-				aptr = (unsigned short *)vq2 + (*input++)*2;
-				bptr = (unsigned short *)vq2 + (*input++)*2;
-				for(j=0;j<2;j++) { 
-					VQ2TO2(aptr,bptr,cptr,dptr);
-				}
-			}
-		} else if (cinTable[currentHandle].samplesPerPixel == 1) {
-			bbptr = (byte *)bptr;
-				
-			for(i=0;i<two;i++) {
-				*bbptr++ = cinTable[currentHandle].gray[*input]; input+=2;
-				*bbptr++ = cinTable[currentHandle].gray[*input]; input+=4;
-			}
-
-			bcptr = (byte *)vq4;
-			bdptr = (byte *)vq8;
-	
-			for(i=0;i<four;i++) {
-				baptr = (byte *)vq2 + (*input++)*2;
-				bbptr = (byte *)vq2 + (*input++)*2;
-				for(j=0;j<2;j++) { 
-					VQ2TO2(baptr,bbptr,bcptr,bdptr);
-				}
-			}			
-		} else if (cinTable[currentHandle].samplesPerPixel == 4) {
-			ibptr.s = bptr;
-			for(i=0;i<two;i++) {
-				y0 = (long)*input; input+=2;
-				y2 = (long)*input; input+=2;
-				cr = (long)*input++;
-				cb = (long)*input++;
-				*ibptr.i++ = yuv_to_rgb24( y0, cr, cb );
-				*ibptr.i++ = yuv_to_rgb24( y2, cr, cb );
-			}
-
-			icptr.s = vq4;
-			idptr.s = vq8;
-	
-			for(i=0;i<four;i++) {
-				iaptr.s = vq2;
-				iaptr.i += (*input++)*2;
-				ibptr.s = vq2 + (*input++)*2;
-				ibptr.i += (*input++)*2;
-				for(j=0;j<2;j++) { 
-					VQ2TO2(iaptr.i,ibptr.i,icptr.i,idptr.i);
-				}
-			}
-		}
-	}
+    auto& cin = decoder();
+    unsigned two = flags >> 8;
+    if (!two) two = 256;
+    unsigned four = flags & 255;
+    // Zero denotes either no large entries or a complete 256-entry book.
+    if (!four && size == two * 6 + 256 * 4) four = 256;
+    if (size != two * 6 + four * 4) return false;
+    for (unsigned i = 0; i < two; ++i, input += 6) {
+        for (unsigned j = 0; j < 4; ++j)
+            cin.vq2[i][j] = yuv_to_rgb24(input[j], input[4], input[5]);
+    }
+    for (unsigned i = 0; i < four; ++i, input += 4) {
+        for (unsigned y = 0; y < 4; ++y) {
+            for (unsigned x = 0; x < 4; ++x) {
+                auto pixel = cin.vq2[input[y/2*2 + x/2]][y%2*2 + x%2];
+                cin.vq4[i][y*4+x] = pixel;
+                unsigned dst = y*16 + x*2;
+                cin.vq8[i][dst] = cin.vq8[i][dst+1] = pixel;
+                cin.vq8[i][dst+8] = cin.vq8[i][dst+9] = pixel;
+            }
+        }
+    }
+    return true;
 }
 
 /******************************************************************************
@@ -909,10 +485,10 @@ static void recurseQuad( long startX, long startY, long quadSize, long xOff, lon
 
 	if ( (startX >= lowx) && (startX+quadSize) <= (bigx) && (startY+quadSize) <= (bigy) && (startY >= lowy) && quadSize <= MAXSIZE) {
 		useY = startY;
-		scroff = cin.linbuf + (useY+((cinTable[currentHandle].CIN_HEIGHT-bigy)>>1)+yOff)*(cinTable[currentHandle].samplesPerLine) + (((startX+xOff))*cinTable[currentHandle].samplesPerPixel);
+		scroff = decoder().linbuf + (useY+((cinTable[currentHandle].CIN_HEIGHT-bigy)>>1)+yOff)*(cinTable[currentHandle].samplesPerLine) + (((startX+xOff))*cinTable[currentHandle].samplesPerPixel);
 
-		cin.qStatus[0][cinTable[currentHandle].onQuad  ] = scroff;
-		cin.qStatus[1][cinTable[currentHandle].onQuad++] = scroff+offset;
+		decoder().qStatus[0][cinTable[currentHandle].onQuad  ] = scroff;
+		decoder().qStatus[1][cinTable[currentHandle].onQuad++] = scroff+offset;
 	}
 
 	if ( quadSize != MINSIZE ) {
@@ -935,23 +511,18 @@ static void recurseQuad( long startX, long startY, long quadSize, long xOff, lon
 
 static void setupQuad( long xOff, long yOff )
 {
-	long numQuadCels, i,x,y;
-	byte *temp;
+	long x, y;
 
-	if (xOff == cin.oldXOff && yOff == cin.oldYOff &&
-		(long)cinTable[currentHandle].ysize == cin.oldysize &&
-		(long)cinTable[currentHandle].xsize == cin.oldxsize) {
+	if (xOff == decoder().oldXOff && yOff == decoder().oldYOff &&
+		(long)cinTable[currentHandle].ysize == decoder().oldysize &&
+		(long)cinTable[currentHandle].xsize == decoder().oldxsize) {
 		return;
 	}
 
-	cin.oldXOff = xOff;
-	cin.oldYOff = yOff;
-	cin.oldysize = cinTable[currentHandle].ysize;
-	cin.oldxsize = cinTable[currentHandle].xsize;
-
-	numQuadCels  = (cinTable[currentHandle].xsize*cinTable[currentHandle].ysize) / (16);
-	numQuadCels += numQuadCels/4;
-	numQuadCels += 64;							  // for overflow
+	decoder().oldXOff = xOff;
+	decoder().oldYOff = yOff;
+	decoder().oldysize = cinTable[currentHandle].ysize;
+	decoder().oldxsize = cinTable[currentHandle].xsize;
 
 	cinTable[currentHandle].onQuad = 0;
 
@@ -959,12 +530,8 @@ static void setupQuad( long xOff, long yOff )
 		for(x=0;x<(long)cinTable[currentHandle].xsize;x+=16) 
 			recurseQuad( x, y, 16, xOff, yOff );
 
-	temp = NULL;
-
-	for(i=(numQuadCels-64);i<numQuadCels;i++) {
-		cin.qStatus[0][i] = temp;			  // eoq
-		cin.qStatus[1][i] = temp;			  // eoq
-	}
+    const long count = cinTable[currentHandle].onQuad;
+    decoder().qStatus[0][count] = decoder().qStatus[1][count] = nullptr;
 }
 
 /******************************************************************************
@@ -981,8 +548,6 @@ static void readQuadInfo( byte *qData )
 
 	cinTable[currentHandle].xsize    = qData[0]+qData[1]*256;
 	cinTable[currentHandle].ysize    = qData[2]+qData[3]*256;
-	cinTable[currentHandle].maxsize  = qData[4]+qData[5]*256;
-	cinTable[currentHandle].minsize  = qData[6]+qData[7]*256;
 	
 	cinTable[currentHandle].CIN_HEIGHT = cinTable[currentHandle].ysize;
 	cinTable[currentHandle].CIN_WIDTH  = cinTable[currentHandle].xsize;
@@ -990,11 +555,6 @@ static void readQuadInfo( byte *qData )
 	cinTable[currentHandle].samplesPerLine = cinTable[currentHandle].CIN_WIDTH*cinTable[currentHandle].samplesPerPixel;
 	cinTable[currentHandle].screenDelta = cinTable[currentHandle].CIN_HEIGHT*cinTable[currentHandle].samplesPerLine;
 
-	cinTable[currentHandle].half = qfalse;
-	cinTable[currentHandle].smootheddouble = qfalse;
-	
-	cinTable[currentHandle].VQ0 = cinTable[currentHandle].VQNormal;
-	cinTable[currentHandle].VQ1 = cinTable[currentHandle].VQBuffer;
 
 	cinTable[currentHandle].t[0] = cinTable[currentHandle].screenDelta;
 	cinTable[currentHandle].t[1] = -cinTable[currentHandle].screenDelta;
@@ -1029,13 +589,13 @@ static void RoQPrepMcomp( long xoff, long yoff )
 	long i, j, x, y, temp, temp2;
 
 	i=cinTable[currentHandle].samplesPerLine; j=cinTable[currentHandle].samplesPerPixel;
-	if ( cinTable[currentHandle].xsize == (cinTable[currentHandle].ysize*4) && !cinTable[currentHandle].half ) { j = j+j; i = i+i; }
+	if ( cinTable[currentHandle].xsize == (cinTable[currentHandle].ysize*4) ) { j = j+j; i = i+i; }
 	
 	for(y=0;y<16;y++) {
 		temp2 = (y+yoff-8)*i;
 		for(x=0;x<16;x++) {
 			temp = (x+xoff-8)*j;
-			cin.mcomp[(x*16)+y] = cinTable[currentHandle].normalBuffer0-(temp2+temp);
+			decoder().mcomp[(x*16)+y] = cinTable[currentHandle].normalBuffer0-(temp2+temp);
 		}
 	}
 }
@@ -1052,8 +612,6 @@ static void initRoQ( void )
 {
 	if (currentHandle < 0) return;
 
-	cinTable[currentHandle].VQNormal = (void (*)(byte *, void *))blitVQQuad32fs;
-	cinTable[currentHandle].VQBuffer = (void (*)(byte *, void *))blitVQQuad32fs;
 	cinTable[currentHandle].samplesPerPixel = 4;
 	ROQ_GenYUVTables();
 	RllSetupTable();
@@ -1066,218 +624,124 @@ static void initRoQ( void )
 * Description:	
 *
 ******************************************************************************/
-/*
-static byte* RoQFetchInterlaced( byte *source ) {
-	int x, *src, *dst;
-
-	if (currentHandle < 0) return NULL;
-
-	src = (int *)source;
-	dst = (int *)cinTable[currentHandle].buf2;
-
-	for(x=0;x<256*256;x++) {
-		*dst = *src;
-		dst++; src += 2;
-	}
-	return cinTable[currentHandle].buf2;
-}
-*/
-static void RoQReset( void ) {
-	
-	if (currentHandle < 0) return;
-
-	FS_FCloseFile( cinTable[currentHandle].iFile );
-	FS_FOpenFileRead (cinTable[currentHandle].fileName, &cinTable[currentHandle].iFile, qtrue, qtrue);
-	// let the background thread start reading ahead
-	FS_Read (cin.file, 16, cinTable[currentHandle].iFile);
-	RoQ_init();
-	cinTable[currentHandle].status = FMV_LOOPED;
-}
-
-/******************************************************************************
-*
-* Function:		
-*
-* Description:	
-*
-******************************************************************************/
-
-static void RoQInterrupt(void)
+static bool RoQHeader()
 {
-	byte				*framedata;
-        short		sbuf[32768];
-        int		ssize;
-        
-	if (currentHandle < 0) return;
-
-	FS_Read( cin.file, cinTable[currentHandle].RoQFrameSize+8, cinTable[currentHandle].iFile );
-	if ( cinTable[currentHandle].RoQPlayed >= cinTable[currentHandle].ROQSize ) { 
-		if (cinTable[currentHandle].holdAtEnd==qfalse) {
-			if (cinTable[currentHandle].looping) {
-				RoQReset();
-			} else {
-				cinTable[currentHandle].status = FMV_EOF;
-			}
-		} else {
-			cinTable[currentHandle].status = FMV_IDLE;
-		}
-		return; 
-	}
-
-	framedata = cin.file;
-//
-// new frame is ready
-//
-redump:
-	switch(cinTable[currentHandle].roq_id) 
-	{
-		case	ROQ_QUAD_VQ:
-			if ((cinTable[currentHandle].numQuads&1)) {
-				cinTable[currentHandle].normalBuffer0 = cinTable[currentHandle].t[1];
-				RoQPrepMcomp( cinTable[currentHandle].roqF0, cinTable[currentHandle].roqF1 );
-				cinTable[currentHandle].VQ1( (byte *)cin.qStatus[1], framedata);
-				cinTable[currentHandle].buf = 	cin.linbuf + cinTable[currentHandle].screenDelta;
-			} else {
-				cinTable[currentHandle].normalBuffer0 = cinTable[currentHandle].t[0];
-				RoQPrepMcomp( cinTable[currentHandle].roqF0, cinTable[currentHandle].roqF1 );
-				cinTable[currentHandle].VQ0( (byte *)cin.qStatus[0], framedata );
-				cinTable[currentHandle].buf = 	cin.linbuf;
-			}
-			if (cinTable[currentHandle].numQuads == 0) {		// first frame
-				Com_Memcpy(cin.linbuf+cinTable[currentHandle].screenDelta, cin.linbuf, cinTable[currentHandle].samplesPerLine*cinTable[currentHandle].ysize);
-			}
-			cinTable[currentHandle].numQuads++;
-			cinTable[currentHandle].dirty = qtrue;
-			break;
-		case	ROQ_CODEBOOK:
-			decodeCodeBook( framedata, (unsigned short)cinTable[currentHandle].roq_flags );
-			break;
-		case	ZA_SOUND_MONO:
-			if (!cinTable[currentHandle].silent) {
-				ssize = RllDecodeMonoToStereo( framedata, sbuf, cinTable[currentHandle].RoQFrameSize, 0, (unsigned short)cinTable[currentHandle].roq_flags);
-                //                S_RawSamples(0, ssize, 22050, 2, 1, (byte *)sbuf, 1.0f, -1);
-			}
-			break;
-		case	ZA_SOUND_STEREO:
-			if (!cinTable[currentHandle].silent) {
-				ssize = RllDecodeStereoToStereo( framedata, sbuf, cinTable[currentHandle].RoQFrameSize, 0, (unsigned short)cinTable[currentHandle].roq_flags);
-                //                S_RawSamples(0, ssize, 22050, 2, 2, (byte *)sbuf, 1.0f, -1);
-			}
-			break;
-		case	ROQ_QUAD_INFO:
-			if (cinTable[currentHandle].numQuads == -1) {
-				readQuadInfo( framedata );
-				setupQuad( 0, 0 );
-				cinTable[currentHandle].startTime = cinTable[currentHandle].lastTime = Com_Milliseconds();
-			}
-			if (cinTable[currentHandle].numQuads != 1) cinTable[currentHandle].numQuads = 0;
-			break;
-		case	ROQ_PACKET:
-			cinTable[currentHandle].inMemory = cinTable[currentHandle].roq_flags;
-			cinTable[currentHandle].RoQFrameSize = 0;           // for header
-			break;
-		case	ROQ_QUAD_HANG:
-			cinTable[currentHandle].RoQFrameSize = 0;
-			break;
-		case	ROQ_QUAD_JPEG:
-			break;
-		default:
-			cinTable[currentHandle].status = FMV_EOF;
-			break;
-	}	
-//
-// read in next frame data
-//
-	if ( cinTable[currentHandle].RoQPlayed >= cinTable[currentHandle].ROQSize ) { 
-		if (cinTable[currentHandle].holdAtEnd==qfalse) {
-			if (cinTable[currentHandle].looping) {
-				RoQReset();
-			} else {
-				cinTable[currentHandle].status = FMV_EOF;
-			}
-		} else {
-			cinTable[currentHandle].status = FMV_IDLE;
-		}
-		return; 
-	}
-	
-	framedata		 += cinTable[currentHandle].RoQFrameSize;
-	cinTable[currentHandle].roq_id		 = framedata[0] + framedata[1]*256;
-	cinTable[currentHandle].RoQFrameSize = framedata[2] + framedata[3]*256 + framedata[4]*65536;
-	cinTable[currentHandle].roq_flags	 = framedata[6] + framedata[7]*256;
-	cinTable[currentHandle].roqF0		 = (signed char)framedata[7];
-	cinTable[currentHandle].roqF1		 = (signed char)framedata[6];
-
-	if (cinTable[currentHandle].RoQFrameSize>65536||cinTable[currentHandle].roq_id==0x1084) {
-		Com_DPrintf("roq_size>65536||roq_id==0x1084\n");
-		cinTable[currentHandle].status = FMV_EOF;
-		if (cinTable[currentHandle].looping) {
-			RoQReset();
-		}
-		return;
-	}
-	if (cinTable[currentHandle].inMemory && (cinTable[currentHandle].status != FMV_EOF)) { cinTable[currentHandle].inMemory--; framedata += 8; goto redump; }
-//
-// one more frame hits the dust
-//
-//	assert(cinTable[currentHandle].RoQFrameSize <= 65536);
-//	r = FS_Read( cin.file, cinTable[currentHandle].RoQFrameSize+8, cinTable[currentHandle].iFile );
-	cinTable[currentHandle].RoQPlayed	+= cinTable[currentHandle].RoQFrameSize+8;
+    cin_cache& video = cinTable[currentHandle];
+    byte header[8];
+    if (video.ROQSize < 16 || FS_Read(header, sizeof(header), video.iFile) != sizeof(header)
+        || header[0] != 0x84 || header[1] != 0x10) return false;
+    video.roqFPS = header[6] | (header[7] << 8);
+    if (!video.roqFPS) video.roqFPS = 30;
+    video.RoQPlayed = 8;
+    video.numQuads = -1;
+    video.realTime = Com_Milliseconds();
+    video.currTime = 0;
+    return true;
 }
 
-/******************************************************************************
-*
-* Function:		
-*
-* Description:	
-*
-******************************************************************************/
-
-static void RoQ_init( void )
+static unsigned chunkSize(const byte *h)
 {
-	cinTable[currentHandle].startTime = cinTable[currentHandle].lastTime = Com_Milliseconds();
-	cinTable[currentHandle].realTime = Com_Milliseconds();
-	cinTable[currentHandle].currTime = 0;
-	cinTable[currentHandle].soundTime = 0;
-
-	cinTable[currentHandle].RoQPlayed = 24;
-
-/*	get frame rate */	
-	cinTable[currentHandle].roqFPS	 = cin.file[ 6] + cin.file[ 7]*256;
-	
-	if (!cinTable[currentHandle].roqFPS) cinTable[currentHandle].roqFPS = 30;
-
-	cinTable[currentHandle].numQuads = -1;
-
-	cinTable[currentHandle].roq_id		= cin.file[ 8] + cin.file[ 9]*256;
-	cinTable[currentHandle].RoQFrameSize	= cin.file[10] + cin.file[11]*256 + cin.file[12]*65536;
-	cinTable[currentHandle].roq_flags	= cin.file[14] + cin.file[15]*256;
-
-	if (cinTable[currentHandle].RoQFrameSize > 65536 || !cinTable[currentHandle].RoQFrameSize) { 
-		return;
-	}
-
+    return h[2] | (h[3] << 8) | (h[4] << 16) | ((unsigned)h[5] << 24);
 }
 
-/******************************************************************************
-*
-* Function:		
-*
-* Description:	
-*
-******************************************************************************/
+static bool decodeChunk(const byte *header, byte *data, unsigned size, bool packet = false)
+{
+    cin_cache& video = cinTable[currentHandle];
+    cinematics_t& cin = decoder();
+    const unsigned id = header[0] | (header[1] << 8);
+    const unsigned flags = header[6] | (header[7] << 8);
+    switch (id) {
+    case ROQ_PACKET:
+        if (packet) return false;
+        for (unsigned i = 0; i < flags; ++i) {
+            if (size < 8) return false;
+            unsigned length = chunkSize(data);
+            if (length > size - 8 || !decodeChunk(data, data + 8, length, true)) return false;
+            data += 8 + length;
+            size -= 8 + length;
+        }
+        return size == 0;
+    case ROQ_QUAD_INFO: {
+        if (size < 8) return false;
+        unsigned w = data[0] | (data[1] << 8), h = data[2] | (data[3] << 8);
+        if (!w || !h || (w % 8) || (h % 8) ||
+            w > sizeof(cin.linbuf) / 8 / h || (w / 8) * (h / 8) * 5 >= sizeof(cin.qStatus[0]) / sizeof(cin.qStatus[0][0]))
+            return false;
+        readQuadInfo(data);
+        setupQuad(0, 0);
+        if (video.numQuads < 0) video.numQuads = 0;
+        return true;
+    }
+    case ROQ_CODEBOOK:
+        return decodeCodeBook(data, size, flags);
+    case ROQ_QUAD_VQ: {
+        if (video.numQuads < 0) return false;
+        unsigned page = video.numQuads & 1;
+        video.normalBuffer0 = video.t[page];
+        RoQPrepMcomp((signed char)header[7], (signed char)header[6]);
+        if (!blitVQQuad32fs(cin.qStatus[page], data, data + size)) return false;
+        video.buf = cin.linbuf + page * video.screenDelta;
+        if (!video.numQuads) memcpy(cin.linbuf + video.screenDelta, cin.linbuf, video.screenDelta);
+        ++video.numQuads;
+        video.dirty = qtrue;
+        return true;
+    }
+    case ZA_SOUND_MONO:
+    case ZA_SOUND_STEREO: {
+        if (video.silent || (video.sidecar && S_MovieAudioActive())) return true;
+        const int channels = id == ZA_SOUND_MONO ? 1 : 2;
+        const unsigned frames = size / channels;
+        if (size % channels || frames > sizeof(cin.pcm) / sizeof(cin.pcm[0]) / 2) return false;
+        decodeAudio(data, frames, channels, flags);
+        return true;
+    }
+    case ROQ_QUAD_HANG:
+    case ROQ_QUAD_JPEG:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void RoQInterrupt()
+{
+    cin_cache& video = cinTable[currentHandle];
+    if (video.RoQPlayed == video.ROQSize) {
+        if (video.holdAtEnd && video.buf) video.status = FMV_IDLE;
+        else if (video.looping && video.buf && FS_Seek(video.iFile, 0, FS_SEEK_SET) >= 0 && RoQHeader()) {
+            memset(video.decoder, 0, sizeof(*video.decoder));
+            video.buf = nullptr;
+            initRoQ();
+            if (video.sidecar) video.sidecar = S_SetupMovieAudio(video.fileName);
+            video.status = FMV_LOOPED;
+        } else video.status = FMV_EOF;
+        return;
+    }
+    byte header[8];
+    if (video.ROQSize - video.RoQPlayed < 8 || FS_Read(header, 8, video.iFile) != 8) {
+        video.status = FMV_EOF;
+        return;
+    }
+    const unsigned size = chunkSize(header);
+    if (size > sizeof(decoder().file) || size > video.ROQSize - video.RoQPlayed - 8 ||
+        FS_Read(decoder().file, size, video.iFile) != size ||
+        !decodeChunk(header, decoder().file, size)) {
+        video.status = FMV_EOF;
+        return;
+    }
+    video.RoQPlayed += size + 8;
+}
 
 static void RoQShutdown( void ) {
-	const char *s;
-
-	if (!cinTable[currentHandle].buf) {
-		return;
-	}
-
-	if ( cinTable[currentHandle].status == FMV_IDLE ) {
-		return;
-	}
-	Com_DPrintf("finished cinematic\n");
+    const char *s;
+    cin_cache& video = cinTable[currentHandle];
+    const bool system = video.alterGameState;
+    if (video.sidecar) S_StopMovieAudio();
+    S_StopMoviePCM(currentHandle);
+    delete video.decoder;
+    video.decoder = nullptr;
+    video.buf = nullptr;
+    Com_DPrintf("finished cinematic\n");
 	cinTable[currentHandle].status = FMV_IDLE;
 
 	if (cinTable[currentHandle].iFile) {
@@ -1285,10 +749,9 @@ static void RoQShutdown( void ) {
 		cinTable[currentHandle].iFile = 0;
 	}
 
-	S_StopMovieAudio();
 
 	if (cinTable[currentHandle].alterGameState) {
-		clc.state = oldClientState;
+		clc.state = video.previousState;
 		// we can't just do a vstr nextmap, because
 		// if we are aborting the intro cinematic with
 		// a devmap command, nextmap would be valid by
@@ -1304,7 +767,7 @@ static void RoQShutdown( void ) {
 	cinTable[currentHandle].fileName[0] = 0;
 	currentHandle = -1;
 
-	CL_FinishedCinematic();
+	if (system) CL_FinishedCinematic();
 }
 
 static void CL_FinishedCinematic()
@@ -1332,21 +795,9 @@ CIN_StopCinematic
 */
 e_status CIN_StopCinematic(int handle) {
 	
-	if (handle < 0 || handle>= MAX_VIDEO_HANDLES || cinTable[handle].status == FMV_EOF) return FMV_EOF;
-	currentHandle = handle;
-
-	Com_DPrintf("trFMV::stop(), closing %s\n", cinTable[currentHandle].fileName);
-
-	if (!cinTable[currentHandle].buf) {
-		return FMV_EOF;
-	}
-
-	if (cinTable[currentHandle].alterGameState) {
-		if ( clc.state != CA_CINEMATIC ) {
-			return cinTable[currentHandle].status;
-		}
-	}
-	cinTable[currentHandle].status = FMV_EOF;
+	if (handle < 0 || handle >= MAX_VIDEO_HANDLES || !cinTable[handle].decoder) return FMV_EOF;
+    currentHandle = handle;
+    cinTable[currentHandle].status = FMV_EOF;
 	RoQShutdown();
 
 	return FMV_EOF;
@@ -1363,92 +814,32 @@ Fetch and decompress the pending frame
 
 e_status CIN_RunCinematic (int handle)
 {
-	int deltaTime;
-	int frameTime;
-	int soundTime;
-	int newTime;
-	long tfps;
+    if (handle < 0 || handle >= MAX_VIDEO_HANDLES || !cinTable[handle].decoder) return FMV_EOF;
+    currentHandle = handle;
+    cin_cache& video = cinTable[handle];
+    if (video.playonwalls < -1 || (video.alterGameState && clc.state != CA_CINEMATIC)
+        || video.status == FMV_IDLE) return video.status;
 
-	if (handle < 0 || handle>= MAX_VIDEO_HANDLES || cinTable[handle].status == FMV_EOF) return FMV_EOF;
-
-	if (cin.currentHandle != handle) {
-		currentHandle = handle;
-		cin.currentHandle = currentHandle;
-		cinTable[currentHandle].status = FMV_EOF;
-		RoQReset();
-	}
-
-	if (cinTable[handle].playonwalls < -1)
-	{
-		return cinTable[handle].status;
-	}
-
-	currentHandle = handle;
-
-	if (cinTable[currentHandle].alterGameState) {
-		if ( clc.state != CA_CINEMATIC ) {
-			return cinTable[currentHandle].status;
-		}
-	}
-
-	if (cinTable[currentHandle].status == FMV_IDLE) {
-		return cinTable[currentHandle].status;
-	}
-
-	frameTime = Com_Milliseconds();
-	deltaTime = frameTime - cinTable[currentHandle].realTime;
-	if (deltaTime > 100) {
-		deltaTime = 100;
-	}
-
-	newTime = cinTable[currentHandle].currTime + deltaTime;
-	if (cl_movieaudio->integer) {
-		soundTime = S_CurrentMoviePosition();
-		if (soundTime > cinTable[currentHandle].currTime || soundTime > cinTable[currentHandle].soundTime) {
-			cinTable[currentHandle].currTime = newTime + (deltaTime * (soundTime - newTime)) / 100;
-		}
-		else {
-			cinTable[currentHandle].currTime = newTime;
-		}
-
-        cinTable[currentHandle].soundTime = soundTime;
-	} else {
-		//
-		// Fixed in OPM
-		//
-		cinTable[currentHandle].currTime = newTime;
-	}
-
-	cinTable[currentHandle].realTime = frameTime;
-
-	tfps = (cinTable[currentHandle].currTime * 3) / 100;
-
-	while(  (tfps != cinTable[currentHandle].numQuads)
-		&& (cinTable[currentHandle].status == FMV_PLAY) ) 
-	{
-		RoQInterrupt();
-
-		cinTable[currentHandle].realTime = Com_Milliseconds();
-		if (cinTable[currentHandle].realTime > frameTime + 66) {
-			break;
-		}
-	}
-
-	cinTable[currentHandle].lastTime = frameTime;
-
-	if (cinTable[currentHandle].status == FMV_LOOPED) {
-		cinTable[currentHandle].status = FMV_PLAY;
-	}
-
-	if (cinTable[currentHandle].status == FMV_EOF) {
-	  if (cinTable[currentHandle].looping) {
-		RoQReset();
-	  } else {
-		RoQShutdown();
-	  }
-	}
-
-	return cinTable[currentHandle].status;
+    int now = Com_Milliseconds();
+    long delta = std::clamp<long>((int)((unsigned)now - (unsigned)video.realTime), 0, 100);
+    video.realTime = now;
+    int64_t next = video.currTime + delta;
+    if (video.sidecar) {
+        long pos = S_CurrentMoviePosition();
+        if (pos > video.currTime)
+            next += delta * (pos - next) / 100;
+    }
+    video.currTime = std::clamp(next, video.currTime, video.currTime + 100);
+    int64_t target = 1 + (int64_t)video.currTime * video.roqFPS / 1000;
+    // Bound both work and wall time when several handles resume after a stall.
+    for (int chunks = 0; chunks < 128 && video.numQuads < target && video.status == FMV_PLAY; ++chunks) {
+        RoQInterrupt();
+        if ((unsigned)Com_Milliseconds() - (unsigned)now >= 16) break;
+    }
+    if (video.status == FMV_LOOPED) video.status = FMV_PLAY;
+    e_status status = video.status;
+    if (status == FMV_EOF) RoQShutdown();
+    return status;
 }
 
 /*
@@ -1457,7 +848,6 @@ CIN_PlayCinematic
 ==================
 */
 int CIN_PlayCinematic( const char *arg, int x, int y, int w, int h, int systemBits ) {
-	unsigned short RoQID;
 	char	name[MAX_OSPATH];
 	int		i;
 
@@ -1477,10 +867,9 @@ int CIN_PlayCinematic( const char *arg, int x, int y, int w, int h, int systemBi
 
 	Com_DPrintf("CIN_PlayCinematic( %s )\n", arg);
 
-	Com_Memset(&cin, 0, sizeof(cinematics_t) );
 	currentHandle = CIN_HandleForVideo();
 
-	cin.currentHandle = currentHandle;
+	cinTable[currentHandle] = {};
 
 	Q_strncpyz(cinTable[currentHandle].fileName, name, sizeof(cinTable[currentHandle].fileName));
 
@@ -1488,8 +877,9 @@ int CIN_PlayCinematic( const char *arg, int x, int y, int w, int h, int systemBi
 	cinTable[currentHandle].ROQSize = FS_FOpenFileRead (cinTable[currentHandle].fileName, &cinTable[currentHandle].iFile, qtrue, qtrue);
 
 	if (cinTable[currentHandle].ROQSize<=0) {
+		if (cinTable[currentHandle].iFile) FS_FCloseFile(cinTable[currentHandle].iFile);
+		cinTable[currentHandle] = {};
 		Com_DPrintf("play(%s), ROQSize<=0\n", arg);
-		cinTable[currentHandle].fileName[0] = 0;
 		return -1;
 	}
 
@@ -1511,15 +901,10 @@ int CIN_PlayCinematic( const char *arg, int x, int y, int w, int h, int systemBi
 		cinTable[currentHandle].playonwalls = cl_inGameVideo->integer;
 	}
 
-	initRoQ();
-					
-	FS_Read (cin.file, 16, cinTable[currentHandle].iFile);
-
-	RoQID = (unsigned short)(cin.file[0]) + (unsigned short)(cin.file[1])*256;
-	if (RoQID == 0x1084)
-	{
-		RoQ_init();
-//		FS_Read (cin.file, cinTable[currentHandle].RoQFrameSize+8, cinTable[currentHandle].iFile);
+	cinTable[currentHandle].previousState = clc.state;
+    if (RoQHeader()) {
+        cinTable[currentHandle].decoder = new cinematics_t{};
+        initRoQ();
 
 		cinTable[currentHandle].status = FMV_PLAY;
 		Com_DPrintf("trFMV::play(), playing %s\n", arg);
@@ -1532,8 +917,10 @@ int CIN_PlayCinematic( const char *arg, int x, int y, int w, int h, int systemBi
 	}
 	Com_DPrintf("trFMV::play(), invalid RoQ ID\n");
 
-	RoQShutdown();
-	return -1;
+	FS_FCloseFile(cinTable[currentHandle].iFile);
+    cinTable[currentHandle] = {};
+    currentHandle = -1;
+    return -1;
 }
 
 void CIN_SetExtents (int handle, int x, int y, int w, int h) {
@@ -1558,20 +945,9 @@ Resample cinematic to 256x256 and store in buf2
 ==================
 */
 void CIN_ResampleCinematic(int handle, int *buf2) {
-	int ix, iy, *buf3, xm, ym, ll;
-	byte	*buf;
-
-	buf = cinTable[handle].buf;
-
-	xm = cinTable[handle].CIN_WIDTH/256;
-	ym = cinTable[handle].CIN_HEIGHT/256;
-	ll = 8;
-	if (cinTable[handle].CIN_WIDTH==512) {
-		ll = 9;
-	}
-
-	buf3 = (int*)buf;
-	if (xm==2 && ym==2) {
+	int ix, iy;
+    int *buf3 = (int *)cinTable[handle].buf;
+    if (cinTable[handle].CIN_WIDTH == 512 && cinTable[handle].CIN_HEIGHT == 512) {
 		byte *bc2, *bc3;
 		int	ic, iiy;
 
@@ -1586,7 +962,7 @@ void CIN_ResampleCinematic(int handle, int *buf2) {
 				}
 			}
 		}
-	} else if (xm==2 && ym==1) {
+	} else if (cinTable[handle].CIN_WIDTH == 512 && cinTable[handle].CIN_HEIGHT == 256) {
 		byte *bc2, *bc3;
 		int	ic, iiy;
 
@@ -1604,7 +980,7 @@ void CIN_ResampleCinematic(int handle, int *buf2) {
 	} else {
 		for (iy = 0; iy<256; iy++) {
 			for (ix = 0; ix<256; ix++) {
-					buf2[(iy<<8)+ix] = buf3[((iy*ym)<<ll) + (ix*xm)];
+					buf2[(iy<<8)+ix] = buf3[(iy * cinTable[handle].CIN_HEIGHT / 256) * cinTable[handle].CIN_WIDTH + ix * cinTable[handle].CIN_WIDTH / 256];
 			}
 		}
 	}
@@ -1649,71 +1025,20 @@ void CIN_DrawCinematic (int handle) {
 	cinTable[handle].dirty = qfalse;
 }
 
-static unsigned short CL_PlayRoQ(const char* name, const char* arg, const char* s) {
-	unsigned short RoQID;
-
-	Com_Memset(&cin, 0, sizeof(cinematics_t) );
-	currentHandle = CIN_HandleForVideo();
-
-	cin.currentHandle = currentHandle;
-
-	Q_strncpyz(cinTable[currentHandle].fileName, name, sizeof(cinTable[currentHandle].fileName));
-
-	cinTable[currentHandle].ROQSize = 0;
-	cinTable[currentHandle].ROQSize = FS_FOpenFileRead (cinTable[currentHandle].fileName, &cinTable[currentHandle].iFile, qtrue, qtrue);
-
-	if (cinTable[currentHandle].ROQSize<=0) {
-		Com_DPrintf("Can not find RoQ cinematic '%s'\n", name);
-		CL_FinishedCinematic();
-		return -1;
-	}
-
-	if ((s && s[0] == '1') || Q_stricmp(arg,"demoend.roq")==0 || Q_stricmp(arg,"end.roq")==0) {
-		cinTable[currentHandle].holdAtEnd = qtrue;
+static void CL_PlayRoQ(const char* name, const char* arg, const char* option)
+{
+    int flags = CIN_system;
+    if ((option && *option == '1') || !Q_stricmp(arg, "demoend.roq") || !Q_stricmp(arg, "end.roq"))
+        flags |= CIN_hold;
+    const int handle = CIN_PlayCinematic(name, 0, 0, 640, 480, flags);
+    if (handle < 0) {
+        CL_FinishedCinematic();
+        return;
     }
-
-    CIN_SetExtents(currentHandle, 0, 0, 640, 480);
-    cinTable[currentHandle].alterGameState = qtrue;
-
-    initRoQ();
-
-	FS_Read (cin.file, 16, cinTable[currentHandle].iFile);
-
-	RoQID = (unsigned short)(cin.file[0]) + (unsigned short)(cin.file[1])*256;
-	if (RoQID == 0x1084)
-	{
-		RoQ_init();
-//		FS_Read (cin.file, cinTable[currentHandle].RoQFrameSize+8, cinTable[currentHandle].iFile);
-
-		cinTable[currentHandle].status = FMV_PLAY;
-        Com_DPrintf("trFMV::play(), playing %s\n", arg);
-
-        if (cl_movieaudio->integer) {
-			audioStartTime = Com_Milliseconds();
-            S_SetupMovieAudio(name);
-        }
-
-		oldClientState = clc.state;
-        clc.state = CA_CINEMATIC;
-
-		if (cls.glconfig.maxTextureSize <= 256 || s && *s == '2') {
-			//cinTable[currentHandle].interlaced = qtrue;
-		}
-
-		CL_handle = currentHandle;
-
-		do {
-			SCR_RunCinematic();
-		} while (!cinTable[currentHandle].buf && cinTable[currentHandle].status == FMV_PLAY);
-
-		UI_CloseConsole();
-
-		return currentHandle;
-	}
-	Com_DPrintf("trFMV::play(), invalid RoQ ID\n");
-
-	RoQShutdown();
-	return -1;
+    CL_handle = handle;
+    if (cl_movieaudio->integer) cinTable[handle].sidecar = S_SetupMovieAudio(name);
+    SCR_RunCinematic();
+    UI_CloseConsole();
 }
 
 void CL_PlayCinematic_f(void) {

@@ -56,6 +56,11 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // std::move
 #include <utility>
 #include <algorithm>
+#include <climits>
+#include <cmath>
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_sim.h"
+#endif
 
 DataNode                          *Event::DataNodeList = NULL;
 con_map<Event *, EventDef>         Event::eventDefList;
@@ -412,6 +417,18 @@ int HashCode<command_t>(const command_t& key)
     return hash;
 }
 
+// Insert after existing events at the same deadline. Scanning from the tail
+// also makes restoring an already ordered save linear.
+static void InsertByDeadline(EventQueueNode *event)
+{
+    EventQueueNode *prev = Event::EventQueue.prev;
+    while (prev != &Event::EventQueue && prev->inttime > event->inttime) {
+        prev = prev->prev;
+    }
+    EventQueueNode *before = prev->next;
+    LL_Add(before, event, next, prev);
+}
+
 #if defined(ARCHIVE_SUPPORTED)
 
 void ArchiveListenerPtr(Archiver& arc, SafePtr<Listener> *obj)
@@ -440,6 +457,7 @@ Archive
 void Event::Archive(Archiver& arc)
 {
     if (arc.Loading()) {
+        Clear();
         fromScript = false;
     }
 
@@ -450,6 +468,7 @@ void Event::Archive(Archiver& arc)
 
     if (arc.Loading()) {
         data = new ScriptVariable[dataSize + 1];
+        maxDataSize = dataSize;
     }
 
     for (int i = dataSize; i > 0; i--) {
@@ -514,6 +533,18 @@ void L_UnarchiveEvents(Archiver& arc)
     L_ClearEventList();
 
     arc.ArchiveInteger(&numEvents);
+    if (!arc.NoErrors()) {
+        return;
+    }
+    // Event number and argument count, then deadline, flags and source object index.
+    size_t minEventBytes = 2 * sizeof(unsigned short) + 3 * sizeof(int);
+#ifdef ARCHIVE_USE_TYPES
+    minEventBytes += 5 * sizeof(int);
+#endif
+    if (numEvents < 0 || (size_t)numEvents > arc.RemainingReadBytes() / minEventBytes) {
+        arc.FileError("Invalid archive event count %d", numEvents);
+        return;
+    }
     for (i = 0; i < numEvents; i++) {
         node        = new EventQueueNode();
         node->event = new Event();
@@ -523,7 +554,12 @@ void L_UnarchiveEvents(Archiver& arc)
         arc.ArchiveInteger(&node->flags);
         arc.ArchiveSafePointer(&node->m_sourceobject);
 
-        LL_Add(&Event::EventQueue, node, next, prev);
+        if (!arc.NoErrors()) {
+            delete node->event;
+            delete node;
+            break;
+        }
+        InsertByDeadline(node);
     }
 }
 #endif
@@ -2245,6 +2281,7 @@ Event::Event(const Event& ev)
         }
     } else {
         data = NULL;
+        maxDataSize = 0;
     }
 
 #ifdef _DEBUG
@@ -2276,13 +2313,36 @@ Event::Event(const Event& ev, int numArgs)
 #endif
 }
 
+#ifdef USE_RUST_CORE
+static bool UsesInlineArgs(const Event& ev)
+{
+    if (!ev.fromScript || !ev.data) return false;
+    auto *command = dynamic_cast<const MohaaScriptInlineArgs *>(&ev);
+    return command && command->inlineStorage == ev.data;
+}
+
+static ScriptVariable *TakeEventArgs(Event& ev)
+{
+    if (!UsesInlineArgs(ev)) return ev.data;
+    if (!ev.dataSize) return nullptr;
+    auto *owned = new ScriptVariable[ev.maxDataSize];
+    for (int i = 0; i < ev.dataSize; ++i) owned[i] = std::move(ev.data[i]);
+    return owned;
+}
+#endif
+
 Event::Event(Event&& ev)
 {
     fromScript  = ev.fromScript;
     eventnum    = ev.eventnum;
     dataSize    = ev.dataSize;
     maxDataSize = ev.maxDataSize;
+#ifdef USE_RUST_CORE
+    data        = TakeEventArgs(ev);
+    if (!data) maxDataSize = 0;
+#else
     data        = ev.data;
+#endif
 
 #ifdef _DEBUG
     name = ev.name;
@@ -2411,13 +2471,14 @@ Event& Event::operator=(const Event& ev)
     maxDataSize = ev.maxDataSize;
 
     if (dataSize) {
-        data = new ScriptVariable[dataSize];
+        data = new ScriptVariable[maxDataSize];
 
         for (int i = 0; i < dataSize; i++) {
             data[i] = ev.data[i];
         }
     } else {
         data = NULL;
+        maxDataSize = 0;
     }
 
 #ifdef _DEBUG
@@ -2434,7 +2495,12 @@ Event& Event::operator=(Event&& ev)
     eventnum    = ev.eventnum;
     dataSize    = ev.dataSize;
     maxDataSize = ev.maxDataSize;
+#ifdef USE_RUST_CORE
+    data        = TakeEventArgs(ev);
+    if (!data) maxDataSize = 0;
+#else
     data        = ev.data;
+#endif
 
 #ifdef _DEBUG
     name = ev.name;
@@ -2631,7 +2697,14 @@ Clear
 void Event::Clear(void)
 {
     if (data) {
-        delete[] data;
+#ifdef USE_RUST_CORE
+        if (UsesInlineArgs(*this)) {
+            for (int i = 0; i < dataSize; ++i) data[i].Clear();
+        } else
+#endif
+        {
+            delete[] data;
+        }
 
         data        = NULL;
         dataSize    = 0;
@@ -2802,6 +2875,9 @@ ScriptVariable& Event::GetValue(void)
             dataSize    = 1;
             maxDataSize = 1;
         }
+#ifdef USE_RUST_CORE
+        if (!dataSize && UsesInlineArgs(*this)) dataSize = 1;
+#endif
         return data[0];
     }
 
@@ -3260,8 +3336,14 @@ EventQueueNode *Listener::PostEventInternal(Event *ev, float delay, int flags)
     i       = Event::EventQueue.next;
     inttime = EVENT_msec + (delay * 1000.0f + 0.5f);
 
-    while (i != &Event::EventQueue && inttime > i->inttime) {
-        i = i->next;
+#ifdef USE_RUST_CORE
+    if (i != &Event::EventQueue && MOHAA_SIM_AVAILABLE()
+        && mohaa_sim_listener_after_tail(inttime, Event::EventQueue.prev->inttime)) {
+        i = &Event::EventQueue;
+    } else
+#endif
+    {
+        while (i != &Event::EventQueue && inttime > i->inttime) i = i->next;
     }
 
     node->inttime = inttime;
@@ -3300,6 +3382,15 @@ void Listener::PostEvent(const Event& ev, float delay, int flags)
     PostEventInternal(e, delay, flags);
 }
 
+static int PostponedDeadline(int deadline, double delay)
+{
+    const double result = deadline + delay;
+    if (std::isnan(result)) return deadline;
+    if (result <= INT_MIN) return INT_MIN;
+    if (result >= INT_MAX) return INT_MAX;
+    return static_cast<int>(result);
+}
+
 /*
 =======================
 PostponeAllEvents
@@ -3307,28 +3398,32 @@ PostponeAllEvents
 */
 qboolean Listener::PostponeAllEvents(float time)
 {
-    EventQueueNode *event;
-    EventQueueNode *node;
-
-    event = Event::EventQueue.next;
-    while (event != &Event::EventQueue) {
+    EventQueueNode postponed;
+    const double delay = std::round(static_cast<double>(time) * 1000.0);
+    for (EventQueueNode *event = Event::EventQueue.next, *next; event != &Event::EventQueue; event = next) {
+        next = event->next;
         if (event->GetSourceObject() == this) {
-            event->inttime += time * 1000.0f + 0.5f;
-
-            node = event->next;
-            while ((node != &Event::EventQueue) && (event->inttime >= node->inttime)) {
-                node = node->next;
-            }
-
             LL_Remove(event, next, prev);
-            LL_Add(node, event, next, prev);
-
-            return true;
+            event->inttime = PostponedDeadline(event->inttime, delay);
+            LL_Add(&postponed, event, next, prev);
         }
-        event = event->next;
     }
 
-    return false;
+    if (postponed.next == &postponed) {
+        return false;
+    }
+
+    // Both lists remain sorted because every postponed deadline moved equally.
+    EventQueueNode *before = Event::EventQueue.next;
+    while (postponed.next != &postponed) {
+        EventQueueNode *event = postponed.next;
+        while (before != &Event::EventQueue && before->inttime <= event->inttime) {
+            before = before->next;
+        }
+        LL_Remove(event, next, prev);
+        LL_Add(before, event, next, prev);
+    }
+    return true;
 }
 
 /*
@@ -3339,7 +3434,6 @@ PostponeEvent
 qboolean Listener::PostponeEvent(Event& ev, float time)
 {
     EventQueueNode *event;
-    EventQueueNode *node;
     int             eventnum;
 
     eventnum = ev.eventnum;
@@ -3347,15 +3441,9 @@ qboolean Listener::PostponeEvent(Event& ev, float time)
     event = Event::EventQueue.next;
     while (event != &Event::EventQueue) {
         if ((event->GetSourceObject() == this) && (event->event->eventnum == eventnum)) {
-            event->inttime += time * 1000.0f + 0.5f;
-
-            node = event->next;
-            while ((node != &Event::EventQueue) && (event->inttime >= node->inttime)) {
-                node = node->next;
-            }
-
             LL_Remove(event, next, prev);
-            LL_Add(node, event, next, prev);
+            event->inttime = PostponedDeadline(event->inttime, std::round(static_cast<double>(time) * 1000.0));
+            InsertByDeadline(event);
 
             return true;
         }
@@ -3416,6 +3504,20 @@ bool Listener::ProcessEvent(const Event& ev)
     }
 }
 
+// Apple arm64 ThinLTO can merge this variadic print with a fixed-arity
+// response call, passing the response's Event pointer on the stack.
+#if defined(__APPLE__) && defined(__aarch64__)
+__attribute__((noinline))
+#endif
+static void PrintInvalidEvent(const Event& ev, const ClassDef& c)
+{
+#ifdef _DEBUG
+    EVENT_DPrintf("^~^~^ Failed execution of event '%s' for class '%s'\n", ev.name, c.classname);
+#else
+    EVENT_DPrintf("^~^~^ Failed execution of event for class '%s'\n", c.classname);
+#endif
+}
+
 /*
 =======================
 ProcessEventReturn
@@ -3429,11 +3531,7 @@ ScriptVariable& Listener::ProcessEventReturn(Event *ev)
     static ScriptVariable m_Return;
 
     if (!ev->eventnum) {
-#ifdef _DEBUG
-        EVENT_DPrintf("^~^~^ Failed execution of event '%s' for class '%s'\n", ev->name, c->classname);
-#else
-        EVENT_DPrintf("^~^~^ Failed execution of event for class '%s'\n", c->classname);
-#endif
+        PrintInvalidEvent(*ev, *c);
 
         delete ev;
         return m_Return;
@@ -3491,11 +3589,7 @@ bool Listener::ProcessScriptEvent(Event& ev)
     Response            response  = NULL;
 
     if (!ev.eventnum) {
-#ifdef _DEBUG
-        EVENT_DPrintf("^~^~^ Failed execution of event '%s' for class '%s'\n", ev.name, c->classname);
-#else
-        EVENT_DPrintf("^~^~^ Failed execution of event for class '%s'\n", c->classname);
-#endif
+        PrintInvalidEvent(ev, *c);
 
         return false;
     }

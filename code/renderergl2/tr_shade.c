@@ -1227,6 +1227,9 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
 					shaderAttribs |= GENERICDEF_USE_TCGEN_AND_TCMOD;
 				}
 
+				if (pStage->multitextureEnv && (pStage->stateBits & GLS_ATEST_BITS))
+					shaderAttribs |= GENERICDEF_USE_NEXTBUNDLE;
+
 				sp = &tr.genericShader[shaderAttribs];
 			}
 		}
@@ -1294,22 +1297,34 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
 		}
 
 		GL_State( pStage->stateBits );
-		if ((pStage->stateBits & GLS_ATEST_BITS) == GLS_ATEST_GT_0)
+		int atest = pStage->stateBits & GLS_ATEST_BITS;
+		int alphaTest = 0;
+		float threshold = 0.5f;
+		switch (atest)
 		{
-			GLSL_SetUniformInt(sp, UNIFORM_ALPHATEST, 1);
+		case GLS_ATEST_GT_0:
+			alphaTest = 1;
+			break;
+		case GLS_ATEST_LT_80:
+			alphaTest = 2;
+			break;
+		case GLS_ATEST_GE_80:
+			alphaTest = 3;
+			break;
+		case GLS_ATEST_LT_FOLIAGE1:
+		case GLS_ATEST_GE_FOLIAGE1:
+			alphaTest = atest == GLS_ATEST_LT_FOLIAGE1 ? 2 : 3;
+			threshold = Com_Clamp(0, 1, r_alpha_foliage1->value);
+			break;
+		case GLS_ATEST_LT_FOLIAGE2:
+		case GLS_ATEST_GE_FOLIAGE2:
+			alphaTest = atest == GLS_ATEST_LT_FOLIAGE2 ? 2 : 3;
+			threshold = Com_Clamp(0, 1, r_alpha_foliage2->value);
+			break;
 		}
-		else if ((pStage->stateBits & GLS_ATEST_BITS) == GLS_ATEST_LT_80)
-		{
-			GLSL_SetUniformInt(sp, UNIFORM_ALPHATEST, 2);
-		}
-		else if ((pStage->stateBits & GLS_ATEST_BITS) == GLS_ATEST_GE_80)
-		{
-			GLSL_SetUniformInt(sp, UNIFORM_ALPHATEST, 3);
-		}
-		else
-		{
-			GLSL_SetUniformInt(sp, UNIFORM_ALPHATEST, 0);
-		}
+		GLSL_SetUniformInt(sp, UNIFORM_ALPHATEST, alphaTest);
+		if (alphaTest >= 2)
+			GLSL_SetUniformFloat(sp, UNIFORM_ALPHATHRESHOLD, threshold);
 
 
 		{
@@ -1397,6 +1412,19 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
 			}
 		}
 
+		if (pStage->multitextureEnv) {
+			textureBundle_t *bundle = &pStage->bundle[TB_LIGHTMAP];
+			ComputeTexMods(pStage, TB_LIGHTMAP, texMatrix);
+			for (int row = 0; row < ARRAY_LEN(texMatrix); row++)
+				GLSL_SetUniformVec4(sp, UNIFORM_BUNDLETEXMATRIX0 + row, texMatrix[row]);
+			GLSL_SetUniformInt(sp, UNIFORM_TCGEN1, bundle->tcGen);
+			if (bundle->tcGen == TCGEN_VECTOR) {
+				GLSL_SetUniformVec3(sp, UNIFORM_TCGEN1VECTOR0, bundle->tcGenVectors[0]);
+				GLSL_SetUniformVec3(sp, UNIFORM_TCGEN1VECTOR1, bundle->tcGenVectors[1]);
+			}
+			GLSL_SetUniformInt(sp, UNIFORM_BUNDLEADD, pStage->multitextureEnv == GL_ADD);
+		}
+
 		GLSL_SetUniformMat4(sp, UNIFORM_MODELMATRIX, backEnd.ori.transformMatrix);
 
 		GLSL_SetUniformVec4(sp, UNIFORM_NORMALSCALE, pStage->normalScale);
@@ -1426,6 +1454,8 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
 				GL_BindToTMU( tr.whiteImage, TB_COLORMAP );
 			else if ( pStage->bundle[TB_COLORMAP].image[0] != 0 )
 				R_BindAnimatedImageToTMU( &pStage->bundle[TB_COLORMAP], TB_COLORMAP );
+			if (pStage->multitextureEnv && (pStage->stateBits & GLS_ATEST_BITS))
+				R_BindAnimatedImageToTMU(&pStage->bundle[1], 1);
 		}
 		else if ( pStage->glslShaderGroup == tr.lightallShader )
 		{

@@ -129,21 +129,13 @@ SV_ReplacePendingServerCommands
 int SV_ReplacePendingServerCommands( client_t *client, const char *cmd ) {
 	int i, index, csnum1, csnum2;
 
+	if (sscanf(cmd, "cs %i", &csnum1) != 1)
+		return qfalse;
 	for ( i = client->reliableSent+1; i <= client->reliableSequence; i++ ) {
-		index = i & ( MAX_RELIABLE_COMMANDS - 1 );
-		//
-		if ( !Q_strncmp(cmd, client->reliableCommands[ index ], strlen("cs")) ) {
-			sscanf(cmd, "cs %i", &csnum1);
-			sscanf(client->reliableCommands[ index ], "cs %i", &csnum2);
-			if ( csnum1 == csnum2 ) {
-				Q_strncpyz( client->reliableCommands[ index ], cmd, sizeof( client->reliableCommands[ index ] ) );
-				/*
-				if ( client->netchan.remoteAddress.type != NA_BOT ) {
-					Com_Printf( "WARNING: client %i removed double pending config string %i: %s\n", client-svs.clients, csnum1, cmd );
-				}
-				*/
-				return qtrue;
-			}
+		index = SV_RELIABLE_SLOT(i);
+		if (sscanf(client->reliableCommands[index], "cs %i", &csnum2) == 1 && csnum1 == csnum2) {
+			Q_strncpyz(client->reliableCommands[index], cmd, sizeof(client->reliableCommands[index]));
+			return qtrue;
 		}
 	}
 	return qfalse;
@@ -185,12 +177,9 @@ void SV_AddServerCommand( client_t *client, const char *cmd ) {
 	if( client->state < CS_PRIMED )
 		return;
 
-	client->reliableSequence++;
 	// if we would be losing an old command that hasn't been acknowledged,
 	// we must drop the connection
-	// we check == instead of >= so a broadcast print added by SV_DropClient()
-	// doesn't cause a recursive drop client
-	if ( client->reliableSequence - client->reliableAcknowledge == MAX_RELIABLE_COMMANDS + 1 ) {
+	if ( client->reliableSequence - client->reliableAcknowledge >= MAX_RELIABLE_COMMANDS ) {
 		if ( client->gamestateMessageNum == -1 )  {
 			// invalid game state message 
 			// this can occur in SV_DropClient() to avoid calling it more than once
@@ -199,13 +188,14 @@ void SV_AddServerCommand( client_t *client, const char *cmd ) {
 
 		Com_Printf( "===== pending server commands =====\n" );
 		for ( i = client->reliableAcknowledge + 1 ; i <= client->reliableSequence ; i++ ) {
-			Com_Printf( "cmd %5d: %s\n", i, client->reliableCommands[ i & (MAX_RELIABLE_COMMANDS-1) ] );
+			Com_Printf( "cmd %5d: %s\n", i, client->reliableCommands[ SV_RELIABLE_SLOT(i) ] );
 		}
 		Com_Printf( "cmd %5d: %s\n", i, cmd );
 		SV_DropClient( client, "Server command overflow" );
 		return;
 	}
-	index = client->reliableSequence & ( MAX_RELIABLE_COMMANDS - 1 );
+	client->reliableSequence++;
+	index = SV_RELIABLE_SLOT(client->reliableSequence);
 	Q_strncpyz( client->reliableCommands[ index ], cmd, sizeof( client->reliableCommands[ index ] ) );
 }
 
@@ -751,18 +741,28 @@ connectionless packets.
 void SV_ConnectionlessPacket( netadr_t from, msg_t *msg ) {
 	char	*s;
 	char	*c;
+	qboolean decodedConnect = qfalse;
 
 	if (sv_netprofile->integer) {
 		NetProfileAddPacket(&svs.netprofile.upstream, msg->cursize, NETPROF_PACKET_MESSAGE);
 	}
 
+	if (msg->cursize < 5)
+		return;
 	MSG_BeginReadingOOB( msg );
 	MSG_ReadLong( msg );		// skip the -1 marker
 
 	MSG_ReadByte( msg );		// skip the direction byte
 
-	if (!Q_strncmp("connect", (char *) &msg->data[5], 7)) {
+	if (msg->cursize >= 12 && !memcmp("connect", msg->data + 5, 7)) {
+		if (msg->cursize < 13 || msg->data[12] != ' ')
+			return;
+		// The loopback queue reuses its msg_t between packets.
+		msg->overflowed = qfalse;
 		Huff_Decompress(msg, 13);
+		if (msg->overflowed || msg->cursize == 13)
+			return;
+		decodedConnect = qtrue;
 	}
 
 	s = MSG_ReadStringLine( msg );
@@ -778,6 +778,8 @@ void SV_ConnectionlessPacket( netadr_t from, msg_t *msg ) {
 	} else if (!Q_stricmp(c, "getchallenge")) {
 		SV_GetChallenge(from);
 	} else if (!Q_stricmp(c, "connect")) {
+		if (!decodedConnect)
+			return;
 		SV_DirectConnect( from );
 	} else if (!Q_stricmp(c, "authorizeThis")) {
 		SV_GamespyAuthorize( from, Cmd_Argv(1) );
@@ -806,10 +808,13 @@ void SV_PacketEvent( netadr_t from, msg_t *msg ) {
 	int			qport;
 
 	// check for connectionless packet (0xffffffff) first
-	if ( msg->cursize >= 4 && *(int *)msg->data == -1) {
+	if ( msg->cursize >= 4 && !memcmp(msg->data, "\xff\xff\xff\xff", 4)) {
 		SV_ConnectionlessPacket( from, msg );
 		return;
 	}
+
+	if (msg->cursize < 6)
+		return;
 
 	// read the qport out of the message so we can fix up
 	// stupid address translating routers
@@ -831,16 +836,12 @@ void SV_PacketEvent( netadr_t from, msg_t *msg ) {
 			continue;
 		}
 
-		// the IP port can't be used to differentiate them, because
-		// some address translating routers periodically change UDP
-		// port assignments
-		if (cl->netchan.remoteAddress.port != from.port) {
-			Com_Printf( "SV_PacketEvent: fixing up a translated port\n" );
-			cl->netchan.remoteAddress.port = from.port;
-		}
-
-		// make sure it is a valid, in sequence packet
+		// Only accept a translated source port after channel validation.
 		if (SV_Netchan_Process(cl, msg)) {
+			if (cl->netchan.remoteAddress.port != from.port) {
+				Com_Printf("SV_PacketEvent: fixing up a translated port\n");
+				cl->netchan.remoteAddress.port = from.port;
+			}
 			// zombie clients still need to do the Netchan_Process
 			// to make sure they don't need to retransmit the final
 			// reliable message, but they don't do any other processing
@@ -1308,7 +1309,9 @@ int SV_RateMsec(client_t *client)
 	else
 		messageSize += UDPIP_HEADER_SIZE;
 		
-	rateMsec = messageSize * 1000 / ((int) (rate * com_timescale->value));
+	double scaledRate = rate * (double)com_timescale->value;
+	rate = !(scaledRate >= 1) ? 1 : scaledRate >= INT_MAX ? INT_MAX : (int)scaledRate;
+	rateMsec = messageSize * 1000 / rate;
 	rate = Sys_Milliseconds() - client->netchan.lastSentTime;
 	
 	if(rate > rateMsec)

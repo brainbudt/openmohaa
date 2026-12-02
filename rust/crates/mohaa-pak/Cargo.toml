@@ -1,0 +1,11 @@
+[package]
+name = "mohaa-pak"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+crc32fast = "1"
+memmap2 = "0.9"
+hashbrown = "0.15"

@@ -76,6 +76,7 @@ template<class Type>
 struct Condition {
     const char *name;
     qboolean (Type::*func)(Conditional& condition);
+    int buttonMask = 0;
 };
 
 class Conditional : public Class
@@ -102,6 +103,7 @@ public:
     int         numParms(void);
     void        clearCheck(void);
     void        clearPrevious(void);
+    void        buttonPressed(int pressedButtons);
 };
 
 inline void Conditional::addParm(str parm)
@@ -130,6 +132,15 @@ inline void Conditional::clearCheck(void)
 inline void Conditional::clearPrevious(void)
 {
     previous_result = 0;
+}
+
+inline void Conditional::buttonPressed(int pressedButtons)
+{
+    if (pressedButtons & condition.buttonMask) {
+        // A release and a new press can both arrive between two state evaluations.
+        result = false;
+        clearCheck();
+    }
 }
 
 inline const char *Conditional::getName(void)

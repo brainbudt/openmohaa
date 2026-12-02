@@ -21,6 +21,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
 #include "cm_local.h"
+#include <limits.h>
 #include "../client/client.h"
 
 byte         cmf_dummy_trans_data;
@@ -33,18 +34,20 @@ CM_LoadFTX
 */
 qboolean CM_LoadFTX(const char *name, byte **pic, int *width, int *height)
 {
-    int          length;
+    long         length;
     int          numPixels;
     fileHandle_t h;
     ftx_t        header;
 
     *pic   = NULL;
     length = FS_FOpenFileRead(name, &h, qtrue, qtrue);
-    if (length <= 0) {
+    if (!h) {
         return qtrue;
     }
-
-    FS_Read(&header, sizeof(ftx_t), h);
+    if (length < (long)sizeof(header) || FS_Read(&header, sizeof(header), h) != sizeof(header)) {
+        FS_FCloseFile(h);
+        return qfalse;
+    }
 
     header.has_alpha = LittleLong(header.has_alpha);
     header.height    = LittleLong(header.height);
@@ -55,6 +58,11 @@ qboolean CM_LoadFTX(const char *name, byte **pic, int *width, int *height)
         return qfalse;
     }
 
+    if (header.width <= 0 || header.height <= 0 || header.width > INT_MAX / 4 / header.height ||
+        header.width > (length - (long)sizeof(header)) / 4 / header.height) {
+        FS_FCloseFile(h);
+        return qfalse;
+    }
     // Load the FTX data
     numPixels = header.width * header.height;
     *height   = header.height;
@@ -93,6 +101,10 @@ qboolean CM_LoadTGA(const char *name, byte **pic, int *width, int *height)
         return qfalse;
     }
 
+    if (length < 18) {
+        FS_FreeFile(buffer);
+        return qfalse;
+    }
     buf_p = buffer;
 
     targa_header.id_length     = *buf_p++;
@@ -133,6 +145,10 @@ qboolean CM_LoadTGA(const char *name, byte **pic, int *width, int *height)
     }
     columns   = targa_header.width;
     rows      = targa_header.height;
+    if (columns <= 0 || rows <= 0 || columns > INT_MAX / 4 / rows) {
+        FS_FreeFile(buffer);
+        return qfalse;
+    }
     numPixels = columns * rows;
 
     if (width) {
@@ -286,6 +302,10 @@ qboolean CM_LoadFCM(const char *szName, cfencemask_t **pMask)
         return qfalse;
     }
 
+    if (length < (int)(sizeof(version) + sizeof(header))) {
+        FS_FCloseFile(h);
+        return qfalse;
+    }
     FS_Read(&version, sizeof(int), h);
 
     if (LittleLong(version) != FENCEMASK_VERSION) {
@@ -299,12 +319,11 @@ qboolean CM_LoadFCM(const char *szName, cfencemask_t **pMask)
     header.iWidth = LittleLong(header.iWidth);
     header.iHeight = LittleLong(header.iHeight);
     
-    iDataSize = header.iWidth * header.iHeight + 7;
-    if (iDataSize < 0) {
-        iDataSize = header.iWidth * header.iHeight + 14;
+    if (header.iWidth <= 0 || header.iHeight <= 0 || header.iWidth > (INT_MAX - 7) / header.iHeight) {
+        FS_FCloseFile(h);
+        return qfalse;
     }
-
-    iDataSize >>= 3;
+    iDataSize = (header.iWidth * header.iHeight + 7) >> 3;
 
     if (iDataSize != (length - sizeof(fcm_t) - sizeof(unsigned int))) {
         FS_FCloseFile(h);
@@ -368,8 +387,7 @@ void CM_SaveFCM(const char *szName, cfencemask_t **pMask)
         solid   = 'X';
         clear   = '.';
 
-        COM_StripExtension(szName, tempName, sizeof(tempName));
-        strcat(tempName, ".fcm");
+        Q_strcat(tempName, sizeof(tempName), ".txt");
         h = FS_FOpenFileWrite_HomeData(tempName);
         if (!h) {
             return;
@@ -407,6 +425,7 @@ cfencemask_t *CM_GenerateDummyFenceMask(const char *szName, qboolean bOpaque)
     cfencemask_t *pMask;
 
     pMask          = Hunk_Alloc(sizeof(cfencemask_t) + sizeof(byte), h_dontcare);
+    Q_strncpyz(pMask->name, szName, sizeof(pMask->name));
     pMask->iWidth  = 2;
     pMask->iHeight = 2;
     pMask->pData   = (byte *)((char *)pMask + sizeof(cfencemask_t));

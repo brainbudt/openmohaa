@@ -69,6 +69,12 @@ uniform float  u_VertexLerp;
 uniform mat4 u_BoneMatrix[MAX_GLSL_BONES];
 #endif
 
+#ifdef USE_NEXTBUNDLE
+uniform int u_TCGen1;
+uniform vec3 u_TCGen1Vector0, u_TCGen1Vector1;
+uniform vec4 u_BundleTexMatrix[8];
+varying vec2 var_BundleTex;
+#endif
 varying vec2   var_DiffuseTex;
 varying vec4   var_Color;
 
@@ -263,6 +269,10 @@ void main()
 	diffuseTexMatrix[6] = u_DiffuseTexMatrix6;
 	diffuseTexMatrix[7] = u_DiffuseTexMatrix7;
 	var_DiffuseTex = ModTexCoords(tex, position, diffuseTexMatrix);
+#ifdef USE_NEXTBUNDLE
+	vec2 second = GenTexCoords(u_TCGen1, position, normal, u_TCGen1Vector0, u_TCGen1Vector1);
+	var_BundleTex = ModTexCoords(second, position, u_BundleTexMatrix);
+#endif
 #else
     var_DiffuseTex = tex;
 #endif

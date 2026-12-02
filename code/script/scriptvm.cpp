@@ -35,6 +35,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../fgame/worldspawn.h"
 
 #include <utility>
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_sim.h"
+#endif
 
 #ifdef CGAME_DLL
 
@@ -56,24 +59,43 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 static const ScriptVM *currentScriptFile;
 static unsigned int    currentScriptLine;
 
+#ifdef USE_RUST_CORE
+class ScriptCommandEvent : public Event, public MohaaScriptInlineArgs
+{
+    static constexpr int InlineCount = 4;
+    ScriptVariable inlineArgs[InlineCount];
+
+public:
+    explicit ScriptCommandEvent(unsigned int eventNum, int count = 0)
+        : Event(eventNum)
+    {
+        inlineStorage = inlineArgs;
+        fromScript = true;
+        data = count <= InlineCount ? inlineArgs : new ScriptVariable[count];
+        maxDataSize = count <= InlineCount ? InlineCount : count;
+    }
+    ~ScriptCommandEvent() {
+        if (data == inlineArgs) data = nullptr;
+    }
+    ScriptCommandEvent(const ScriptCommandEvent&) = delete;
+};
+#else
 class ScriptCommandEvent : public Event
 {
 public:
-    ScriptCommandEvent(unsigned int eventNum);
-    ScriptCommandEvent(unsigned int eventNum, int numArgs);
+    ScriptCommandEvent(unsigned int eventNum, int numArgs = 0);
 };
 
-ScriptCommandEvent::ScriptCommandEvent(unsigned int eventNum)
+ScriptCommandEvent::ScriptCommandEvent(unsigned int eventNum, int numArgs)
     : Event(eventNum)
 {
     fromScript = true;
+    if (numArgs) {
+        data = new ScriptVariable[numArgs];
+        maxDataSize = numArgs;
+    }
 }
-
-ScriptCommandEvent::ScriptCommandEvent(unsigned int eventNum, int numArgs)
-    : Event(eventNum, numArgs)
-{
-    fromScript = true;
-}
+#endif
 
 ScriptVMStack::ScriptVMStack()
     : localStack(nullptr)
@@ -358,6 +380,11 @@ ScriptVM::~ScriptVM()
     fastEvent.data     = m_pOldData;
     fastEvent.dataSize = m_OldDataSize;
 
+    if (m_Stack) {
+        delete[] m_Stack->m_Array;
+        delete m_Stack;
+    }
+
     // clean-up the call stack
     while (callStack.NumObjects()) {
         LeaveFunction();
@@ -382,6 +409,11 @@ void ScriptVM::Archive(Archiver& arc)
     } else {
         arc.ArchiveInteger(&stack);
 
+        if (!arc.NoErrors()) return;
+        if (stack < 0 || static_cast<size_t>(stack) > arc.RemainingReadBytes() / (sizeof(int) + sizeof(byte))) {
+            arc.FileError("Invalid saved script stack size %d", stack);
+            return;
+        }
         if (stack) {
             m_Stack          = new ScriptStack;
             m_Stack->m_Array = new ScriptVariable[stack];
@@ -391,13 +423,19 @@ void ScriptVM::Archive(Archiver& arc)
         }
     }
 
-    for (int i = 1; i <= stack; i++) {
+    for (int i = 0; i < stack; i++) {
         m_Stack->m_Array[i].ArchiveInternal(arc);
     }
 
     m_ReturnValue.ArchiveInternal(arc);
     m_ScriptClass->ArchiveCodePos(arc, &m_PrevCodePos);
+    if (!arc.NoErrors()) return;
     m_ScriptClass->ArchiveCodePos(arc, &m_CodePos);
+    if (!arc.NoErrors()) return;
+    if (arc.Loading() && !m_CodePos) {
+        arc.FileError("Missing saved script instruction pointer");
+        return;
+    }
     arc.ArchiveByte(&state);
     arc.ArchiveByte(&m_ThreadState);
 
@@ -568,28 +606,28 @@ void ScriptVM::executeCommandInternal<true>(
 template<>
 void ScriptVM::executeCommand<false, false>(Listener *listener, op_parmNum_t iParamCount, op_evName_t eventnum)
 {
-    ScriptCommandEvent ev = iParamCount ? ScriptCommandEvent(eventnum, iParamCount) : ScriptCommandEvent(eventnum);
+    ScriptCommandEvent ev(eventnum, iParamCount);
     return executeCommandInternal<false>(ev, listener, m_VMStack.GetTopArray(1), iParamCount);
 }
 
 template<>
 void ScriptVM::executeCommand<true, false>(Listener *listener, op_parmNum_t iParamCount, op_evName_t eventnum)
 {
-    ScriptCommandEvent ev = iParamCount ? ScriptCommandEvent(eventnum, iParamCount) : ScriptCommandEvent(eventnum);
+    ScriptCommandEvent ev(eventnum, iParamCount);
     return executeCommandInternal<false>(ev, listener, m_VMStack.GetTopArray(1), iParamCount);
 }
 
 template<>
 void ScriptVM::executeCommand<false, true>(Listener *listener, op_parmNum_t iParamCount, op_evName_t eventnum)
 {
-    ScriptCommandEvent ev = iParamCount ? ScriptCommandEvent(eventnum, iParamCount) : ScriptCommandEvent(eventnum);
+    ScriptCommandEvent ev(eventnum, iParamCount);
     return executeCommandInternal<true>(ev, listener, m_VMStack.GetTopArray(), iParamCount);
 }
 
 template<>
 void ScriptVM::executeCommand<true, true>(Listener *listener, op_parmNum_t iParamCount, op_evName_t eventnum)
 {
-    ScriptCommandEvent ev = iParamCount ? ScriptCommandEvent(eventnum, iParamCount) : ScriptCommandEvent(eventnum);
+    ScriptCommandEvent ev(eventnum, iParamCount);
     return executeCommandInternal<true>(ev, listener, m_VMStack.GetTopArray(), iParamCount);
 }
 

@@ -23,7 +23,11 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 // tr_staticmodels.cpp -- static model rendering
 
 #include "tr_local.h"
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_render.h"
+#endif
 #include "../corepp/tiki.h"
+#include "../renderercommon/tr_skel_transform.h"
 
 #define MAX_STATIC_MODELS_SURFS    8192
 #define MAX_DISTINCT_STATIC_MODELS 1000
@@ -41,10 +45,25 @@ void R_InitStaticModels(void)
 {
     cStaticModelUnpacked_t *pSM;
     char                    szTemp[1024];
-    skelBoneCache_t         bones[128];
+    skelBoneCache_t         bones[MAX_GLOBAL_FROM_LOCAL];
     float                   radius;
     int                     i, j, k, l;
 
+#ifdef USE_RUST_CORE
+    mohaa_render_map_begin(tr.world->numStaticModels);
+    for (int n = tr.world->numDecisionNodes; n < tr.world->numnodes; ++n) {
+        const mnode_t *leaf = &tr.world->nodes[n];
+        if (leaf->firstStaticModel < 0 || leaf->numStaticModels < 0
+            || leaf->firstStaticModel > tr.world->numVisStaticModels - leaf->numStaticModels) {
+            continue;
+        }
+        for (int j = 0; j < leaf->numStaticModels; ++j) {
+            const cStaticModelUnpacked_t *prop = tr.world->visStaticModels[leaf->firstStaticModel + j];
+            mohaa_render_prop_reference(prop - tr.world->staticModels);
+        }
+    }
+    mohaa_render_map_ready();
+#endif
     g_bInfostaticmodels = qfalse;
 
     if (tr.overbrightShift) {
@@ -94,6 +113,13 @@ void R_InitStaticModels(void)
             continue;
         }
 
+#ifdef USE_RUST_CORE
+        if (mohaa_render_pose_get((uintptr_t)pSM->tiki, &radius)) {
+            pSM->radius = ri.TIKI_GlobalRadius(pSM->tiki);
+            pSM->cull_radius = radius * pSM->tiki->load_scale * pSM->scale;
+            continue;
+        }
+#endif
         pSM->radius = ri.TIKI_GlobalRadius(pSM->tiki);
 
         //
@@ -113,7 +139,17 @@ void R_InitStaticModels(void)
         }
 
         // prepare the skeleton frame for the static model
+        radius = -1.0f;
+        const int boneCount = ri.TIKI_GetNumChannels(pSM->tiki);
+        if (boneCount < 0 || boneCount > MAX_GLOBAL_FROM_LOCAL) {
+            ri.Error(ERR_DROP, "Invalid bone count in static model %s", pSM->model);
+        }
         ri.TIKI_GetSkelAnimFrame(pSM->tiki, bones, &radius, &mins, &maxs);
+        if (radius < 0.0f) {
+            // The pose loader reports an unavailable animation by leaving its outputs untouched.
+            pSM->tiki = NULL;
+            continue;
+        }
         pSM->cull_radius = radius * pSM->tiki->load_scale * pSM->scale;
 
         // Suggestion:
@@ -131,7 +167,7 @@ void R_InitStaticModels(void)
             skelSurfaceGame_t *surf;
 
             if (!skelmodel) {
-                ri.Printf(PRINT_WARNING, "^~^~^: Warning: Missing mesh in Static Model %s\n", skelmodel->name);
+                ri.Printf(PRINT_WARNING, "^~^~^: Warning: Missing mesh in Static Model %s\n", pSM->model);
                 continue;
             }
 
@@ -157,48 +193,43 @@ void R_InitStaticModels(void)
                 surf->pStaticTexCoords = (vec2_t(*)[2])p;
 
                 vert = surf->pVerts;
+                size_t remaining = surf->vertexBytes;
 
                 for (l = 0; l < surf->numVerts; l++) {
-                    int              channel;
-                    skelBoneCache_t *bone;
+                    if (!vert || remaining < sizeof(*vert)) {
+                        ri.Error(ERR_DROP, "Truncated vertex in static model %s", pSM->model);
+                    }
+                    remaining -= sizeof(*vert);
+                    if (vert->numMorphs < 0 || (size_t)vert->numMorphs > remaining / sizeof(skeletorMorph_t)) {
+                        ri.Error(ERR_DROP, "Invalid morph count in static model %s", pSM->model);
+                    }
+                    remaining -= vert->numMorphs * sizeof(skeletorMorph_t);
+                    if (vert->numWeights < 0 || (size_t)vert->numWeights > remaining / sizeof(*weight)) {
+                        ri.Error(ERR_DROP, "Invalid weight count in static model %s", pSM->model);
+                    }
+                    remaining -= vert->numWeights * sizeof(*weight);
 
                     weight = (skelWeight_t *)((byte *)vert + sizeof(skeletorVertex_t)
                                               + vert->numMorphs * sizeof(skeletorMorph_t));
-
-                    if (j > 0) {
-                        channel = ri.TIKI_GetLocalChannel(pSM->tiki, skelmodel->pBones[weight->boneIndex].channel);
-                    } else {
-                        channel = weight->boneIndex;
+                    VectorClear(surf->pStaticXyz[l]);
+                    VectorClear(surf->pStaticNormal[l]);
+                    for (int w = 0; w < vert->numWeights; ++w, ++weight) {
+                        int channel = weight->boneIndex;
+                        if (j > 0) {
+                            if (!skelmodel->pBones || channel < 0 || channel >= skelmodel->numBones) {
+                                ri.Error(ERR_DROP, "Invalid bone in static model %s", pSM->model);
+                            }
+                            channel = ri.TIKI_GetLocalChannel(pSM->tiki, skelmodel->pBones[channel].channel);
+                        }
+                        if (channel < 0 || channel >= boneCount) {
+                            ri.Error(ERR_DROP, "Invalid bone channel in static model %s", pSM->model);
+                        }
+                        if (w == 0) {
+                            SkelVertGetNormal(vert, &bones[channel], surf->pStaticNormal[l]);
+                        }
+                        SkelWeightGetXyz(weight, &bones[channel], surf->pStaticXyz[l]);
                     }
-
-                    bone = &bones[channel];
-
-                    surf->pStaticXyz[l][0] =
-                        ((weight->offset[0] * bone->matrix[0][0] + weight->offset[1] * bone->matrix[1][0]
-                          + weight->offset[2] * bone->matrix[2][0])
-                         + bone->offset[0])
-                        * weight->boneWeight;
-                    surf->pStaticXyz[l][1] =
-                        ((weight->offset[0] * bone->matrix[0][1] + weight->offset[1] * bone->matrix[1][1]
-                          + weight->offset[2] * bone->matrix[2][1])
-                         + bone->offset[1])
-                        * weight->boneWeight;
-                    surf->pStaticXyz[l][2] =
-                        ((weight->offset[0] * bone->matrix[0][2] + weight->offset[1] * bone->matrix[1][2]
-                          + weight->offset[2] * bone->matrix[2][2])
-                         + bone->offset[2])
-                        * weight->boneWeight;
                     surf->pStaticXyz[l][3] = 0.f;
-
-                    surf->pStaticNormal[l][0] = vert->normal[0] * bone->matrix[0][0]
-                                              + vert->normal[1] * bone->matrix[1][0]
-                                              + vert->normal[2] * bone->matrix[2][0];
-                    surf->pStaticNormal[l][1] = vert->normal[0] * bone->matrix[0][1]
-                                              + vert->normal[1] * bone->matrix[1][1]
-                                              + vert->normal[2] * bone->matrix[2][1];
-                    surf->pStaticNormal[l][2] = vert->normal[0] * bone->matrix[0][2]
-                                              + vert->normal[1] * bone->matrix[1][2]
-                                              + vert->normal[2] * bone->matrix[2][2];
                     surf->pStaticNormal[l][3] = 0.f;
 
                     surf->pStaticTexCoords[l][0][0] = vert->texCoords[0];
@@ -206,12 +237,13 @@ void R_InitStaticModels(void)
                     surf->pStaticTexCoords[l][1][0] = vert->texCoords[0];
                     surf->pStaticTexCoords[l][1][1] = vert->texCoords[1];
 
-                    vert = (skeletorVertex_t *)((byte *)vert + sizeof(skeletorVertex_t)
-                                                + sizeof(skeletorMorph_t) * vert->numMorphs
-                                                + sizeof(skelWeight_t) * vert->numWeights);
+                    vert = (skeletorVertex_t *)weight;
                 }
             }
         }
+#ifdef USE_RUST_CORE
+        mohaa_render_pose_store((uintptr_t)pSM->tiki, radius);
+#endif
     }
 
     tr.refdef.numStaticModels    = tr.world->numStaticModels;
@@ -307,7 +339,14 @@ void R_AddStaticModelSurfaces(void)
 
     tr.shiftedIsStatic = (1 << QSORT_STATICMODEL_SHIFT);
 
+#ifdef USE_RUST_CORE
+    size_t count;
+    const uint32_t *visible = mohaa_render_visible(&count);
+    for (size_t n = 0; n < count; ++n) {
+        i = visible[n];
+#else
     for (i = 0; i < tr.world->numStaticModels; i++) {
+#endif
         SM = &tr.world->staticModels[i];
 
         //if( SM->visCount != tr.visCounts[ tr.visIndex ] ) {
@@ -377,21 +416,6 @@ void R_AddStaticModelSurfaces(void)
                 surface = skelmodel->pSurfaces;
                 for (j = 0; j < skelmodel->numSurfaces;
                      j++, ofsStaticData += surface->numVerts, surface = surface->pNext, dsurf++) {
-                    if (g_nStaticSurfaces >= MAX_STATIC_MODELS_SURFS) {
-                        ri.Printf(
-                            PRINT_DEVELOPER,
-                            "^~^~^ ERROR: MAX_STATIC_MODELS_SURFS exceeded - surface of '%s' skipped\n",
-                            tiki->a->name
-                        );
-                        continue;
-                    }
-
-                    s_surface                = &g_staticSurfaces[g_nStaticSurfaces++];
-                    s_surface->ident         = SF_TIKI_STATIC;
-                    s_surface->ofsStaticData = ofsStaticData;
-                    s_surface->surface       = surface;
-                    s_surface->meshNum       = mesh;
-
                     shader = tr.shaders[dsurf->hShader[0]];
 
                     if (shader->numUnfoggedPasses == 1 && !r_nocull->integer) {
@@ -426,6 +450,21 @@ void R_AddStaticModelSurfaces(void)
                             break;
                         }
                     }
+
+                    if (g_nStaticSurfaces >= MAX_STATIC_MODELS_SURFS) {
+                        ri.Printf(
+                            PRINT_DEVELOPER,
+                            "^~^~^ ERROR: MAX_STATIC_MODELS_SURFS exceeded - surface of '%s' skipped\n",
+                            tiki->a->name
+                        );
+                        continue;
+                    }
+
+                    s_surface                = &g_staticSurfaces[g_nStaticSurfaces++];
+                    s_surface->ident         = SF_TIKI_STATIC;
+                    s_surface->ofsStaticData = ofsStaticData;
+                    s_surface->surface       = surface;
+                    s_surface->meshNum       = mesh;
 
                     SM->bRendered = qtrue;
                     R_AddDrawSurf((surfaceType_t *)s_surface, shader, 0, 0, 0, 0);

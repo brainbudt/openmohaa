@@ -26,6 +26,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "q_shared.h"
 #include "qcommon.h"
+#include <limits.h>
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_net.h"
+#endif
 
 static int			bloc = 0;
 
@@ -326,6 +330,10 @@ void Huff_transmit (huff_t *huff, int ch, byte *fout, int maxoffset) {
 	if (huff->loc[ch] == NULL) { 
 		/* node_t hasn't been transmitted, send a NYT, then the symbol */
 		Huff_transmit(huff, NYT, fout, maxoffset);
+		if (bloc > maxoffset - 8) {
+			bloc = maxoffset + 1;
+			return;
+		}
 		for (i = 7; i >= 0; i--) {
 			add_bit((char)((ch >> i) & 0x1), fout);
 		}
@@ -340,100 +348,119 @@ void Huff_offsetTransmit (huff_t *huff, int ch, byte *fout, int *offset, int max
 	*offset = bloc;
 }
 
-void Huff_Decompress(msg_t *mbuf, int offset) {
-	int			ch, i, j;
-	size_t		cch;
-	size_t		size;
-	byte		seq[65536];
-	byte*		buffer;
-	huff_t		huff;
+// Keep the public void ABI. On failure only overflowed changes.
+static bool Huff_ValidExtent(msg_t *msg, int offset) {
+	return offset >= 0 && (size_t)offset <= msg->cursize && msg->cursize <= msg->maxsize;
+}
 
-	size = mbuf->cursize - offset;
-	buffer = mbuf->data + offset;
-
-	if ( size <= 0 ) {
+#ifdef USE_RUST_CORE
+static void Huff_AdaptivePacket(msg_t *msg, int offset, bool compress) {
+	if (!Huff_ValidExtent(msg, offset)) {
+		msg->overflowed = qtrue;
 		return;
 	}
-
-	Com_Memset(&huff, 0, sizeof(huff_t));
-	// Initialize the tree & list with the NYT node 
-	huff.tree = huff.lhead = huff.ltail = huff.loc[NYT] = &(huff.nodeList[huff.blocNode++]);
-	huff.tree->symbol = NYT;
-	huff.tree->weight = 0;
-	huff.lhead->next = huff.lhead->prev = NULL;
-	huff.tree->parent = huff.tree->left = huff.tree->right = NULL;
-
-	cch = buffer[0]*256 + buffer[1];
-	// don't overflow with bad messages
-	if ( cch > mbuf->maxsize - offset ) {
-		cch = mbuf->maxsize - offset;
+	size_t size = msg->cursize - offset;
+	if (mohaa_huff_adaptive_packet(msg->data + offset, msg->maxsize - offset, &size, compress)) {
+		msg->overflowed = qtrue;
+		return;
 	}
-	bloc = 16;
+	msg->cursize = offset + size;
+}
 
-	for ( j = 0; j < cch; j++ ) {
-		ch = 0;
-		// don't overflow reading from the messages
-		// FIXME: would it be better to have an overflow check in get_bit ?
-		if ( (bloc >> 3) > size ) {
-			seq[j] = 0;
-			break;
+void Huff_Compress(msg_t *msg, int offset) {
+	Huff_AdaptivePacket(msg, offset, true);
+}
+
+void Huff_Decompress(msg_t *msg, int offset) {
+	Huff_AdaptivePacket(msg, offset, false);
+}
+#else
+static void Huff_InitAdaptive(huff_t *huff) {
+	Com_Memset(huff, 0, sizeof(*huff));
+	huff->tree = huff->lhead = huff->ltail = huff->loc[NYT] = &huff->nodeList[huff->blocNode++];
+	huff->tree->symbol = NYT;
+}
+
+void Huff_Decompress(msg_t *msg, int offset) {
+	if (!Huff_ValidExtent(msg, offset) || msg->cursize - offset < 2) {
+		msg->overflowed = qtrue;
+		return;
+	}
+	byte *buffer = msg->data + offset;
+	const size_t size = msg->cursize - offset;
+	const size_t count = (buffer[0] << 8) | buffer[1];
+	if (count > msg->maxsize - offset || size > INT_MAX / 8) {
+		msg->overflowed = qtrue;
+		return;
+	}
+	byte decoded[65536];
+	huff_t huff;
+	Huff_InitAdaptive(&huff);
+	int bit = 16;
+	const int limit = (int)size * 8;
+	for (size_t i = 0; i < count; ++i) {
+		int symbol;
+		Huff_offsetReceive(huff.tree, &symbol, buffer, &bit, limit);
+		if (bit > limit) {
+			msg->overflowed = qtrue;
+			return;
 		}
-		Huff_Receive(huff.tree, &ch, buffer);				/* Get a character */
-		if ( ch == NYT ) {								/* We got a NYT, get the symbol associated with it */
-			ch = 0;
-			for ( i = 0; i < 8; i++ ) {
-				ch = (ch<<1) + get_bit(buffer);
+		if (symbol == NYT) {
+			if (limit - bit < 8) {
+				msg->overflowed = qtrue;
+				return;
+			}
+			symbol = 0;
+			for (int j = 0; j < 8; ++j)
+				symbol = (symbol << 1) | Huff_getBit(buffer, &bit);
+			if (huff.loc[symbol]) {
+				msg->overflowed = qtrue;
+				return;
 			}
 		}
-    
-		seq[j] = ch;									/* Write symbol */
-
-		Huff_addRef(&huff, (byte)ch);								/* Increment node */
+		decoded[i] = (byte)symbol;
+		Huff_addRef(&huff, decoded[i]);
 	}
-	mbuf->cursize = cch + offset;
-	Com_Memcpy(mbuf->data + offset, seq, cch);
+	Com_Memcpy(buffer, decoded, count);
+	msg->cursize = offset + count;
 }
 
-extern 	int oldsize;
-
-void Huff_Compress(msg_t *mbuf, int offset) {
-	int			i, ch;
-	size_t		size;
-	byte		seq[65536];
-	byte*		buffer;
-	huff_t		huff;
-
-	size = mbuf->cursize - offset;
-	buffer = mbuf->data + offset;
-
-	if (size<=0) {
+void Huff_Compress(msg_t *msg, int offset) {
+	if (!Huff_ValidExtent(msg, offset)) {
+		msg->overflowed = qtrue;
 		return;
 	}
-
-	Com_Memset(&huff, 0, sizeof(huff_t));
-	// Add the NYT (not yet transmitted) node into the tree/list */
-	huff.tree = huff.lhead = huff.loc[NYT] =  &(huff.nodeList[huff.blocNode++]);
-	huff.tree->symbol = NYT;
-	huff.tree->weight = 0;
-	huff.lhead->next = huff.lhead->prev = NULL;
-	huff.tree->parent = huff.tree->left = huff.tree->right = NULL;
-
-	seq[0] = (byte)(size>>8);
-	seq[1] = (byte)(size&0xff);
-
-	bloc = 16;
-
-	for (i=0; i<size; i++ ) {
-		ch = buffer[i];
-		Huff_transmit(&huff, ch, seq, size<<3);						/* Transmit symbol */
-		Huff_addRef(&huff, (byte)ch);								/* Do update */
+	const size_t size = msg->cursize - offset;
+	byte wire[65536];
+	const size_t capacity = (msg->maxsize - offset < sizeof(wire)) ? msg->maxsize - offset : sizeof(wire);
+	if (size > 65535 || capacity < 3) {
+		msg->overflowed = qtrue;
+		return;
 	}
-
-	bloc += 8;												// next byte
-
-	mbuf->cursize = (bloc>>3) + offset;
-	Com_Memcpy(mbuf->data+offset, seq, (bloc>>3));
+	huff_t huff;
+	Huff_InitAdaptive(&huff);
+	wire[0] = (byte)(size >> 8);
+	wire[1] = (byte)size;
+	// The wire format includes one padding byte when the codes end on a byte boundary.
+	const int limit = (int)capacity * 8 - 1;
+	bloc = 16;
+	for (size_t i = 0; i < size; ++i) {
+		const byte symbol = msg->data[offset + i];
+		Huff_transmit(&huff, symbol, wire, limit);
+		if (bloc > limit) {
+			msg->overflowed = qtrue;
+			return;
+		}
+		Huff_addRef(&huff, symbol);
+	}
+	if (!(bloc & 7))
+		wire[bloc >> 3] = 0;
+	const size_t used = (bloc >> 3) + 1;
+	Com_Memcpy(msg->data + offset, wire, used);
+	msg->cursize = offset + used;
 }
+
+#endif
 
 void Huff_Init(huffman_t *huff) {
 

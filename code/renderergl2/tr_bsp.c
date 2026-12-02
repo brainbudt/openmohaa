@@ -23,6 +23,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "tr_local.h"
 #include "tr_vis.h"
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_render.h"
+#endif
 
 #define JSON_IMPLEMENTATION
 #include "../qcommon/json.h"
@@ -238,7 +241,7 @@ R_LoadLightmaps
 ===============
 */
 #define	DEFAULT_LIGHTMAP_SIZE	128
-static	void R_LoadLightmaps( lump_t *l, lump_t *surfs ) {
+static	void R_LoadLightmaps( lump_t *l, lump_t *surfs, const lump_t *terrain, long bspLength ) {
 	imgFlags_t  imgFlags = IMGFLAG_NOLIGHTSCALE | IMGFLAG_NO_COMPRESSION | IMGFLAG_CLAMPTOEDGE;
 	byte		*buf, *buf_p;
 	dsurface_t  *surf;
@@ -249,6 +252,7 @@ static	void R_LoadLightmaps( lump_t *l, lump_t *surfs ) {
 	float maxIntensity = 0;
 
 	tr.numLightmaps = 0;
+	tr.fatLightmapCols = tr.fatLightmapRows = 0;
 
 	len = l->filelen;
 	if ( !len ) {
@@ -263,7 +267,7 @@ static	void R_LoadLightmaps( lump_t *l, lump_t *surfs ) {
 	numLightmaps = len / (tr.lightmapSize * tr.lightmapSize * 3);
 
 	// check for deluxe mapping
-	if (numLightmaps <= 1)
+	if (numLightmaps <= 1 || (numLightmaps & 1))
 	{
 		tr.worldDeluxeMapping = qfalse;
 	}
@@ -280,6 +284,24 @@ static	void R_LoadLightmaps( lump_t *l, lump_t *surfs ) {
 			}
 		}
 	}
+
+    // Terrain can be the only consumer of an odd-numbered color lightmap.
+    if (tr.worldDeluxeMapping && terrain->filelen) {
+        if (terrain->fileofs < 0 || terrain->filelen < 0 ||
+            terrain->fileofs > bspLength - terrain->filelen ||
+            terrain->filelen % sizeof(cTerraPatch_t)) {
+            ri.Error(ERR_DROP, "R_LoadLightmaps: invalid terrain lump");
+            return;
+        }
+        const cTerraPatch_t *patches = (const cTerraPatch_t *)(fileBase + terrain->fileofs);
+        for (size_t n = 0; n < terrain->filelen / sizeof(*patches); ++n) {
+            unsigned tile = LittleUnsignedShort(patches[n].iLightMap);
+            if (tile < (unsigned)numLightmaps && (tile & 1)) {
+                tr.worldDeluxeMapping = qfalse;
+                break;
+            }
+        }
+    }
 
 	image = ri.Malloc(tr.lightmapSize * tr.lightmapSize * 4 * 2);
 
@@ -535,41 +557,20 @@ static	void R_LoadLightmaps( lump_t *l, lump_t *surfs ) {
 }
 
 
-// If FatPackU() or FatPackV() changes, update FixFatLightmapTexCoords()
-static float FatPackU(float input, int lightmapnum)
+// Keep FixFatLightmapTexCoords in sync with this transform.
+static void FatPackUV(vec2_t uv, int lightmapnum)
 {
-	if (lightmapnum < 0)
-		return input;
-
-	if (tr.worldDeluxeMapping)
-		lightmapnum >>= 1;
-
-	if (tr.fatLightmapCols > 0)
-	{
-		lightmapnum %= (tr.fatLightmapCols * tr.fatLightmapRows);
-		return (input + (lightmapnum % tr.fatLightmapCols)) / (float)(tr.fatLightmapCols);
-	}
-
-	return input;
+#ifdef USE_RUST_CORE
+    mohaa_render_atlas_uv(uv, lightmapnum, tr.fatLightmapCols, tr.fatLightmapRows, tr.worldDeluxeMapping);
+#else
+    if (lightmapnum < 0 || tr.fatLightmapCols <= 0 || tr.fatLightmapRows <= 0)
+        return;
+    if (tr.worldDeluxeMapping)
+        lightmapnum >>= 1;
+    uv[0] = (uv[0] + lightmapnum % tr.fatLightmapCols) / tr.fatLightmapCols;
+    uv[1] = (uv[1] + lightmapnum / tr.fatLightmapCols % tr.fatLightmapRows) / tr.fatLightmapRows;
+#endif
 }
-
-static float FatPackV(float input, int lightmapnum)
-{
-	if (lightmapnum < 0)
-		return input;
-
-	if (tr.worldDeluxeMapping)
-		lightmapnum >>= 1;
-
-	if (tr.fatLightmapCols > 0)
-	{
-		lightmapnum %= (tr.fatLightmapCols * tr.fatLightmapRows);
-		return (input + (lightmapnum / tr.fatLightmapCols)) / (float)(tr.fatLightmapRows);
-	}
-
-	return input;
-}
-
 
 static int FatLightmap(int lightmapnum)
 {
@@ -679,16 +680,10 @@ void LoadDrawVertToSrfVert(srfVert_t *s, drawVert_t *d, int realLightmapNum, flo
 	s->st[0] = LittleFloat(d->st[0]);
 	s->st[1] = LittleFloat(d->st[1]);
 
+	s->lightmap[0] = LittleFloat(d->lightmap[0]);
+	s->lightmap[1] = LittleFloat(d->lightmap[1]);
 	if (realLightmapNum >= 0)
-	{
-		s->lightmap[0] = FatPackU(LittleFloat(d->lightmap[0]), realLightmapNum);
-		s->lightmap[1] = FatPackV(LittleFloat(d->lightmap[1]), realLightmapNum);
-	}
-	else
-	{
-		s->lightmap[0] = LittleFloat(d->lightmap[0]);
-		s->lightmap[1] = LittleFloat(d->lightmap[1]);
-	}
+		FatPackUV(s->lightmap, realLightmapNum);
 
 	v[0] = LittleFloat(d->normal[0]);
 	v[1] = LittleFloat(d->normal[1]);
@@ -1755,6 +1750,7 @@ static	void R_LoadSurfaces( lump_t *surfs, lump_t *verts, lump_t *indexLump ) {
 
 	s_worldData.surfaces = out;
 	s_worldData.numsurfaces = count;
+	s_worldData.visibleSurfaces = ri.Hunk_Alloc(count * sizeof(*s_worldData.visibleSurfaces), h_low);
 	s_worldData.surfacesViewCount = ri.Hunk_Alloc ( count * sizeof(*s_worldData.surfacesViewCount), h_low );
 	s_worldData.surfacesDlightBits = ri.Hunk_Alloc ( count * sizeof(*s_worldData.surfacesDlightBits), h_low );
 	s_worldData.surfacesPshadowBits = ri.Hunk_Alloc ( count * sizeof(*s_worldData.surfacesPshadowBits), h_low );
@@ -2052,6 +2048,9 @@ static	void R_LoadMarksurfaces (lump_t *l)
 	for ( i=0 ; i<count ; i++)
 	{
 		j = LittleLong(in[i]);
+		if (j < 0 || j >= s_worldData.numsurfaces) {
+			ri.Error(ERR_DROP, "LoadMap: invalid marksurface %d in %s", j, s_worldData.name);
+		}
 		out[i] = j;
 	}
 }
@@ -2886,11 +2885,11 @@ static	void R_LoadNodesAndLeafsOld(lump_t* nodeLump, lump_t* leafLump) {
 
     in = (dnode_t*)(fileBase + nodeLump->fileofs);
     if (nodeLump->filelen % sizeof(dnode_t) ||
-        leafLump->filelen % sizeof(dleaf_t)) {
+        leafLump->filelen % sizeof(*inLeaf)) {
         ri.Error(ERR_DROP, "LoadMap: funny lump size in %s", s_worldData.name);
     }
     numNodes = nodeLump->filelen / sizeof(dnode_t);
-    numLeafs = leafLump->filelen / sizeof(dleaf_t);
+    numLeafs = leafLump->filelen / sizeof(*inLeaf);
 
     out = ri.Hunk_Alloc((numNodes + numLeafs) * sizeof(*out), h_dontcare);
 
@@ -2939,7 +2938,7 @@ static	void R_LoadNodesAndLeafsOld(lump_t* nodeLump, lump_t* leafLump) {
             s_worldData.numClusters = out->cluster + 1;
         }
 
-        out->firstmarksurface = (int)(s_worldData.marksurfaces + LittleLong(inLeaf->firstLeafSurface));
+        out->firstmarksurface = LittleLong(inLeaf->firstLeafSurface);
         out->nummarksurfaces = LittleLong(inLeaf->numLeafSurfaces);
 
         out->firstTerraPatch = LittleLong(inLeaf->firstTerraPatch);
@@ -2969,8 +2968,13 @@ void R_UnpackTerraPatch(cTerraPatch_t* pPacked, cTerraPatchUnpacked_t* pUnpacked
 
     pUnpacked->drawinfo.lmapStep = (float)(64 / pPacked->lmapScale);
     pUnpacked->drawinfo.lmapSize = pPacked->lmapScale * 8 + 1;
-    pUnpacked->s = ((float)pPacked->s + 0.5) / LIGHTMAP_SIZE;
-    pUnpacked->t = ((float)pPacked->t + 0.5) / LIGHTMAP_SIZE;
+    const float span = (float)(pUnpacked->drawinfo.lmapSize - 1) / LIGHTMAP_SIZE;
+    pUnpacked->staticLmMin[0] = (pPacked->s + 0.5f) / LIGHTMAP_SIZE;
+    pUnpacked->staticLmMin[1] = (pPacked->t + 0.5f) / LIGHTMAP_SIZE;
+    pUnpacked->staticLmMax[0] = pUnpacked->staticLmMin[0] + span;
+    pUnpacked->staticLmMax[1] = pUnpacked->staticLmMin[1] + span;
+    FatPackUV(pUnpacked->staticLmMin, pPacked->iLightMap);
+    FatPackUV(pUnpacked->staticLmMax, pPacked->iLightMap);
     pUnpacked->drawinfo.lmData = NULL;
 
     for (i = 0; i < 2; i++) {
@@ -3335,9 +3339,15 @@ void RE_LoadWorldMap( const char *name ) {
 	tr.worldMapLoaded = qtrue;
 
 	// load it
-    ri.FS_ReadFile( name, &buffer.v );
+    // FS_ReadFile consumes the collision loader's verified PK3 bytes on a cache hit.
+    long bspLength = ri.FS_ReadFile( name, &buffer.v );
 	if ( !buffer.b ) {
 		ri.Error (ERR_DROP, "RE_LoadWorldMap: %s not found", name);
+	}
+
+	if (bspLength < (long)sizeof(dheader_t)) {
+		ri.FS_FreeFile(buffer.v);
+		ri.Error(ERR_DROP, "RE_LoadWorldMap: truncated BSP header");
 	}
 
 	// clear tr.world so if the level fails to load, the next
@@ -3387,7 +3397,7 @@ void RE_LoadWorldMap( const char *name ) {
 #if 0
 	R_LoadEntities( &header->lumps[LUMP_ENTITIES] );
 	R_LoadShaders( &header->lumps[LUMP_SHADERS] );
-	R_LoadLightmaps( &header->lumps[LUMP_LIGHTMAPS], &header->lumps[LUMP_SURFACES] );
+	R_LoadLightmaps( &header->lumps[LUMP_LIGHTMAPS], &header->lumps[LUMP_SURFACES], &header->lumps[LUMP_TERRAIN], bspLength );
 	R_LoadPlanes (&header->lumps[LUMP_PLANES]);
 	//R_LoadFogs( &header->lumps[LUMP_FOGS], &header->lumps[LUMP_BRUSHES], &header->lumps[LUMP_BRUSHSIDES] );
 	R_LoadSurfaces( &header->lumps[LUMP_SURFACES], &header->lumps[LUMP_DRAWVERTS], &header->lumps[LUMP_DRAWINDEXES] );
@@ -3410,7 +3420,8 @@ void RE_LoadWorldMap( const char *name ) {
     _R(57);
     _R(58);
     _R(59);
-    R_LoadLightmaps(Q_GetLumpByVersion(header, LUMP_LIGHTMAPS), Q_GetLumpByVersion(header, LUMP_SURFACES));
+    R_LoadLightmaps(Q_GetLumpByVersion(header, LUMP_LIGHTMAPS), Q_GetLumpByVersion(header, LUMP_SURFACES),
+                    Q_GetLumpByVersion(header, LUMP_TERRAIN), bspLength);
     _R(60);
     _R(61);
     _R(62);
@@ -3814,6 +3825,9 @@ void R_ClearWorld(void) {
         }
         if (tr.world->surfaces) {
             ri.Hunk_FreeTempMemory(tr.world->surfaces);
+        }
+        if (tr.world->visibleSurfaces) {
+            ri.Hunk_FreeTempMemory(tr.world->visibleSurfaces);
         }
         if (tr.world->surfacesViewCount) {
             ri.Hunk_FreeTempMemory(tr.world->surfacesViewCount);

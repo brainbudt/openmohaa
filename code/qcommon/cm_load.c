@@ -24,6 +24,15 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "cm_local.h"
 #include "../client/client.h"
 
+#ifdef USE_RUST_CORE
+#include "mohaa_rust.h"
+extern long FS_ReadCollisionBsp(const char *qpath, void **buffer);
+mohaa_cm_t *cm_rustMap;
+typedef mohaa_bsp_file_t cmBspFile_t;
+#else
+typedef fileHandle_t cmBspFile_t;
+#endif
+
 #ifdef BSPC
 
 #include "../bspc/l_qfiles.h"
@@ -116,7 +125,7 @@ void CMod_LoadShaders( gamelump_t *l, int **shaderSubdivisions ) {
 	cm.numShaders = count;
 	cm.fencemasks = NULL;
 
-	*shaderSubdivisions = Hunk_AllocateTempMemory( count * sizeof( *shaderSubdivisions ) );
+	*shaderSubdivisions = Hunk_AllocateTempMemory( count * sizeof( **shaderSubdivisions ) );
 	obfuscationList = CM_SetupObfuscationMapping();
 
 	out = cm.shaders;
@@ -124,6 +133,8 @@ void CMod_LoadShaders( gamelump_t *l, int **shaderSubdivisions ) {
 		Q_strncpyz( out->shader, in->shader, sizeof( out->shader ) );
 		out->contentFlags = LittleLong( in->contentFlags );
 		out->surfaceFlags = LittleLong( in->surfaceFlags );
+		if (!memchr(in->fenceMaskImage, 0, sizeof(in->fenceMaskImage)))
+			Com_Error(ERR_DROP, "CM_LoadMap: unterminated shader fence mask");
 		out->mask = CM_GetFenceMask( in->fenceMaskImage );
 		out->obfuscationWidthDensity = 0;
 		if (out->contentFlags & CONTENTS_DONOTENTER) {
@@ -135,6 +146,36 @@ void CMod_LoadShaders( gamelump_t *l, int **shaderSubdivisions ) {
 	CM_ReleaseObfuscationMapping(obfuscationList);
 }
 
+
+/* Empty ranges in older maps may use -1 for the unused first index. */
+static void CM_CheckRange(int first, int count, int limit, const char *name) {
+	if (count < 0 || count > limit || (count && (first < 0 || first > limit - count))) {
+		Com_Error(ERR_DROP, "CM_LoadMap: invalid %s range (%d, %d of %d)", name, first, count, limit);
+	}
+}
+
+#ifdef USE_RUST_CORE
+static qboolean CM_CanTraceBrushModel(const dmodel_t *model) {
+	int i, face, axis;
+	for (i = 0; i < LittleLong(model->numSurfaces); ++i) {
+		if (cm.surfaces[LittleLong(model->firstSurface) + i]) return qfalse;
+	}
+	for (i = 0; i < LittleLong(model->numBrushes); ++i) {
+		const cbrush_t *brush = &cm.brushes[LittleLong(model->firstBrush) + i];
+		if (brush->contents & CONTENTS_FENCE) return qfalse;
+		/* The C position test uses the first six sides as its AABB. */
+		/* Oblique dot products can be contracted by the platform C compiler. */
+		if (brush->numsides != 6) return qfalse;
+		for (face = 0; face < 6; ++face) {
+			for (axis = 0; axis < 3; ++axis) {
+				float expected = axis == face / 2 ? (face % 2 ? 1 : -1) : 0;
+				if (brush->sides[face].plane->normal[axis] != expected) return qfalse;
+			}
+		}
+	}
+	return qtrue;
+}
+#endif
 
 /*
 =================
@@ -161,7 +202,7 @@ void CMod_LoadSubmodels( gamelump_t *l ) {
 		Com_Error( ERR_DROP, "MAX_SUBMODELS exceeded" );
 	}
 
-	for ( i=0 ; i<count ; i++, in++, out++)
+	for ( i=0 ; i<count ; i++, in++)
 	{
 		out = &cm.cmodels[i];
 
@@ -171,10 +212,16 @@ void CMod_LoadSubmodels( gamelump_t *l ) {
 			out->maxs[j] = LittleFloat (in->maxs[j]) + 1;
 		}
 
+		CM_CheckRange(LittleLong(in->firstBrush), LittleLong(in->numBrushes), cm.numBrushes, "model brushes");
+		CM_CheckRange(LittleLong(in->firstSurface), LittleLong(in->numSurfaces), cm.numSurfaces, "model surfaces");
+
 		if ( i == 0 ) {
 			continue;	// world model doesn't need other info
 		}
 
+#ifdef USE_RUST_CORE
+		out->rustBrushTrace = CM_CanTraceBrushModel(in);
+#endif
 		// make a "leaf" just to hold the model's brushes and surfaces
 		out->leaf.numLeafBrushes = LittleLong( in->numBrushes );
 		if( out->leaf.numLeafBrushes )
@@ -233,10 +280,12 @@ void CMod_LoadNodes( gamelump_t *l ) {
 
 	for (i=0 ; i<count ; i++, out++, in++)
 	{
+		CM_CheckRange(LittleLong(in->planeNum), 1, cm.numPlanes, "node plane");
 		out->plane = cm.planes + LittleLong( in->planeNum );
 		for (j=0 ; j<2 ; j++)
 		{
 			child = LittleLong (in->children[j]);
+			CM_CheckRange(child < 0 ? ~child : child, 1, child < 0 ? cm.numLeafs : count, "node child");
 			out->children[j] = child;
 		}
 	}
@@ -283,8 +332,12 @@ void CMod_LoadBrushes( gamelump_t *l ) {
 	out = cm.brushes;
 
 	for ( i=0 ; i<count ; i++, out++, in++ ) {
-		out->sides = cm.brushsides + LittleLong(in->firstSide);
 		out->numsides = LittleLong(in->numSides);
+		CM_CheckRange(LittleLong(in->firstSide), out->numsides, cm.numBrushSides, "brush sides");
+		if (out->numsides < 6) {
+			Com_Error(ERR_DROP, "CM_LoadMap: brush %d lacks six bounding sides", i);
+		}
+		out->sides = cm.brushsides + LittleLong(in->firstSide);
 
 		out->shaderNum = LittleLong( in->shaderNum );
 		if ( out->shaderNum < 0 || out->shaderNum >= cm.numShaders ) {
@@ -332,6 +385,8 @@ void CMod_LoadLeafs( gamelump_t *l )
 		out->firstLeafTerrain = LittleLong( in->firstTerraPatch );
 		out->numLeafTerrains = LittleLong( in->numTerraPatches );
 
+		if (out->cluster < -1 || out->cluster >= MAX_MAP_LEAFS || out->area < -1 || out->area >= MAX_MAP_AREAS)
+			Com_Error(ERR_DROP, "CM_LoadMap: invalid leaf area or cluster");
 		if( out->cluster >= cm.numClusters )
 			cm.numClusters = out->cluster + 1;
 		if( out->area >= cm.numAreas )
@@ -375,6 +430,8 @@ void CMod_LoadLeafsOld( gamelump_t *l )
 		out->firstLeafSurface = LittleLong( in->firstLeafSurface );
 		out->numLeafSurfaces = LittleLong( in->numLeafSurfaces );
 
+		if (out->cluster < -1 || out->cluster >= MAX_MAP_LEAFS || out->area < -1 || out->area >= MAX_MAP_AREAS)
+			Com_Error(ERR_DROP, "CM_LoadMap: invalid leaf area or cluster");
 		if( out->cluster >= cm.numClusters )
 			cm.numClusters = out->cluster + 1;
 		if( out->area >= cm.numAreas )
@@ -544,6 +601,7 @@ void CMod_LoadBrushSides( gamelump_t *l )
 
 	for ( i=0 ; i<count ; i++, in++, out++) {
 		num = LittleLong( in->planeNum );
+		CM_CheckRange(num, 1, cm.numPlanes, "brush side plane");
 		out->plane = &cm.planes[num];
 		out->shaderNum = LittleLong( in->shaderNum );
 		if ( out->shaderNum < 0 || out->shaderNum >= cm.numShaders ) {
@@ -553,6 +611,7 @@ void CMod_LoadBrushSides( gamelump_t *l )
 
 		num = LittleLong( in->equationNum );
 		if( num ) {
+			CM_CheckRange(num, 1, cm.numSideEquations, "brush side equation");
 			out->pEq = &cm.sideequations[ num ];
 		} else {
 			out->pEq = NULL;
@@ -591,10 +650,15 @@ void CMod_LoadVisibility( gamelump_t *l ) {
 	}
 	buf = ( byte * )l->buffer;
 
+	if (len < VIS_HEADER)
+		Com_Error(ERR_DROP, "CM_LoadMap: truncated visibility header");
 	cm.vised = qtrue;
 	cm.visibility = Hunk_Alloc( len, h_dontcare);
 	cm.numClusters = LittleLong( ( ( int * )buf )[ 0 ] );
 	cm.clusterBytes = LittleLong( ( ( int * )buf )[ 1 ] );
+	if (cm.numClusters < 0 || cm.clusterBytes < 0 ||
+	    (cm.numClusters && cm.clusterBytes > (len - VIS_HEADER) / cm.numClusters))
+		Com_Error(ERR_DROP, "CM_LoadMap: invalid visibility dimensions");
 	Com_Memcpy( cm.visibility, buf + VIS_HEADER, len - VIS_HEADER );
 }
 
@@ -607,7 +671,7 @@ CMod_LoadPatches
 =================
 */
 #define	MAX_PATCH_VERTS		1024
-void CMod_LoadPatches( gamelump_t *surfs, gamelump_t *verts, int *shaderSubdivisions ) {
+void CMod_LoadPatches( gamelump_t *surfs, gamelump_t *verts, gamelump_t *indices, int *shaderSubdivisions ) {
 	drawVert_t	*dv, *dv_p;
 	dsurface_t	*in;
 	int			count;
@@ -630,15 +694,29 @@ void CMod_LoadPatches( gamelump_t *surfs, gamelump_t *verts, int *shaderSubdivis
 	if( verts->length % sizeof( *dv ) )
 		Com_Error( ERR_DROP, "CM_LoadMap: funny lump size in %s", cm.name );
 
-	// scan through all the surfaces, but only load patches,
-	// not planar faces
-	for ( i = 0 ; i < count ; i++, in++ ) {
+	if (indices->length % sizeof(int)) {
+		Com_Error(ERR_DROP, "CM_LoadMap: invalid draw index lump size");
+	}
+
+	for (i = 0; i < count; ++i) {
+		int first = LittleLong(in[i].firstIndex), num = LittleLong(in[i].numIndexes);
+		int numVerts = LittleLong(in[i].numVerts);
+		const int *drawIndices = indices->buffer;
+		CM_CheckRange(LittleLong(in[i].firstVert), numVerts, verts->length / sizeof(*dv), "surface vertices");
+		CM_CheckRange(first, num, indices->length / sizeof(*drawIndices), "surface indices");
+		for (j = 0; j < num; ++j)
+			CM_CheckRange(LittleLong(drawIndices[first + j]), 1, numVerts, "draw index");
+	}
+
+	// Scan through all surfaces, but only build patch collision.
+	for (i = 0; i < count; ++i, ++in) {
 		if ( LittleLong( in->surfaceType ) != MST_PATCH ) {
 			assert(cm.surfaces[ i ] == 0);
 			continue;		// ignore other surfaces
 		}
 
 		shaderNum = LittleLong( in->shaderNum );
+		CM_CheckRange(shaderNum, 1, cm.numShaders, "patch shader");
 		if( !( cm.shaders[ shaderNum ].contentFlags & CONTENTS_SOLID ) &&
 			!( cm.shaders[ shaderNum ].contentFlags & MASK_CLICK ) )
 		{
@@ -653,16 +731,19 @@ void CMod_LoadPatches( gamelump_t *surfs, gamelump_t *verts, int *shaderSubdivis
 		// load the full drawverts onto the stack
 		width = LittleLong( in->patchWidth );
 		height = LittleLong( in->patchHeight );
-		c = width * height;
-		if ( c > MAX_PATCH_VERTS ) {
-			Com_Error( ERR_DROP, "ParseMesh: MAX_PATCH_VERTS" );
+		if (width < 3 || height < 3 || width > MAX_PATCH_VERTS / height ||
+		    width * height != LittleLong(in->numVerts)) {
+			Com_Error(ERR_DROP, "CM_LoadMap: invalid patch grid at surface %d", i);
 		}
+		c = width * height;
 
 		dv_p = dv + LittleLong( in->firstVert );
 		for ( j = 0 ; j < c ; j++, dv_p++ ) {
 			points[j][0] = LittleFloat( dv_p->xyz[0] );
 			points[j][1] = LittleFloat( dv_p->xyz[1] );
 			points[j][2] = LittleFloat( dv_p->xyz[2] );
+			if (!isfinite(points[j][0]) || !isfinite(points[j][1]) || !isfinite(points[j][2]))
+				Com_Error(ERR_DROP, "CM_LoadMap: non-finite patch vertex at surface %d", i);
 		}
 
 		shaderNum = LittleLong( in->shaderNum );
@@ -682,7 +763,6 @@ void CMod_LoadPatches( gamelump_t *surfs, gamelump_t *verts, int *shaderSubdivis
 		UI_LoadResource(tempName);
 	}
 
-	Hunk_FreeTempMemory( shaderSubdivisions );
 }
 
 /*
@@ -710,6 +790,7 @@ void CMod_LoadTerrain( gamelump_t *lump ) {
 
 	for( i = 0; i < numTerraPatches; i++ ) {
 		CM_SwapTerraPatch(&terraPatches[i]);
+		CM_CheckRange(terraPatches[i].iShader, 1, cm.numShaders, "terrain shader");
 		// Generate collision
 		CM_GenerateTerrainCollide( &terraPatches[ i ], &cm.terrain[ i ].tc );
 		cm.terrain[ i ].contents = cm.shaders[ terraPatches[ i ].iShader ].contentFlags;
@@ -744,6 +825,7 @@ void CMod_LoadTerrainIndexes( gamelump_t *lump ) {
 
 	for( i = 0; i < cm.numLeafTerrains; i++, in++ )
 	{
+		CM_CheckRange(LittleShort(*in), 1, cm.numTerrain, "terrain index");
 		cm.leafterrains[ i ] = &cm.terrain[ LittleShort( *in ) ];
 	}
 }
@@ -777,19 +859,27 @@ CM_LoadLump
 Loads a lump from the BSP file
 ==================
 */
-int CM_LoadLump( fileHandle_t handle, lump_t *lump, gamelump_t *glump, int size )
+static int CM_LoadLump( cmBspFile_t handle, lump_t *lump, gamelump_t *glump, int size )
 {
 	glump->buffer = NULL;
 	glump->length = lump->filelen;
 
 	if( lump->filelen ) {
+#ifdef USE_RUST_CORE
+		const byte *data = mohaa_bsp_lump(handle, lump->fileofs, lump->filelen);
+		if (!data) Com_Error(ERR_DROP, "CM_LoadLump: lump outside BSP");
+		glump->buffer = Hunk_AllocateTempMemory(lump->filelen);
+		Com_Memcpy(glump->buffer, data, lump->filelen);
+#else
 		glump->buffer = Hunk_AllocateTempMemory( lump->filelen );
 
 		if( FS_Seek( handle, lump->fileofs, FS_SEEK_SET ) < 0 ) {
 			Com_Error( ERR_DROP, "CM_LoadLump: Error seeking to lump." );
 		}
 
-		FS_Read( glump->buffer, lump->filelen, handle );
+		if (FS_Read(glump->buffer, lump->filelen, handle) != (size_t)lump->filelen)
+			Com_Error(ERR_DROP, "CM_LoadLump: truncated BSP lump");
+#endif
 
 		if( size ) {
 			return lump->filelen / size;
@@ -826,12 +916,12 @@ Loads in the map and all submodels
 ==================
 */
 void CM_LoadMap( const char *name, qboolean clientload, int *checksum ) {
-	gamelump_t		lump, lump2;
+	gamelump_t		lump, lump2, indices;
 	int				*shaderSubdivisions;
 	int				i;
 	dheader_t		header;
 	int				length;
-	fileHandle_t	h;
+	cmBspFile_t	h;
 	static unsigned	last_checksum;
 
 	if ( !name || !name[0] ) {
@@ -854,8 +944,7 @@ void CM_LoadMap( const char *name, qboolean clientload, int *checksum ) {
 	}
 
 	// free old stuff
-	Com_Memset( &cm, 0, sizeof( cm ) );
-	CM_ClearLevelPatches();
+	CM_ClearMap();
 
 	if ( !name[0] ) {
 		cm.numLeafs = 1;
@@ -872,17 +961,32 @@ void CM_LoadMap( const char *name, qboolean clientload, int *checksum ) {
 	//
 	// load the file
 	//
-#ifndef BSPC
+#ifdef USE_RUST_CORE
+	length = FS_ReadCollisionBsp(name, &h.data);
+	h.length = length;
+#elif !defined(BSPC)
 	length = FS_FOpenFileRead( name, &h, qtrue, qtrue );
 #else
 	length = LoadQuakeFile((quakefile_t *) name, (void **)&buf);
 #endif
 
-	if( length <= 0 ) {
+	if( length < 0 ) {
 		Com_Error( ERR_DROP, "Couldn't load %s", name );
 	}
 
-	FS_Read( &header, sizeof( dheader_t ), h );
+#ifdef USE_RUST_CORE
+	if ((size_t)length < sizeof(header)) {
+		FS_FreeFile(h.data);
+		mohaa_pak_bsp_cache_clear();
+		Com_Error(ERR_DROP, "CM_LoadMap: truncated BSP header");
+	}
+	Com_Memcpy(&header, h.data, sizeof(header));
+#else
+	if (length < (int)sizeof(header) || FS_Read(&header, sizeof(header), h) != sizeof(header)) {
+		FS_FCloseFile(h);
+		Com_Error(ERR_DROP, "CM_LoadMap: truncated BSP header");
+	}
+#endif
 
 	last_checksum = LittleLong(header.checksum);
 	*checksum = last_checksum;
@@ -892,10 +996,18 @@ void CM_LoadMap( const char *name, qboolean clientload, int *checksum ) {
 	}
 
 	if ( header.version < BSP_MIN_VERSION || header.version > BSP_MAX_VERSION ) {
+#ifdef USE_RUST_CORE
+		FS_FreeFile(h.data);
+		mohaa_pak_bsp_cache_clear();
+#endif
 		Com_Error (ERR_DROP, "CM_LoadMap: %s has wrong version number (%i should be between %i and %i)"
 		, name, header.version, BSP_MIN_VERSION, BSP_MAX_VERSION );
 	}
 
+	for (i = 0; i < HEADER_LUMPS; ++i) {
+		const lump_t *span = &header.lumps[i];
+		CM_CheckRange(span->fileofs, span->filelen, length, "BSP lump");
+	}
 	cmod_base = ( byte * )&header;
 
 	// load into heap
@@ -916,11 +1028,14 @@ void CM_LoadMap( const char *name, qboolean clientload, int *checksum ) {
 	_R( 7 );
 	CM_LoadLump( h, Q_GetLumpByVersion( &header, LUMP_DRAWVERTS ), &lump2, 0 );
 	_R( 8 );
-	CMod_LoadPatches( &lump, &lump2, shaderSubdivisions );
+	CM_LoadLump(h, Q_GetLumpByVersion(&header, LUMP_DRAWINDEXES), &indices, sizeof(int));
+	CMod_LoadPatches(&lump, &lump2, &indices, shaderSubdivisions);
+	CM_FreeLump(&indices);
 	_R( 9 );
 	CM_FreeLump( &lump2 );
 	_R( 10 );
 	CM_FreeLump( &lump );
+	Hunk_FreeTempMemory(shaderSubdivisions);
 	_R( 11 );
 	cm.numLeafBrushes = CM_LoadLump( h, Q_GetLumpByVersion( &header, LUMP_LEAFBRUSHES ), &lump, sizeof( int ) );
 	_R( 12 );
@@ -997,8 +1112,41 @@ void CM_LoadMap( const char *name, qboolean clientload, int *checksum ) {
 	CMod_LoadTerrainIndexes( &lump );
 	_R( 46 );
 	CM_FreeLump( &lump );
+	for (i = 0; i < cm.numLeafBrushes; ++i)
+		CM_CheckRange(cm.leafbrushes[i], 1, cm.numBrushes, "leaf brush");
+	for (i = 0; i < cm.numLeafSurfaces; ++i)
+		CM_CheckRange(cm.leafsurfaces[i], 1, cm.numSurfaces, "leaf surface");
+	for (i = 0; i < cm.numLeafs; ++i) {
+		const cLeaf_t *leaf = &cm.leafs[i];
+		CM_CheckRange(leaf->firstLeafBrush, leaf->numLeafBrushes, cm.numLeafBrushes, "leaf brushes");
+		CM_CheckRange(leaf->firstLeafSurface, leaf->numLeafSurfaces, cm.numLeafSurfaces, "leaf surfaces");
+		CM_CheckRange(leaf->firstLeafTerrain, leaf->numLeafTerrains, cm.numLeafTerrains, "leaf terrain");
+	}
 	_R( 47 );
+#ifdef USE_RUST_CORE
+	// Unsupported BSP variants retain the engine's original collision queries.
+	mohaa_status_t status = mohaa_cm_load_bsp(h.data, length, &cm_rustMap);
+	if (status == MOHAA_OK) {
+		for (i = 0; i < cm.numShaders; ++i) {
+			const cfencemask_t *mask = cm.shaders[i].mask;
+			if (!mask || !mask->pData || mask->iWidth <= 0 || mask->iHeight <= 0) continue;
+			size_t pixels = (size_t)mask->iWidth * mask->iHeight;
+			status = mohaa_cm_set_fence_mask(cm_rustMap, i, mask->iWidth, mask->iHeight,
+			                                mask->pData, (pixels + 7) / 8);
+			if (status != MOHAA_OK) {
+				mohaa_cm_free(cm_rustMap);
+				cm_rustMap = NULL;
+				break;
+			}
+		}
+	}
+	if (status != MOHAA_OK) {
+		Com_Printf("CM_LoadMap: Rust collision setup returned %d for %s, using C collision\n", (int)status, name);
+	}
+	FS_FreeFile(h.data);
+#else
 	FS_FCloseFile( h );
+#endif
 	_R( 48 );
 	CM_InitBoxHull();
 	_R( 49 );
@@ -1019,6 +1167,13 @@ CM_ClearMap
 ==================
 */
 void CM_ClearMap( void ) {
+#ifdef USE_RUST_CORE
+	mohaa_pak_bsp_cache_clear();
+	if (cm_rustMap) {
+		mohaa_cm_free(cm_rustMap);
+		cm_rustMap = NULL;
+	}
+#endif
 	Com_Memset( &cm, 0, sizeof( cm ) );
 	CM_ClearLevelPatches();
 }

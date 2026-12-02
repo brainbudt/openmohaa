@@ -1598,6 +1598,9 @@ void R_SortDrawSurfs( drawSurf_t *drawSurfs, int numDrawSurfs,
 
 	//ri.Printf(PRINT_ALL, "firstDrawSurf %d numDrawSurfs %d\n", (int)(drawSurfs - tr.refdef.drawSurfs), numDrawSurfs);
 
+	if (!(tr.viewParms.flags & (VPF_SHADOWMAP | VPF_DEPTHSHADOW)))
+		R_Sky_Render();
+
 	// it is possible for some views to not have any surfaces
 	if ( numDrawSurfs < 1 ) {
 		// we still need to add it for hyperspace cases
@@ -1667,6 +1670,9 @@ static void R_AddEntitySurface (int entityNum)
 	if ( (ent->e.renderfx & RF_FIRST_PERSON) && (tr.viewParms.flags & VPF_NOVIEWMODEL)) {
 		return;
 	}
+
+	if (tr.viewParms.isPortalSky != !!(ent->e.renderfx & RF_SKYENTITY))
+		return;
 
 	// simple generated models, like sprites and beams, are not culled
 	switch ( ent->e.reType ) {
@@ -2099,6 +2105,7 @@ void R_RenderView (viewParms_t *parms) {
 
 	R_SetupProjection(&tr.viewParms, r_zproj->value, tr.viewParms.zFar, qtrue);
 
+	R_Sky_Reset();
 	R_GenerateDrawSurfs();
 
 	// if we overflowed MAX_DRAWSURFS, the drawsurfs

@@ -48,13 +48,23 @@ set_target_properties(mad PROPERTIES
 # Compile definitions
 #
 
-option(OPTIMIZE "Optimize for SPEED (default) or ACCURACY" SPEED)
+# Older builds cached the non-Boolean default "SPEED" as BOOL=OFF.
+if(DEFINED OPTIMIZE)
+  get_property(_optimize_type CACHE OPTIMIZE PROPERTY TYPE)
+  if(_optimize_type STREQUAL "BOOL" AND NOT OPTIMIZE MATCHES "^(SPEED|ACCURACY)$")
+    unset(OPTIMIZE CACHE)
+  endif()
+endif()
+set(OPTIMIZE "SPEED" CACHE STRING "Optimize for SPEED (default) or ACCURACY")
+set_property(CACHE OPTIMIZE PROPERTY STRINGS SPEED ACCURACY)
 if(OPTIMIZE STREQUAL "SPEED")
   message(STATUS "Optimizing for speed over accuracy.")
   target_compile_definitions(mad PRIVATE OPT_SPEED)
-else()
+elseif(OPTIMIZE STREQUAL "ACCURACY")
   message(STATUS "Optimizing for accuracy over speed.")
   target_compile_definitions(mad PRIVATE OPT_ACCURACY)
+else()
+  message(FATAL_ERROR "OPTIMIZE must be SPEED or ACCURACY")
 endif()
 
 option(ASO "Enable CPU Architecture Specific Optimizations (x86, ARM, and MIPS only)" ON)

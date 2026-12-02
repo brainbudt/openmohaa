@@ -1501,6 +1501,19 @@ int yyerror(const char *msg)
     return 1;
 }
 
+namespace {
+struct ParseTreeOwner {
+    bool handoff = false;
+    ~ParseTreeOwner() {
+        if (!handoff) parsetree_freeall();
+    }
+};
+
+struct ScriptLexerCleanup {
+    ~ScriptLexerCleanup() { yylex_destroy(); }
+};
+}
+
 bool ScriptCompiler::Parse(GameScript *gameScript, char *sourceBuffer, const char *type, size_t& outLength)
 {
     parsedata = yyparsedata();
@@ -1521,8 +1534,10 @@ bool ScriptCompiler::Parse(GameScript *gameScript, char *sourceBuffer, const cha
 
     outLength = 0;
 
-    yy_init_script();
     parsetree_init();
+    ParseTreeOwner tree;
+    ScriptLexerCleanup lexer;
+    yy_init_script();
 
     try {
         if (yyparse() != 0 || parsedata.exc.yytoken != "") {
@@ -1536,23 +1551,20 @@ bool ScriptCompiler::Parse(GameScript *gameScript, char *sourceBuffer, const cha
                 }
             }
 
-            yylex_destroy();
             return false;
         }
-    } catch (ScriptException& exc) {
-        yylex_destroy();
-        exc;
+    } catch (const ScriptException&) {
         return false;
     }
 
-    yylex_destroy();
-
     outLength = parsedata.total_length;
+    tree.handoff = outLength != 0;
     return true;
 }
 
 bool ScriptCompiler::Compile(GameScript *gameScript, unsigned char *progBuffer, size_t& outLength)
 {
+    ParseTreeOwner tree;
     bool success = false;
 
     if (progBuffer == NULL) {
@@ -1589,8 +1601,6 @@ bool ScriptCompiler::Compile(GameScript *gameScript, unsigned char *progBuffer, 
         outLength    = 0;
         prog_end_ptr = code_pos;
     }
-
-    parsetree_freeall();
 
     return success;
 }

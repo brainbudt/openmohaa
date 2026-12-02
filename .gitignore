@@ -1,4 +1,8 @@
-build*
+/build/
+/build-*/
+/rust/**/target/
+__pycache__/
+*.pyc
 *.swp
 *tags
 *~

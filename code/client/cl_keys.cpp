@@ -46,8 +46,8 @@ qkey_t ctrlkeys[MAX_KEYS];
 
 qboolean menubound[MAX_KEYS];
 
-qboolean alt_down;
-qboolean ctrl_down;
+// Keep the actual command until release, even if modifiers or bindings change.
+static char *activeBindings[MAX_KEYS];
 
 typedef struct {
     const char *name;
@@ -1050,7 +1050,8 @@ void CL_AddKeyUpCommands(int key, char *kb, unsigned time)
     }
 }
 
-static int last_escape_time;
+static unsigned lastCinematicEscapeTime;
+static bool     cinematicEscapePending;
 
 /*
 ===================
@@ -1063,6 +1064,24 @@ void CL_KeyEvent(int key, qboolean down, unsigned time)
 {
     char *kb;
     char  cmd[1024];
+    int   mouseX = cl.mousex;
+    int   mouseY = cl.mousey;
+
+    if (key == KEY_CLEAR_STATES_EVENT) {
+        Key_ClearStates();
+        return;
+    }
+
+    if (key >= K_MOUSE1 && key <= K_MOUSE5 && down < 0) {
+        const int value = -(down + 1);
+        mouseX = (value >> (KEY_MOUSE_COORD_BITS + 1)) - KEY_MOUSE_COORD_BIAS;
+        mouseY = ((value >> 1) & KEY_MOUSE_COORD_MASK) - KEY_MOUSE_COORD_BIAS;
+        down   = value & 1;
+    }
+
+    if (key < K_MOUSE1 || key > K_MOUSE5) {
+        uWinMan.FlushMouseEvents();
+    }
 
     // update auto-repeat status and BUTTON_ANY status
     keys[key].down = down;
@@ -1073,19 +1092,19 @@ void CL_KeyEvent(int key, qboolean down, unsigned time)
             anykeydown++;
         }
     } else {
+        if (keys[key].repeats) {
+            anykeydown--;
+        }
         keys[key].repeats = 0;
-        anykeydown--;
         if (anykeydown < 0) {
             anykeydown = 0;
         }
     }
 
-    if ((key == K_ALT || key == K_INS) && cl_altbindings->integer) {
-        alt_down = down;
-    }
-
-    if ((key == K_CTRL || key == K_DEL) && cl_ctrlbindings->integer) {
-        ctrl_down = down;
+    if (!down && activeBindings[key]) {
+        CL_AddKeyUpCommands(key, activeBindings[key], time);
+        Z_Free(activeBindings[key]);
+        activeBindings[key] = NULL;
     }
 
     if (down && !CL_FinishedIntro()) {
@@ -1115,19 +1134,6 @@ void CL_KeyEvent(int key, qboolean down, unsigned time)
         return;
     }
 
-    if (down) {
-        if (alt_down && key != K_ALT && key != K_INS) {
-            altkeys[key].down = down;
-        }
-        if (down && ctrl_down && key != K_CTRL) {
-            ctrlkeys[key].down = down;
-        }
-    }
-
-    if (key != K_DEL) {
-        ctrlkeys[key].down = down;
-    }
-
     if (key == K_ENTER) {
         if (down) {
             if (keys[K_ALT].down) {
@@ -1139,6 +1145,7 @@ void CL_KeyEvent(int key, qboolean down, unsigned time)
     }
 
     if (key >= K_MOUSE1 && key <= K_MOUSE5) {
+        const unsigned int oldButtons = cl.mouseButtons;
         if (down) {
             cl.mouseButtons |= (1 << (key - K_MOUSE1));
         } else {
@@ -1146,6 +1153,9 @@ void CL_KeyEvent(int key, qboolean down, unsigned time)
         }
 
         if (in_guimouse) {
+            if (oldButtons != cl.mouseButtons) {
+                uWinMan.QueueMouseButtonEvent(mouseX, mouseY, cl.mouseButtons);
+            }
             return;
         }
     }
@@ -1160,6 +1170,9 @@ void CL_KeyEvent(int key, qboolean down, unsigned time)
     // escape is always handled special
     if (key == K_ESCAPE) {
         if (down) {
+            if (keys[key].repeats > 1) {
+                return;
+            }
             qboolean wasup = UI_MenuUp();
             UI_DeactiveFloatingWindows();
 
@@ -1168,21 +1181,24 @@ void CL_KeyEvent(int key, qboolean down, unsigned time)
                 return;
             }
 
-            if (cls.realFrametime - last_escape_time <= 1000) {
-                UI_MenuEscape("main");
-                return;
-            }
-
             if (wasup) {
+                cinematicEscapePending = false;
                 UI_MenuEscape("main");
                 return;
             }
 
             if (cl.snap.ps.stats[STAT_CINEMATIC] & 1 && clc.state == CA_ACTIVE) {
-                Cbuf_AddText("skipcinematic\n");
+                if (cinematicEscapePending && time - lastCinematicEscapeTime <= 1000) {
+                    cinematicEscapePending = false;
+                    Cbuf_AddText("skipcinematic\n");
+                } else {
+                    lastCinematicEscapeTime = time;
+                    cinematicEscapePending = true;
+                }
                 return;
             }
 
+            cinematicEscapePending = false;
             if (clc.state <= CA_DISCONNECTED || clc.state == CA_ACTIVE) {
                 UI_MenuEscape("main");
             }
@@ -1195,13 +1211,20 @@ void CL_KeyEvent(int key, qboolean down, unsigned time)
             Message_Key(key);
         } else if (clc.state != CA_DISCONNECTED || menubound[key]) {
             // send the bound action
-            kb = altkeys[key].binding;
-            if (!kb || !altkeys[key].down) {
-                kb = ctrlkeys[key].binding;
-                if (!kb || !ctrlkeys[key].down) {
-                    kb = keys[key].binding;
+            if (keys[key].repeats == 1) {
+                kb = keys[key].binding;
+                if (cl_altbindings->integer && (keys[K_ALT].down || keys[K_INS].down)
+                    && key != K_ALT && key != K_INS && altkeys[key].binding && *altkeys[key].binding) {
+                    kb = altkeys[key].binding;
+                } else if (cl_ctrlbindings->integer && (keys[K_CTRL].down || keys[K_DEL].down)
+                           && key != K_CTRL && key != K_DEL && ctrlkeys[key].binding && *ctrlkeys[key].binding) {
+                    kb = ctrlkeys[key].binding;
+                }
+                if (kb) {
+                    activeBindings[key] = CopyString(kb);
                 }
             }
+            kb = activeBindings[key];
             if (!kb) {
                 if (key >= 200) {
                     Com_Printf("%s is unbound, use controls menu to set.\n", Key_KeynumToString(key));
@@ -1239,21 +1262,7 @@ void CL_KeyEvent(int key, qboolean down, unsigned time)
                 Cbuf_AddText("\n");
             }
         }
-        return;
     }
-
-    if (altkeys[key].down) {
-        kb                = altkeys[key].binding;
-        altkeys[key].down = false;
-        CL_AddKeyUpCommands(key, kb, time);
-    }
-    if (ctrlkeys[key].down) {
-        kb                 = ctrlkeys[key].binding;
-        ctrlkeys[key].down = false;
-        CL_AddKeyUpCommands(key, kb, time);
-    }
-
-    CL_AddKeyUpCommands(key, keys[key].binding, time);
 }
 
 /*
@@ -1292,6 +1301,8 @@ Normal keyboard characters, already shifted / capslocked / etc
 */
 void CL_CharEvent(int key)
 {
+    uWinMan.FlushMouseEvents();
+
     // the console key should never be used as a char
     if (key == '`' || key == '~') {
         return;
@@ -1322,6 +1333,10 @@ void Key_ClearStates(void)
 {
     int i;
 
+    cinematicEscapePending = false;
+    memset(cl.joystickAxis, 0, sizeof(cl.joystickAxis));
+    // Cancel queued clicks before synthesizing key releases.
+    uWinMan.ClearMouseEvents();
     anykeydown = 0;
 
     for (i = 0; i < MAX_KEYS; i++) {

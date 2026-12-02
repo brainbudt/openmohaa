@@ -88,7 +88,7 @@ int skelChannelList_s::GetLocalFromGlobal(int globalChannel) const
         return -1;
     }
 
-    if (globalChannel >= m_numLocalFromGlobal) {
+    if (globalChannel < 0 || globalChannel >= m_numLocalFromGlobal) {
         return -1;
     }
 

@@ -12,7 +12,10 @@ concurrency:
 
 jobs:
   build:
-    name: "Running unit tests"
+    strategy:
+      matrix:
+        rust_core: ["ON", "OFF"]
+    name: "CTest (USE_RUST_CORE=${{ matrix.rust_core }})"
     runs-on: ubuntu-latest
     environment: "testing"
 
@@ -27,29 +30,152 @@ jobs:
       with:
         path: 'source'
 
-    - name: Settings
-      working-directory: ${{github.workspace}}
+    - name: Install Rust toolchain
+      if: matrix.rust_core == 'ON'
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt, clippy
+
+    - name: Cache Rust dependencies
+      if: matrix.rust_core == 'ON'
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: source/rust
+
+    - name: Rust workspace fmt, clippy & tests
+      if: matrix.rust_core == 'ON'
+      working-directory: source/rust
       run: |
-        echo "CMAKE_GENERATOR=Ninja Multi-Config" >> $GITHUB_ENV
-        echo "CC=clang" >> $GITHUB_ENV
-        echo "CXX=clang++" >> $GITHUB_ENV
-        echo "CMAKE_PARAM=--log-level=VERBOSE \
-        -DCMAKE_INSTALL_PREFIX='${{github.workspace}}/install'" \
-        -DUSE_RENDERER_DLOPEN=OFF \
-        -DBUILD_RENDERER_GL2=OFF >> $GITHUB_ENV
+        cargo fmt --check
+        cargo clippy --workspace --all-targets --locked -- -D warnings
+        cargo test --workspace --locked
 
     - name: Configure CMake
-      working-directory: ${{github.workspace}}
+      env:
+        CC: clang
+        CXX: clang++
       run: |
-        cmake -B ./build ${{ env.CMAKE_PARAM }} ./source
+        cmake -S source -B build -G "Ninja Multi-Config" \
+          -DUSE_RUST_CORE=${{ matrix.rust_core }} \
+          -DUSE_RENDERER_DLOPEN=OFF -DBUILD_RENDERER_GL2=OFF
 
     - name: Build
-      working-directory: ${{github.workspace}}
-      run: |
-        cmake --build ${{github.workspace}}/build --config Debug --parallel
+      run: cmake --build build --config Debug --parallel
 
     - name: Test
-      working-directory: ${{github.workspace}}
+      run: ctest --test-dir build -C Debug --output-on-failure --no-tests=error
+
+  renderer-linux:
+    name: "wgpu Renderer (Linux)"
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: awalsh128/cache-apt-pkgs-action@latest
+      name: Install required packages
+      with:
+        packages: pkg-config clang libclang-dev libsdl2-dev
+        version: "${{ runner.os }}-${{ runner.arch }}-renderer-wgpu-v1"
+
+    - uses: actions/checkout@v4
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt, clippy
+
+    - name: Cache Rust dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: rust/renderer-wgpu
+
+    - name: Check & test renderer-wgpu
+      working-directory: rust/renderer-wgpu
       run: |
-        cd "${{github.workspace}}/build"
-        ctest -C Debug --output-on-failure
+        cargo fmt --check
+        cargo clippy --all-targets --locked -- -D warnings
+        cargo test --locked
+
+  renderer-macos:
+    name: "wgpu Renderer (macOS)"
+    runs-on: macos-15
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt, clippy
+
+    - name: Cache Rust dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: rust/renderer-wgpu
+
+    - name: Check, test & build renderer-wgpu
+      working-directory: rust/renderer-wgpu
+      run: |
+        cargo fmt --check
+        cargo clippy --all-targets --locked -- -D warnings
+        cargo test --locked
+        cargo build --release --locked
+
+  macos-app:
+    name: "macOS arm64 App + renderer_wgpu"
+    runs-on: macos-15
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: 'source'
+
+    - name: Install build tools
+      run: brew install flex bison
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: aarch64-apple-darwin
+
+    - name: Cache Rust dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: |
+          source/rust -> build/rust-target
+          source/rust/renderer-wgpu
+
+    - name: Configure CMake
+      run: |
+        cmake -S source -B build -G "Ninja Multi-Config" \
+          -DCMAKE_OSX_ARCHITECTURES=arm64 \
+          -DUSE_RUST_CORE=ON \
+          -DUSE_RENDERER_DLOPEN=ON \
+          -DBUILD_MACOS_APP=ON \
+          -DBUILD_RENDERER_GL2=OFF \
+          -DCMAKE_DISABLE_FIND_PACKAGE_OpenAL=ON \
+          -DBISON_EXECUTABLE="$(brew --prefix bison)/bin/bison"
+
+    - name: Build OpenMoHAA
+      run: cmake --build build --config Release --parallel
+
+    - name: Run CTest
+      run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
+
+    - name: Build renderer_wgpu
+      working-directory: source/rust/renderer-wgpu
+      run: cargo build --release --locked
+
+    - name: Bundle and verify renderer_wgpu
+      run: |
+        cp source/rust/renderer-wgpu/target/release/librenderer_wgpu.dylib \
+          build/Release/openmohaa.app/Contents/MacOS/renderer_wgpu.dylib
+        file build/Release/openmohaa.app/Contents/MacOS/openmohaa \
+          build/Release/openmohaa.app/Contents/MacOS/renderer_wgpu.dylib
+        otool -L build/Release/openmohaa.app/Contents/MacOS/renderer_wgpu.dylib
+
+    - name: Upload macOS arm64 app artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: openmohaa-macos-arm64-wgpu
+        if-no-files-found: error
+        path: build/Release/openmohaa.app

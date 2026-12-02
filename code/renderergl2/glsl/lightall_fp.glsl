@@ -46,6 +46,7 @@ uniform vec4      u_CubeMapInfo;
 #endif
 
 uniform int       u_AlphaTest;
+uniform float     u_AlphaThreshold;
 
 varying vec4      var_TexCoords;
 
@@ -303,12 +304,12 @@ void main()
 	}
 	else if (u_AlphaTest == 2)
 	{
-		if (alpha >= 0.5)
+		if (alpha >= u_AlphaThreshold)
 			discard;
 	}
 	else if (u_AlphaTest == 3)
 	{
-		if (alpha < 0.5)
+		if (alpha < u_AlphaThreshold)
 			discard;
 	}
 

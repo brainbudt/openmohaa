@@ -9,6 +9,10 @@ The following tools are required for all platforms:
 - [SDL2](https://github.com/libsdl-org/SDL/tree/SDL2)
 - [OpenAL SDK](https://github.com/kcat/openal-soft)
 
+The default build also requires a stable Rust toolchain with Cargo and Rust 2024 edition support. Install it with [rustup](https://rustup.rs/) and make sure `rustc` and `cargo` are on your PATH when configuring CMake. To build the C/C++ core alone, configure with `-DUSE_RUST_CORE=OFF`.
+
+Install the Rust standard library for the target before configuring a cross-build. For example, use `rustup target add i686-unknown-linux-gnu` for 32-bit x86 Linux or `rustup target add i686-pc-windows-msvc` for Win32 with MSVC. A universal macOS build requires `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. For a custom toolchain, set `-DMOHAA_RUST_TARGET=<triple>` to the target matching the C compiler and ABI.
+
 The following tools may be useful:
 - [cURL](https://github.com/curl/curl)
 
@@ -81,3 +85,19 @@ afterwards you can can append `-DCURL_ROOT=path\to\curl\install` to specify the 
 - `-DCMAKE_LIB_SUFFIX=suffix` Default suffix to use for the default `lib` directory. For example `-DCMAKE_LIB_SUFFIX=64`.
 
 For other options, check `CMakeLists.txt` file at the root of the project.
+
+## Building the `wgpu` Renderer (`renderer_wgpu`)
+
+The optional `wgpu` renderer plugin (`rust/renderer-wgpu`) targets Metal on macOS, Vulkan on Linux, and DirectX 12 on Windows. Configure OpenMoHAA with `-DUSE_RENDERER_DLOPEN=ON` and build the plugin with Cargo:
+
+```sh
+cd rust/renderer-wgpu
+cargo build --release --locked
+```
+
+Then copy the built library next to the `openmohaa` executable (or inside `openmohaa.app/Contents/MacOS/` on macOS):
+- **macOS:** `target/release/librenderer_wgpu.dylib` → `renderer_wgpu.dylib`
+- **Linux:** `target/release/librenderer_wgpu.so` → `renderer_wgpu.so`
+- **Windows:** `target/release/renderer_wgpu.dll` → `renderer_wgpu.dll`
+
+Launch with `+set cl_renderer wgpu` (and optionally `+set r_wgpu_msaa 4`, `+set r_wgpu_anisotropy 16`, `+set r_wgpu_sharpen 0.35`, `+set r_wgpu_bloom 0.25`, or `+set r_wgpu_rt 1` for experimental hybrid raytracing).

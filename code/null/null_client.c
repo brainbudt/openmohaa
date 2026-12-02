@@ -50,6 +50,9 @@ void CL_ClearButtons( void ) {
 void Key_WriteBindings( fileHandle_t f ) {
 }
 
+void CL_FlushUIEvents( void ) {
+}
+
 void CL_Frame ( int msec ) {
 }
 

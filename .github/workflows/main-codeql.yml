@@ -53,6 +53,9 @@ jobs:
         packages: libopenal-dev libpulse-dev portaudio19-dev libasound2-dev libjack-dev libpipewire-0.3-dev qtbase5-dev libdbus-1-dev
         version: "0.1"
 
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+
     # Setup SDL
     - name: Set up SDL
       id: sdl

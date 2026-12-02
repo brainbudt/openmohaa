@@ -25,11 +25,99 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "lz77.h"
 #include "../qcommon/q_shared.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
+#if defined(USE_RUST_CORE) && !defined(GAME_DLL)
+#    include "mohaa_rust.h"
+#    include <mutex>
+#    ifdef APP_MODULE
+#        include "../sys/sys_loadlib.h"
+#    endif
+#endif
+
 cLZ77 g_lz77;
 
+cLZ77::cLZ77() {}
+
+#if defined(USE_RUST_CORE) && !defined(GAME_DLL)
+namespace {
+struct RustLzOwner {
+    mohaa_lz_t *ptr = nullptr;
+    ~RustLzOwner() {
+        if (ptr) {
+            mohaa_lz_free(ptr);
+            ptr = nullptr;
+        }
+    }
+};
+} // namespace
+
+int cLZ77::Compress(unsigned char *in, size_t in_len, unsigned char *out, size_t out_capacity, size_t *out_len)
+{
+    static std::mutex mutex;
+    static RustLzOwner encoder;
+    const std::lock_guard<std::mutex> lock(mutex);
+
+    *out_len = 0;
+    if (!encoder.ptr) {
+        const auto status = mohaa_lz_create(&encoder.ptr);
+        if (status != MOHAA_OK) {
+            return status;
+        }
+    }
+    return mohaa_lz_compress(encoder.ptr, in, in_len, out, out_capacity, out_len);
+}
+
+int cLZ77::Decompress(unsigned char *in, size_t in_len, unsigned char *out, size_t out_capacity, size_t *out_len)
+{
+    *out_len = 0;
+    return mohaa_lz_decompress(in, in_len, out, out_capacity, out_len);
+}
+
+#ifdef APP_MODULE
+using LzCodec = int (*)(unsigned char *, size_t, unsigned char *, size_t, size_t *);
+
+extern "C" void Sys_BindRustLz(void *module)
+{
+    using BindCodec = void (*)(LzCodec, LzCodec);
+    const auto bind = reinterpret_cast<BindCodec>(Sys_LoadFunction(module, "G_BindRustLz"));
+    if (bind) {
+        bind(
+            [](unsigned char *in, size_t len, unsigned char *out, size_t capacity, size_t *written) {
+                return g_lz77.Compress(in, len, out, capacity, written);
+            },
+            [](unsigned char *in, size_t len, unsigned char *out, size_t capacity, size_t *written) {
+                return g_lz77.Decompress(in, len, out, capacity, written);
+            }
+        );
+    }
+}
+#endif
+#else
+#ifdef USE_RUST_CORE
+// Rust's thread-local storage would pin game.dylib on macOS. Keep the
+// codec in the engine so module destructors run before the game zone is freed.
+using LzCodec = int (*)(unsigned char *, size_t, unsigned char *, size_t, size_t *);
+static LzCodec rustCompress;
+static LzCodec rustDecompress;
+
+static void WarnUnboundRustLz()
+{
+    static const bool warned = [] {
+        std::fputs("WARNING: Rust LZ77 host callbacks are unbound; using the legacy codec.\n", stderr);
+        return true;
+    }();
+    (void)warned;
+}
+
+extern "C" Q_EXPORT void G_BindRustLz(LzCodec compress, LzCodec decompress)
+{
+    rustCompress = compress;
+    rustDecompress = decompress;
+}
+#endif
 unsigned int cLZ77::m_pDictionary[0xffff];
 
 static void copy_bytes(unsigned char *dest, unsigned char *from, size_t length)
@@ -40,8 +128,6 @@ static void copy_bytes(unsigned char *dest, unsigned char *from, size_t length)
         dest[i] = from[i];
     }
 }
-
-cLZ77::cLZ77() {}
 
 unsigned int cLZ77::CompressData(unsigned char *in, size_t in_len, unsigned char *out, size_t *out_len)
 {
@@ -190,8 +276,16 @@ unsigned int cLZ77::CompressData(unsigned char *in, size_t in_len, unsigned char
     return this->in_end - this->ii;
 }
 
-int cLZ77::Compress(unsigned char *in, size_t in_len, unsigned char *out, size_t *out_len)
+int cLZ77::Compress(unsigned char *in, size_t in_len, unsigned char *out, size_t out_capacity, size_t *out_len)
 {
+#ifdef USE_RUST_CORE
+    if (rustCompress) {
+        return rustCompress(in, in_len, out, out_capacity, out_len);
+    }
+    WarnUnboundRustLz();
+#else
+    (void)out_capacity;
+#endif
     byte  *op = out;
     size_t t  = 0;
 
@@ -240,169 +334,98 @@ int cLZ77::Compress(unsigned char *in, size_t in_len, unsigned char *out, size_t
     return 0;
 }
 
-static unsigned int decode_length(unsigned int base, unsigned char *& ip)
+int cLZ77::Decompress(unsigned char *in, size_t in_len, unsigned char *out, size_t out_capacity, size_t *out_len)
 {
-    unsigned int len = base;
-    while (!*ip) {
-        len += 255;
-        ++ip;
-    }
-    return len + *ip++;
-}
-
-int cLZ77::Decompress(unsigned char *in, size_t in_len, unsigned char *out, size_t *out_len)
-{
-    unsigned int   t;
-    unsigned short s;
-
-    ip_end   = &in[in_len];
-    ip       = in;
-    op       = out;
+    if (!out_len) return -1;
     *out_len = 0;
-
-    if (*ip > 17u) {
-        t = *ip++ - 17;
-        if (t <= 3) {
-            copy_bytes(op, ip, t);
-            op += t;
-            ip += t;
-            t = *ip++;
-        } else {
-            copy_bytes(op, ip, t);
-            op += t;
-            ip += t;
-            t = *ip++;
-        }
-    } else {
-        t = *ip++;
+#ifdef USE_RUST_CORE
+    if (rustDecompress) {
+        return rustDecompress(in, in_len, out, out_capacity, out_len);
     }
+    WarnUnboundRustLz();
+#endif
+    if (!in_len) return 0;
+    if (!in || (!out && out_capacity)) return -1;
 
+    size_t src = 0, dst = 0;
+    auto literals = [&](size_t len) {
+        if (len > in_len - src || len > out_capacity - dst) return false;
+        memcpy(out + dst, in + src, len);
+        src += len;
+        dst += len;
+        return true;
+    };
+    auto match = [&](size_t distance, size_t len) {
+        if (distance > dst || len > out_capacity - dst) return false;
+        // Overlapping matches repeat their own prefix (including distance 1).
+        size_t copied = distance < len ? distance : len;
+        memcpy(out + dst, out + dst - distance, copied);
+        while (copied < len) {
+            size_t chunk = copied < len - copied ? copied : len - copied;
+            memcpy(out + dst + copied, out + dst, chunk);
+            copied += chunk;
+        }
+        dst += len;
+        return true;
+    };
+    auto length = [&](unsigned field, size_t base, size_t extra, size_t &len) {
+        len = extra + (field ? field : base);
+        if (field) return true;
+        while (src < in_len) {
+            unsigned value = in[src++];
+            unsigned increment = value ? value : 255;
+            if (len > SIZE_MAX - increment) return false;
+            len += increment;
+            if (value) return true;
+        }
+        return false;
+    };
+
+    unsigned tag = in[src++];
+    if (tag > 17) {
+        if (!literals(tag - 17) || src == in_len) return -1;
+        tag = in[src++];
+    }
     for (;;) {
-        if (t <= 15) {
-            if (t == 0) {
-                t = decode_length(15, ip);
-            }
-
-            memcpy(op, ip, 4);
-            op += 4;
-            ip += 4;
-            t--;
-
-            if (t) {
-                if (t <= 3) {
-                    copy_bytes(op, ip, t);
-                    op += t;
-                    ip += t;
-                } else {
-                    while (t > 3) {
-                        memcpy(op, ip, 4);
-                        op += 4;
-                        ip += 4;
-                        t -= 4;
-                    }
-                    copy_bytes(op, ip, t);
-                    op += t;
-                    ip += t;
-                }
-            }
-
-            t = *ip++;
-            if (t <= 15) {
-                m_pos = op - 2049 - (t >> 2) - 4 * *ip++;
-                *op++ = *m_pos++;
-                *op++ = *m_pos++;
-                *op++ = *m_pos++;
-                continue;
+        size_t len;
+        if (tag <= 15) {
+            if (!length(tag, 15, 3, len) || !literals(len) || src == in_len) return -1;
+            tag = in[src++];
+            if (tag <= 15) {
+                if (src == in_len || !match(2049 + (tag >> 2) + 4 * in[src++], 3)) return -1;
+                continue; // The legacy format reuses this tag for the next literal run.
             }
         }
 
-        while (true) {
-            if (t > 63) {
-                m_pos = op - 1 - ((t >> 2) & 7) - 8 * *ip++;
-                t     = (t >> 5) - 1;
-                *op++ = *m_pos++;
-                *op++ = *m_pos++;
-                copy_bytes(op, m_pos, t);
-                op += t;
-                break;
-            }
-
-            if (t > 31) {
-                t &= 31;
-                if (t == 0) {
-                    t = decode_length(31, ip);
-                }
-
-                m_pos = op - 1;
-                CopyLittleShort(&s, ip);
-                ip += 2;
-                m_pos -= (s >> 2);
+        unsigned tail;
+        if (tag >= 64) {
+            if (src == in_len || !match(1 + ((tag >> 2) & 7) + 8 * in[src++], (tag >> 5) + 1)) return -1;
+            tail = tag & 3;
+        } else {
+            bool nearMatch = tag >= 32;
+            unsigned mask = nearMatch ? 31 : 7;
+            if (!length(tag & mask, mask, 2, len) || in_len - src < 2) return -1;
+            unsigned offset = in[src] | (in[src + 1] << 8);
+            src += 2;
+            size_t distance = offset >> 2;
+            if (nearMatch) {
+                ++distance;
             } else {
-                if (t <= 15) {
-                    m_pos = op - 1 - (t >> 2) - 4 * *ip++;
-                    *op++ = *m_pos++;
-                    *op++ = *m_pos++;
-                    break;
-                }
-
-                m_pos = op - 2048 * (t & 8);
-                t &= 7u;
-                if (t == 0) {
-                    t = decode_length(7, ip);
-                }
-
-                CopyLittleShort(&s, ip);
-                ip += 2;
-                m_pos -= (s >> 2);
-
-                if (m_pos == op) {
-                    *out_len = op - out;
+                distance += (tag & 8) << 11;
+                if (!distance) {
+                    *out_len = dst;
                     return 0;
                 }
-                m_pos -= 0x4000;
+                distance += 0x4000;
             }
-
-            if (t <= 5 || static_cast<size_t>(op - m_pos) <= 3) {
-                *op++ = *m_pos++;
-                *op++ = *m_pos++;
-                copy_bytes(op, m_pos, t);
-                op += t;
-            } else {
-                memcpy(op, m_pos, 4);
-                op += 4;
-                m_pos += 4;
-                t -= 2;
-                while (t > 3) {
-                    memcpy(op, m_pos, 4);
-                    op += 4;
-                    m_pos += 4;
-                    t -= 4;
-                }
-                copy_bytes(op, m_pos, t);
-                op += t;
-            }
-            break;
+            if (!match(distance, len)) return -1;
+            tail = offset & 3;
         }
-
-        t = *(ip - 2) & 3;
-        if (t == 0) {
-            t = *ip++;
-            continue;
-        }
-
-        copy_bytes(op, ip, t);
-        op += t;
-        ip += t;
-        t = *ip++;
+        if ((tail && !literals(tail)) || src == in_len) return -1;
+        tag = in[src++];
     }
-
-    *out_len = op - out;
-    if (ip == ip_end) {
-        return 0;
-    }
-
-    return (ip < ip_end) ? -1 : -2;
 }
+#endif
 
 static unsigned char in[0x40000];
 static unsigned char out[0x41013];
@@ -416,14 +439,14 @@ static void test_compression()
 
     memset(&in, 0, 0x40000);
 
-    if (lz77.Compress(in, sizeof(in), out, &out_len)) {
+    if (lz77.Compress(in, sizeof(in), out, sizeof(out), &out_len)) {
         puts("Compression Failed!");
         return;
     }
 
     printf("Compressed %i bytes into %zi bytes\n", 0x40000, out_len);
 
-    if (lz77.Decompress(out, out_len, in, &in_len)) {
+    if (lz77.Decompress(out, out_len, in, sizeof(in), &in_len)) {
         new_len = in_len;
     } else {
         new_len = in_len;

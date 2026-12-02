@@ -38,6 +38,7 @@ Event W_MouseEntered
     "xpos ypos buttons",
     "Mouse Entered a widget event"
 );
+Event W_MouseCanceled("mouse_canceled", EV_DEFAULT, NULL, NULL, "Cancel a mouse press or drag");
 Event W_LeftMouseDragged
 (
     "left_mousedragged",
@@ -278,7 +279,68 @@ void UIWindowManager::UpdateViews(void)
     }
 }
 
+void UIWindowManager::QueueMouseButtonEvent(int x, int y, unsigned int buttons)
+{
+    if (m_numMouseEvents == ARRAY_LEN(m_mouseEvents)) {
+        m_mouseEventsOverflowed = true;
+        return;
+    }
+    m_mouseEvents[(m_firstMouseEvent + m_numMouseEvents) % ARRAY_LEN(m_mouseEvents)] = {x, y, buttons};
+    ++m_numMouseEvents;
+}
+
+void UIWindowManager::ClearMouseEvents(void)
+{
+    const unsigned int buttons = m_lastbuttons;
+    m_numMouseEvents        = 0;
+    m_mouseEventsOverflowed = false;
+    m_lastbuttons          = 0;
+    cl.mouseButtons        = 0;
+    uid.mouseFlags         = 0;
+
+    if (buttons & 1) {
+        UIWidget *view = getFirstResponder();
+        if (!view) {
+            view = m_oldview;
+        }
+        setFirstResponder(NULL);
+        if (view) {
+            view->ProcessEvent(W_MouseCanceled);
+        }
+    }
+}
+
+void UIWindowManager::FlushMouseEvents(void)
+{
+    if (m_mouseEventsOverflowed) {
+        // An incomplete sequence could turn a later release into a click.
+        ClearMouseEvents();
+    }
+
+    while (m_numMouseEvents) {
+        const MouseButtonEvent event = m_mouseEvents[m_firstMouseEvent];
+        m_firstMouseEvent = (m_firstMouseEvent + 1) % ARRAY_LEN(m_mouseEvents);
+        --m_numMouseEvents;
+        uid.mouseX     = event.x;
+        uid.mouseY     = event.y;
+        uid.mouseFlags = event.buttons;
+        ServiceMouseState();
+    }
+}
+
 void UIWindowManager::ServiceEvents(void)
+{
+    FlushMouseEvents();
+    CL_GetMouseState(&uid.mouseX, &uid.mouseY, &uid.mouseFlags);
+    ServiceMouseState();
+
+    if (!m_cursor) {
+        // initialize the cursor
+        setCursor("gfx/2d/mouse_cursor.tga");
+    }
+}
+
+void UIWindowManager::ServiceMouseState(void)
 {
     UIPoint2D         pos;
     unsigned int      buttons;
@@ -294,29 +356,36 @@ void UIWindowManager::ServiceEvents(void)
         view = getResponder(pos);
     }
 
-    SafePtr<UIWidget> b = m_oldview;
+    const unsigned int lastButtons = m_lastbuttons;
+    const UIPoint2D    oldPos      = m_oldpos;
+    SafePtr<UIWidget>  oldView     = m_oldview;
 
-    if (b != view) {
-        ViewEvent(m_oldview, W_MouseExited, pos, buttons);
-        ViewEvent(view, W_MouseEntered, pos, buttons);
+    m_lastbuttons = buttons;
+    m_oldpos      = pos;
+    m_oldview     = view;
+
+    if (oldView != view) {
+        // Motion to the event coordinates precedes the button transition there.
+        ViewEvent(oldView, W_MouseExited, pos, lastButtons);
+        ViewEvent(view, W_MouseEntered, pos, lastButtons);
     }
 
-    if (m_oldpos != pos) {
-        if ((buttons & 1) && (m_lastbuttons & 1)) {
-            ViewEvent(view, W_LeftMouseDragged, pos, buttons);
+    if (oldPos != pos) {
+        if (lastButtons & 1) {
+            ViewEvent(view, W_LeftMouseDragged, pos, lastButtons);
         }
-        if ((buttons & 2) && (m_lastbuttons & 2)) {
-            ViewEvent(view, W_RightMouseDragged, pos, buttons);
+        if (lastButtons & 2) {
+            ViewEvent(view, W_RightMouseDragged, pos, lastButtons);
         }
-        if ((buttons & 4) && (m_lastbuttons & 4)) {
-            ViewEvent(view, W_CenterMouseDragged, pos, buttons);
+        if (lastButtons & 4) {
+            ViewEvent(view, W_CenterMouseDragged, pos, lastButtons);
         }
-        if (!buttons) {
+        if (!lastButtons && !buttons) {
             ViewEvent(view, W_MouseMoved, pos, 0);
         }
     }
 
-    if ((buttons & 1) != (m_lastbuttons & 1)) {
+    if ((buttons & 1) != (lastButtons & 1)) {
         if (buttons & 1) {
             uii.UI_WantsKeyboard();
             ActivateControl(view);
@@ -325,32 +394,23 @@ void UIWindowManager::ServiceEvents(void)
             ViewEvent(view, W_LeftMouseUp, pos, buttons);
         }
     }
-    if ((buttons & 2) != (m_lastbuttons & 2)) {
+    if ((buttons & 2) != (lastButtons & 2)) {
         if (buttons & 2) {
             ViewEvent(view, W_RightMouseDown, pos, buttons);
         } else {
             ViewEvent(view, W_RightMouseUp, pos, buttons);
         }
     }
-    if ((buttons & 4) != (m_lastbuttons & 4)) {
+    if ((buttons & 4) != (lastButtons & 4)) {
         if (buttons & 4) {
             ViewEvent(view, W_CenterMouseDown, pos, buttons);
         } else {
             ViewEvent(view, W_CenterMouseUp, pos, buttons);
         }
     }
-    if (buttons != m_lastbuttons) {
+    if (buttons != lastButtons) {
         ViewEvent(view, W_AnyMouseDown, pos, buttons);
         ViewEvent(view, W_AnyMouseUp, pos, buttons);
-    }
-
-    m_lastbuttons = buttons;
-    m_oldpos      = pos;
-    m_oldview     = view;
-
-    if (!m_cursor) {
-        // initialize the cursor
-        setCursor("gfx/2d/mouse_cursor.tga");
     }
 }
 
@@ -536,6 +596,26 @@ qboolean UIWindowManager::KeyEvent(int key, unsigned int time)
 {
     UIWidget *selwidget = NULL;
 
+    if (m_bindactive) {
+        m_bindactive->KeyEvent(key, time);
+        return true;
+    }
+
+    switch (key) {
+    case K_PAD0_DPAD_DOWN:  key = K_DOWNARROW;  break;
+    case K_PAD0_DPAD_UP:    key = K_UPARROW;    break;
+    case K_PAD0_DPAD_LEFT:  key = K_LEFTARROW;  break;
+    case K_PAD0_DPAD_RIGHT: key = K_RIGHTARROW; break;
+    case K_PAD0_A:
+        key = K_ENTER;
+        break;
+    case K_PAD0_B:
+    case K_PAD0_BACK:
+        UI_DeactiveFloatingWindows();
+        UI_MenuEscape("main");
+        return true;
+    }
+
     if (key == K_TAB && uii.Sys_IsKeyDown(K_CTRL)) {
         UIWidget *wid;
 
@@ -547,49 +627,40 @@ qboolean UIWindowManager::KeyEvent(int key, unsigned int time)
             }
         }
 
-        if (!selwidget) {
-            selwidget = getFirstChild();
-        }
-
         for (wid = getNextChild(selwidget); wid != NULL; wid = getNextChild(wid)) {
-            if (!(selwidget->m_flags & WF_ALWAYS_BOTTOM) && selwidget->CanActivate()) {
+            if (!(wid->m_flags & WF_ALWAYS_BOTTOM) && wid->CanActivate() && wid->isEnabled()) {
                 ActivateControl(wid);
                 return true;
             }
         }
         for (wid = getFirstChild(); wid != selwidget && wid != NULL; wid = getNextChild(wid)) {
-            if (!(selwidget->m_flags & WF_ALWAYS_BOTTOM) && selwidget->CanActivate()) {
+            if (!(wid->m_flags & WF_ALWAYS_BOTTOM) && wid->CanActivate() && wid->isEnabled()) {
                 ActivateControl(wid);
                 return true;
             }
         }
-    } else {
-        if (m_bindactive) {
-            m_bindactive->KeyEvent(key, time);
-        } else if (!(m_activeControl && m_activeControl->KeyEvent(key, time))
-                   && (key == K_DOWNARROW || key == K_UPARROW)) {
-            selwidget = m_activeControl;
-            if (selwidget && selwidget != this) {
-                for (selwidget = m_activeControl; selwidget != NULL; selwidget = selwidget->getParent()) {
-                    if (selwidget->getParent() == this) {
-                        break;
-                    }
+    } else if (!(m_activeControl && m_activeControl->KeyEvent(key, time)) && (key == K_DOWNARROW || key == K_UPARROW)) {
+        selwidget = m_activeControl;
+        if (selwidget && selwidget != this) {
+            for (selwidget = m_activeControl; selwidget != NULL; selwidget = selwidget->getParent()) {
+                if (selwidget->getParent() == this) {
+                    break;
                 }
             }
+        }
 
-            if (selwidget != NULL) {
-                if (selwidget->isSubclassOf(UIWidgetContainer)) {
-                    UIWidgetContainer *widcon = (UIWidgetContainer *)selwidget;
+        if (selwidget != NULL) {
+            if (selwidget->isSubclassOf(UIWidgetContainer)) {
+                UIWidgetContainer *widcon = (UIWidgetContainer *)selwidget;
 
-                    if (key == K_DOWNARROW) {
-                        selwidget = widcon->GetNextWidgetInOrder();
-                    } else if (key == K_UPARROW) {
-                        selwidget = widcon->GetPrevWidgetInOrder();
-                    }
+                if (key == K_DOWNARROW) {
+                    selwidget = widcon->GetNextWidgetInOrder();
+                } else if (key == K_UPARROW) {
+                    selwidget = widcon->GetPrevWidgetInOrder();
+                }
 
-                    if (selwidget) {
-                        ActivateControl(selwidget);
-                    }
+                if (selwidget) {
+                    ActivateControl(selwidget);
                 }
             }
         }
@@ -921,6 +992,7 @@ void UIWindowManager::Shutdown(void)
     }
 
     m_cursor = NULL;
+    m_cursorname = "";
     IN_FreeCursor();
 
     UIWidget::Shutdown();
@@ -987,6 +1059,7 @@ void UIWindowManager::refreshCursor()
     }
 
     if (uii.Rend_LoadRawImage(m_cursorname.c_str(), &pic, &width, &height)) {
+        // The input backend takes ownership of pic, including on failure.
         IN_SetCursorFromImage(pic, width, height, uii.Rend_FreeRawImage);
     }
 }

@@ -19,6 +19,7 @@ option(BUILD_GAME_LIBRARIES "Build game module libraries" ON)
 option(BUILD_GAME_QVMS "Build game module qvms" ON)
 option(BUILD_STANDALONE "Build binaries for standalone games" OFF)
 
+option(USE_RUST_CORE "Use accelerated Rust core subsystems via mohaa-ffi" ON)
 option(USE_RENDERER_DLOPEN "Dynamically load the renderer(s)" ON)
 option(USE_OPENAL "OpenAL audio" ON)
 option(USE_OPENAL_DLOPEN "Dynamically load OpenAL" ON)
@@ -73,6 +74,10 @@ include(platforms/all)
 include(libraries/all)
 include(deploy/all)
 
+if(USE_RUST_CORE)
+    include(rust)
+endif()
+
 include(version)
 
 include(server)
@@ -82,6 +87,10 @@ include(client)
 include(basegame)
 #include(missionpack)
 include(launcher)
+
+if(BUILD_TESTING)
+    include(tests/all)
+endif()
 
 include(post_configure)
 #include(installer)

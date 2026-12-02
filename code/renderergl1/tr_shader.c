@@ -20,6 +20,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 ===========================================================================
 */
 #include "tr_local.h"
+#include <limits.h>
+#ifdef USE_RUST_CORE
+#include "mohaa_rust_render.h"
+#endif
 
 // tr_shader.c -- this file deals with the parsing and definition of shaders
 
@@ -3793,11 +3797,15 @@ static void ScanAndLoadShaderFiles( void )
 {
     char** shaderFiles;
     char* buffers[MAX_SHADER_FILES];
+#ifdef USE_RUST_CORE
+    size_t sizes[MAX_SHADER_FILES];
+#else
     char* p;
+#endif
     int numShaders;
     int i;
 
-    long sum = 0;
+    size_t capacity;
     // scan for shader files
     shaderFiles = ri.FS_ListFiles("scripts", ".shader", &numShaders);
 
@@ -3811,6 +3819,7 @@ static void ScanAndLoadShaderFiles( void )
         numShaders = MAX_SHADER_FILES;
     }
 
+    capacity = (size_t)numShaders * 2;
     // load and parse shader files
     for (i = 0; i < numShaders; i++)
     {
@@ -3818,14 +3827,29 @@ static void ScanAndLoadShaderFiles( void )
 
         Com_sprintf(filename, sizeof(filename), "scripts/%s", shaderFiles[i]);
         ri.Printf(PRINT_ALL, "...loading '%s'\n", filename);
-        sum += ri.FS_ReadFile(filename, (void**)&buffers[i]);
-        if (!buffers[i]) {
+        long len = ri.FS_ReadFile(filename, (void**)&buffers[i]);
+        if (len < 0 || !buffers[i]) {
             ri.Error(ERR_DROP, "Couldn't load %s", filename);
         }
+        if ((size_t)len > (size_t)INT_MAX - capacity) {
+            ri.Error(ERR_DROP, "Shader scripts exceed addressable memory");
+        }
+        capacity += (size_t)len;
+#ifdef USE_RUST_CORE
+        sizes[i] = (size_t)len;
+#endif
     }
 
     // build single large buffer
-    s_shaderText = ri.Malloc(sum + numShaders * 2);
+    s_shaderText = ri.Malloc((int)capacity);
+#ifdef USE_RUST_CORE
+    if (!mohaa_render_shader_assemble(buffers, sizes, numShaders, s_shaderText, capacity)) {
+        ri.Error(ERR_DROP, "Shader script assembly exceeded its buffer");
+    }
+    for (i = numShaders - 1; i >= 0; --i) {
+        ri.FS_FreeFile(buffers[i]);
+    }
+#else
     s_shaderText[0] = 0;
 
     // free in reverse order, so the temp files are all dumped
@@ -3836,6 +3860,7 @@ static void ScanAndLoadShaderFiles( void )
         ri.FS_FreeFile(buffers[i]);
         buffers[i] = p;
     }
+#endif
 
     COM_Compress(s_shaderText);
     // free up memory

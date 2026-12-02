@@ -185,6 +185,9 @@ private:
     int buttons;
     int new_buttons;
     int server_new_buttons;
+    bool server_jump_pressed;
+    // JUMP is an upmove edge, outside the 16 network button bits.
+    static constexpr int JUMP_CONDITION_MASK = 1 << 16;
 
     float respawn_time;
     int   last_attack_button;
@@ -1220,10 +1223,12 @@ inline void Player::Archive(Archiver& arc)
             currentState_Torso = NULL;
         }
 
+        m_pLegsPainCond = NULL;
+        m_pTorsoPainCond = NULL;
         for (int i = 1; i <= legs_conditionals.NumObjects(); i++) {
             Conditional *c = legs_conditionals.ObjectAt(i);
 
-            if (Q_stricmp(c->getName(), "PAIN") && !c->parmList.NumObjects()) {
+            if (!Q_stricmp(c->getName(), "PAIN") && !c->parmList.NumObjects()) {
                 m_pLegsPainCond = c;
                 break;
             }
@@ -1232,7 +1237,7 @@ inline void Player::Archive(Archiver& arc)
         for (int i = 1; i <= torso_conditionals.NumObjects(); i++) {
             Conditional *c = torso_conditionals.ObjectAt(i);
 
-            if (Q_stricmp(c->getName(), "PAIN") && !c->parmList.NumObjects()) {
+            if (!Q_stricmp(c->getName(), "PAIN") && !c->parmList.NumObjects()) {
                 m_pTorsoPainCond = c;
                 break;
             }
@@ -1240,6 +1245,7 @@ inline void Player::Archive(Archiver& arc)
     }
 
     if (arc.Loading()) {
+        server_jump_pressed = false;
         UpdateWeapons();
         SetViewAngles(v_angle);
     }

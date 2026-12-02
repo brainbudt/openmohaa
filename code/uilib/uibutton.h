@@ -38,6 +38,7 @@ public:
 protected:
     void Pressed(Event *ev);
     void Released(Event *ev);
+    void CancelPress(Event *ev);
     void MouseEntered(Event *ev);
     void MouseExited(Event *ev);
     void Dragged(Event *ev);

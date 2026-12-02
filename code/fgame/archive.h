@@ -69,7 +69,7 @@ protected:
 public:
     ArchiveFile();
     ~ArchiveFile();
-    void        Close();
+    bool        Close(bool commit = true);
     const char *Filename(void);
     qboolean    Compress();
     size_t      Length(void);
@@ -101,6 +101,7 @@ protected:
     void       CheckRead(void);
     void       CheckType(int type);
     int        ReadType(void);
+    bool       ValidObjectIndex(int index);
     fileSize_t ReadSize(void);
     void       CheckSize(int type, fileSize_t size);
     void       ArchiveData(int type, void *data, size_t size);
@@ -125,6 +126,7 @@ public:
     qboolean Loading(void);
     qboolean Saving(void);
     qboolean NoErrors(void);
+    size_t   RemainingReadBytes(void);
 
     void ArchiveVector(Vector *vec);
     void ArchiveQuat(Quat *quat);
