@@ -33,7 +33,41 @@ from typing import NamedTuple
 from PIL import Image, ImageChops
 
 ROOT = Path(__file__).resolve().parents[2]
-CLIENT = ROOT / "build-rust/Release/openmohaa.app/Contents/MacOS/openmohaa"
+EXE_EXT = ".exe" if os.name == "nt" else ""
+SHLIB_EXT = ".dylib" if sys.platform == "darwin" else (".dll" if os.name == "nt" else ".so")
+
+
+def default_build_dir():
+    env_dir = os.environ.get("MOHAA_BUILD_DIR")
+    if env_dir:
+        return Path(env_dir)
+    for name in ("build", "build-rust"):
+        candidate = ROOT / name
+        if (candidate / "CMakeCache.txt").is_file():
+            return candidate
+    for name in ("build", "build-rust"):
+        candidate = ROOT / name
+        if candidate.is_dir():
+            return candidate
+    return ROOT / "build"
+
+
+def find_client(build_dir):
+    build_dir = Path(build_dir)
+    exe_name = "openmohaa" + EXE_EXT
+    for subdir in ("Release", "RelWithDebInfo", "Debug", ""):
+        base = (build_dir / subdir) if subdir else build_dir
+        if sys.platform == "darwin":
+            bundle_exe = base / "openmohaa.app/Contents/MacOS/openmohaa"
+            if bundle_exe.is_file():
+                return bundle_exe
+        candidate = base / exe_name
+        if candidate.is_file():
+            return candidate
+    release = build_dir / "Release"
+    if sys.platform == "darwin" and (release / "openmohaa.app").is_dir():
+        return release / "openmohaa.app/Contents/MacOS/openmohaa"
+    return release / exe_name
 PRELUDE = """
 #ifdef __cplusplus
 extern "C" {
@@ -223,25 +257,47 @@ def command(args, **kwargs):
         raise RuntimeError(f"{args[0]} exited {result.returncode}\n{result.stdout[-3500:]}")
 
 
+def parse_cmake_cache(path):
+    cache = {}
+    for line in path.read_text().splitlines():
+        if "=" in line and not line.startswith(("//", "#")):
+            key, value = line.split("=", 1)
+            cache[key] = value
+    return cache
+
+
 def build_probe(binary, tmp):
+    if sys.platform != "darwin":
+        raise RuntimeError("hit_latency_probe.c uses macOS QuartzCore/Metal hooks and currently requires macOS")
     build = next((p for p in binary.parents if (p / "CMakeCache.txt").is_file()), None)
     if not build or not binary.is_file():
-        raise ValueError("provide a built macOS client inside its CMake build directory")
-    cache = (build / "CMakeCache.txt").read_text()
-    if f"CMAKE_HOME_DIRECTORY:INTERNAL={ROOT}\n" not in cache:
+        raise ValueError("provide a built client inside its CMake build directory")
+    cache_text = (build / "CMakeCache.txt").read_text()
+    if f"CMAKE_HOME_DIRECTORY:INTERNAL={ROOT}\n" not in cache_text:
         raise ValueError("the supplied client must come from this source checkout")
+    cache = parse_cmake_cache(build / "CMakeCache.txt")
+    cc = cache.get("CMAKE_C_COMPILER:FILEPATH") or cache.get("CMAKE_C_COMPILER:STRING") or "cc"
+    cxx = cache.get("CMAKE_CXX_COMPILER:FILEPATH") or cache.get("CMAKE_CXX_COMPILER:STRING") or "c++"
+
     bindir = tmp / "bin"
     bindir.mkdir()
-    for path in binary.parent.glob("*.dylib"):
+    for path in binary.parent.glob(f"*{SHLIB_EXT}"):
         shutil.copy2(path, bindir / path.name)
-    sdl, = (ROOT / "code/thirdparty").glob("SDL2-*/include")
-    lib = bindir / "hit.dylib"
-    command(["clang", "-dynamiclib", "-fblocks", "-install_name", str(lib), "-I", sdl,
-             Path(__file__).with_name("hit_latency_probe.c"), bindir / "libSDL2-2.0.0.dylib",
-             "-framework", "QuartzCore", "-framework", "Foundation", "-o", lib])
+    sdl_headers = sorted((ROOT / "code/thirdparty").glob("SDL2-*/include"))
+    if not sdl_headers:
+        raise RuntimeError("could not locate vendored SDL2 headers under code/thirdparty")
+    sdl_libs = sorted(bindir.glob(f"*SDL2*{SHLIB_EXT}*"))
+    if not sdl_libs:
+        raise RuntimeError(f"could not locate SDL2 shared library ({SHLIB_EXT}) alongside {binary}")
+    lib = bindir / f"hit{SHLIB_EXT}"
+    command([cc, "-dynamiclib", "-fblocks", "-install_name", str(lib), "-I", str(sdl_headers[0]),
+             str(Path(__file__).with_name("hit_latency_probe.c")), str(sdl_libs[0]),
+             "-framework", "QuartzCore", "-framework", "Foundation", "-o", str(lib)])
 
     def build_module(module):
         base = build / f"CMakeFiles/{module}.dir"
+        if not (base / "flags.make").is_file() or not (base / "link.txt").is_file():
+            raise RuntimeError(f"expected Unix Makefiles build metadata in {base}")
         flags = (base / "flags.make").read_text()
         link = shlex.split((base / "link.txt").read_text())
         if module == "openmohaa" and (build / link[link.index("-o") + 1]).resolve() != binary:
@@ -254,15 +310,16 @@ def build_probe(binary, tmp):
             for group in ("DEFINES", "INCLUDES", "FLAGS"):
                 opts += shlex.split(re.search(rf"^{lang}_{group} = (.*)$", flags, re.M)[1])
             obj = tmp / (src.name + ".o")
-            command(["c++" if cpp else "cc", *opts, "-iquote", src.parent, "-x", "c++" if cpp else "c",
-                     "-c", "-", "-o", obj], cwd=build, input=instrument(path, src.read_text()))
+            command([cxx if cpp else cc, *opts, "-iquote", str(src.parent), "-x", "c++" if cpp else "c",
+                     "-c", "-", "-o", str(obj)], cwd=build, input=instrument(path, src.read_text()))
             link[link.index(f"CMakeFiles/{module}.dir/code/{path}.o")] = str(obj)
-        link[link.index("-o") + 1] = str(bindir / (module if module == "openmohaa" else module + ".dylib"))
-        command([*link, lib], cwd=build)
+        out_name = (module + EXE_EXT) if module == "openmohaa" else (module + SHLIB_EXT)
+        link[link.index("-o") + 1] = str(bindir / out_name)
+        command([*link, str(lib)], cwd=build)
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         list(pool.map(build_module, UNITS))
-    return bindir / "openmohaa"
+    return bindir / ("openmohaa" + EXE_EXT)
 
 
 @dataclass(frozen=True)
@@ -471,7 +528,10 @@ def run(binary, data, home, case, shot, maxfps):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=CLIENT)
+    parser.add_argument("--build-dir", type=Path, default=default_build_dir(),
+                        help="CMake build directory used to locate the client binary (or set MOHAA_BUILD_DIR)")
+    parser.add_argument("--binary", type=Path, default=None,
+                        help="path to openmohaa executable (auto-detected from --build-dir if omitted)")
     parser.add_argument("--gamedata", type=Path, default=ROOT.parent / "gamedata")
     parser.add_argument("--game", type=int, choices=(0, 1), default=1)
     parser.add_argument("--map")
@@ -484,6 +544,8 @@ def main():
     parser.add_argument("--json", action="store_true", help="write JSON to stdout and table to stderr")
     parser.add_argument("--output", type=Path, help="save full per-shot JSON")
     args = parser.parse_args()
+    if args.binary is None:
+        args.binary = find_client(args.build_dir)
     if not 1 <= args.shots <= 65535 or min(args.sv_fps, args.snaps, args.maxfps) < 1:
         parser.error("invalid sample count or rate")
     if args.map and not re.fullmatch(r"[a-zA-Z0-9_/-]+", args.map):

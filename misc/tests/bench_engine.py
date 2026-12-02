@@ -5,14 +5,41 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
+import queue
 import re
-import selectors
 import statistics
 import subprocess
 import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+EXE_EXT = ".exe" if os.name == "nt" else ""
+
+
+def default_build_dir():
+    env_dir = os.environ.get("MOHAA_BUILD_DIR")
+    if env_dir:
+        return Path(env_dir)
+    for name in ("build", "build-rust"):
+        candidate = ROOT / name
+        if (candidate / "CMakeCache.txt").is_file():
+            return candidate
+    for name in ("build", "build-rust"):
+        candidate = ROOT / name
+        if candidate.is_dir():
+            return candidate
+    return ROOT / "build"
+
+
+def find_server(build_dir):
+    build_dir = Path(build_dir)
+    exe_name = "omohaaded" + EXE_EXT
+    for subdir in ("Release", "RelWithDebInfo", "Debug", ""):
+        candidate = (build_dir / subdir / exe_name) if subdir else (build_dir / exe_name)
+        if candidate.is_file():
+            return candidate
+    return build_dir / "Release" / exe_name
 cases = {
     "dm/mohdm1": (0, 1, "map"),
     "m3l1a": (0, 0, "spmap"),
@@ -39,23 +66,46 @@ def run(label, binary, map_name, serial, options):
         output = bytearray()
         init = None
         timed_out = False
-        with selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ)
-            while True:
-                remaining = options.timeout - (time.perf_counter_ns() - start) / 1e9
-                if remaining <= 0 or not selector.select(remaining):
-                    timed_out = True
-                    process.kill()
-                    output.extend(process.stdout.read())
-                    break
-                block = os.read(process.stdout.fileno(), 65536)
-                if not block:
-                    break
-                old_end = len(output)
-                output.extend(block)
-                if init is None and output.find(ready, max(0, old_end - len(ready))) >= 0:
-                    init = (time.perf_counter_ns() - start) / 1e6
+        chunks = queue.Queue()
+
+        def reader():
+            try:
+                while True:
+                    block = process.stdout.read1(65536) if hasattr(process.stdout, "read1") else process.stdout.read(65536)
+                    ts = time.perf_counter_ns()
+                    if not block:
+                        break
+                    chunks.put((ts, block))
+            finally:
+                chunks.put(None)
+
+        thread = threading.Thread(target=reader, daemon=True)
+        thread.start()
+        while True:
+            remaining = options.timeout - (time.perf_counter_ns() - start) / 1e9
+            if remaining <= 0:
+                timed_out = True
+                process.kill()
+                break
+            try:
+                item = chunks.get(timeout=remaining)
+            except queue.Empty:
+                timed_out = True
+                process.kill()
+                break
+            if item is None:
+                break
+            ts, block = item
+            old_end = len(output)
+            output.extend(block)
+            if init is None and output.find(ready, max(0, old_end - len(ready))) >= 0:
+                init = (ts - start) / 1e6
         result = process.wait()
+        thread.join(timeout=5)
+        while not chunks.empty():
+            item = chunks.get_nowait()
+            if item is not None:
+                output.extend(item[1])
         total = (time.perf_counter_ns() - start) / 1e6
         process.stdout.close()
     log = options.output / f"{map_name.replace('/', '_')}-{label}-{serial}.log"
@@ -73,11 +123,19 @@ def main():
     cli.add_argument("maps", nargs="+", choices=tuple(cases))
     cli.add_argument("--pairs", type=int, default=9)
     cli.add_argument("--timeout", type=int, default=15)
-    cli.add_argument("--baseline", type=Path, default=ROOT / "build-baseline/Release/omohaaded", help="baseline server executable")
-    cli.add_argument("--rust", type=Path, default=ROOT / "build-rust/Release/omohaaded", help="candidate server executable")
+    cli.add_argument("--build-dir", type=Path, default=default_build_dir(),
+                     help="candidate CMake build directory (or set MOHAA_BUILD_DIR)")
+    cli.add_argument("--baseline", type=Path, default=None, help="baseline server executable")
+    cli.add_argument("--rust", type=Path, default=None, help="candidate server executable")
     cli.add_argument("--gamedata", type=Path, default=ROOT.parent / "gamedata")
-    cli.add_argument("--output", type=Path, default=ROOT / "build-rust" / os.environ.get("MOHAA_BENCH_OUTPUT", "benchmark"))
+    cli.add_argument("--output", type=Path, default=None)
     options = cli.parse_args()
+    if options.baseline is None:
+        options.baseline = find_server(ROOT / "build-baseline")
+    if options.rust is None:
+        options.rust = find_server(options.build_dir)
+    if options.output is None:
+        options.output = options.build_dir / os.environ.get("MOHAA_BENCH_OUTPUT", "benchmark")
     if min(options.pairs, options.timeout) < 1:
         cli.error("--pairs and --timeout must be positive")
     options.output.mkdir(exist_ok=True, parents=True)

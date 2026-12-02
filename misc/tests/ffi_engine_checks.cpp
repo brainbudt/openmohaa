@@ -6,6 +6,22 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#ifdef MOHAA_FFI_STANDALONE_TEST
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+#ifdef USE_RUST_CORE
+#include "mohaa_rust.h"
+#endif
+#endif
 
 extern int msg_hData[];
 
@@ -67,6 +83,7 @@ static void check_huff() {
     std::fprintf(stderr, "Huffman parity: all 256 symbols at offsets 0–7, fields of 1–4 bytes\n");
 }
 
+#ifndef MOHAA_FFI_STANDALONE_TEST
 static void check_pk3() {
     const char *path = Cmd_Argv(1);
     byte *whole = nullptr;
@@ -110,3 +127,342 @@ extern "C" void run_ffi_engine_checks() {
     check_huff();
     check_pk3();
 }
+#else
+
+static cvar_t s_shownet_cvar{};
+static cvar_t s_protocol_cvar{};
+extern "C" {
+cvar_t *cl_shownet   = &s_shownet_cvar;
+cvar_t *com_protocol = &s_protocol_cvar;
+}
+
+static void check_msg_spans_and_adaptive() {
+    byte payload[320];
+    for (size_t i = 0; i < sizeof(payload); ++i) {
+        payload[i] = static_cast<byte>((i * 73 + 19) & 0xff);
+    }
+
+    // Huffman-encoded and OOB span round-trips at every bit alignment
+    for (int oob = 0; oob <= 1; ++oob) {
+        for (int prefix = 0; prefix < 8; ++prefix) {
+            byte wire[1024]{};
+            msg_t msg;
+            if (oob) {
+                MSG_InitOOB(&msg, wire, sizeof(wire));
+            } else {
+                MSG_Init(&msg, wire, sizeof(wire));
+            }
+            if (prefix && !oob) {
+                MSG_WriteBits(&msg, (1 << prefix) - 1, prefix);
+            }
+            MSG_WriteData(&msg, payload, sizeof(payload));
+            require(!msg.overflowed, "span write overflow");
+
+            MSG_BeginReading(&msg);
+            if (oob) {
+                MSG_BeginReadingOOB(&msg);
+            } else if (prefix) {
+                require(MSG_ReadBits(&msg, prefix) == (1 << prefix) - 1, "span prefix");
+            }
+            byte decoded[sizeof(payload)]{};
+            MSG_ReadData(&msg, decoded, static_cast<int>(sizeof(decoded)));
+            require(!memcmp(decoded, payload, sizeof(payload)), "span round-trip");
+        }
+    }
+
+    // Adaptive Huffman packet compression round-trip (offset = 12, SV_ENCODE_START)
+    constexpr int kOffset = 12;
+    byte packet[1024]{};
+    for (int i = 0; i < kOffset; ++i) {
+        packet[i] = static_cast<byte>(0xa0 + i);
+    }
+    const char *text = "OpenMoHAA Rust FFI adaptive Huffman round-trip verification payload! ";
+    const size_t textLen = std::strlen(text);
+    size_t bodyLen = 0;
+    for (int rep = 0; rep < 6; ++rep) {
+        std::memcpy(packet + kOffset + bodyLen, text, textLen);
+        bodyLen += textLen;
+    }
+    std::vector<byte> original(packet, packet + kOffset + bodyLen);
+
+    msg_t msg;
+    MSG_Init(&msg, packet, sizeof(packet));
+    msg.cursize = static_cast<int>(original.size());
+    Huff_Compress(&msg, kOffset);
+    require(msg.cursize > kOffset && msg.cursize < static_cast<int>(original.size()), "adaptive compression shrank body");
+    Huff_Decompress(&msg, kOffset);
+    require(msg.cursize == static_cast<int>(original.size()), "adaptive decompressed length");
+    require(!memcmp(packet, original.data(), original.size()), "adaptive decompressed bytes");
+    std::fprintf(stderr, "MSG span & adaptive Huffman checks passed\n");
+}
+
+static void check_entity_delta() {
+    for (const int protocol : {6, static_cast<int>(protocol_e::PROTOCOL_MOH), static_cast<int>(protocol_e::PROTOCOL_MOHTA_MIN)}) {
+        s_protocol_cvar.integer = protocol;
+
+        entityState_t from{};
+        entityState_t to{};
+        from.number    = 17;
+        to.number      = 17;
+        to.eType       = 3;
+        to.eFlags      = 0x15;
+        to.modelindex  = 42;
+        to.solid       = 0x00102030;
+        to.scale       = 1.25f;
+        to.netorigin[0] = 128.5f;
+        to.netorigin[1] = -256.25f;
+        to.netorigin[2] = 64.0f;
+        to.netangles[0] = 15.0f;
+        to.netangles[1] = 90.0f;
+        to.netangles[2] = 0.0f;
+        to.frameInfo[0].index  = 7;
+        to.frameInfo[0].time   = 0.5f;
+        to.frameInfo[0].weight = 1.0f;
+
+        // No-change delta (force = qfalse) emits nothing
+        byte emptyBuf[256]{};
+        msg_t emptyMsg;
+        MSG_Init(&emptyMsg, emptyBuf, sizeof(emptyBuf));
+        MSG_WriteDeltaEntity(&emptyMsg, &from, &from, qfalse, 0.05f);
+        require(!emptyMsg.overflowed && emptyMsg.bit == 0 && emptyMsg.cursize == 0, "no-change entity delta");
+
+        // Compare Rust delta path (force = qfalse) vs C reference path (force = qtrue)
+        byte rustWire[1024]{};
+        byte cWire[1024]{};
+        msg_t rustMsg, cMsg;
+        MSG_Init(&rustMsg, rustWire, sizeof(rustWire));
+        MSG_Init(&cMsg, cWire, sizeof(cWire));
+        MSG_WriteDeltaEntity(&rustMsg, &from, &to, qfalse, 0.05f);
+        MSG_WriteDeltaEntity(&cMsg, &from, &to, qtrue, 0.05f);
+        require(!rustMsg.overflowed && !cMsg.overflowed, "entity delta overflow");
+        require(rustMsg.bit == cMsg.bit && rustMsg.cursize == cMsg.cursize, "entity delta bit/size parity");
+        require(!memcmp(rustWire, cWire, (rustMsg.bit + 7) / 8), "entity delta wire parity");
+
+        // Decode round-trip
+        MSG_BeginReading(&rustMsg);
+        const int readNum = MSG_ReadEntityNum(&rustMsg);
+        require(readNum == to.number, "entity delta number");
+        entityState_t decoded{};
+        MSG_ReadDeltaEntity(&rustMsg, &from, &decoded, readNum, 0.05f);
+        require(decoded.number == to.number && decoded.eType == to.eType && decoded.modelindex == to.modelindex,
+                "entity delta core fields");
+        require(decoded.solid == to.solid && decoded.eFlags == to.eFlags, "entity delta flags/solid");
+        require(std::fabs(decoded.netorigin[0] - to.netorigin[0]) < 0.25f &&
+                std::fabs(decoded.netorigin[1] - to.netorigin[1]) < 0.25f &&
+                std::fabs(decoded.netorigin[2] - to.netorigin[2]) < 0.25f, "entity delta netorigin");
+        require(std::fabs(decoded.origin[0] - to.netorigin[0]) < 0.25f &&
+                std::fabs(decoded.origin[1] - to.netorigin[1]) < 0.25f &&
+                std::fabs(decoded.origin[2] - to.netorigin[2]) < 0.25f, "entity delta origin");
+    }
+    std::fprintf(stderr, "Entity delta parity (protocols 6, 8, 15) passed\n");
+}
+
+#ifdef USE_RUST_CORE
+static uint32_t crc32_ieee(const uint8_t *data, size_t len) {
+    uint32_t crc = 0xffffffffu;
+    for (size_t i = 0; i < len; ++i) {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b) {
+            crc = (crc & 1u) ? ((crc >> 1) ^ 0xedb88320u) : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+
+static void push_u16(std::vector<uint8_t> &out, uint16_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xffu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+}
+
+static void push_u32(std::vector<uint8_t> &out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xffu));
+    out.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
+    out.push_back(static_cast<uint8_t>((v >> 16) & 0xffu));
+    out.push_back(static_cast<uint8_t>((v >> 24) & 0xffu));
+}
+
+static std::vector<uint8_t> build_stored_zip(const std::vector<std::pair<std::string, std::vector<uint8_t>>> &entries) {
+    std::vector<uint8_t> zip;
+    struct CentralEntry {
+        std::string name;
+        uint32_t crc;
+        uint32_t size;
+        uint32_t offset;
+    };
+    std::vector<CentralEntry> central;
+    for (const auto &entry : entries) {
+        const uint32_t offset = static_cast<uint32_t>(zip.size());
+        const uint32_t size   = static_cast<uint32_t>(entry.second.size());
+        const uint32_t crc    = crc32_ieee(entry.second.data(), entry.second.size());
+        push_u32(zip, 0x04034b50u); // local file header
+        push_u16(zip, 20);          // version needed
+        push_u16(zip, 0);           // flags
+        push_u16(zip, 0);           // method = STORED
+        push_u16(zip, 0);           // mod time
+        push_u16(zip, 0);           // mod date
+        push_u32(zip, crc);
+        push_u32(zip, size);
+        push_u32(zip, size);
+        push_u16(zip, static_cast<uint16_t>(entry.first.size()));
+        push_u16(zip, 0);           // extra len
+        zip.insert(zip.end(), entry.first.begin(), entry.first.end());
+        zip.insert(zip.end(), entry.second.begin(), entry.second.end());
+        central.push_back({entry.first, crc, size, offset});
+    }
+
+    const uint32_t cdOffset = static_cast<uint32_t>(zip.size());
+    for (const auto &c : central) {
+        push_u32(zip, 0x02014b50u); // central directory header
+        push_u16(zip, 20);
+        push_u16(zip, 20);
+        push_u16(zip, 0);
+        push_u16(zip, 0);
+        push_u16(zip, 0);
+        push_u16(zip, 0);
+        push_u32(zip, c.crc);
+        push_u32(zip, c.size);
+        push_u32(zip, c.size);
+        push_u16(zip, static_cast<uint16_t>(c.name.size()));
+        push_u16(zip, 0);
+        push_u16(zip, 0);
+        push_u16(zip, 0);
+        push_u16(zip, 0);
+        push_u32(zip, 0);
+        push_u32(zip, c.offset);
+        zip.insert(zip.end(), c.name.begin(), c.name.end());
+    }
+
+    const uint32_t cdSize = static_cast<uint32_t>(zip.size()) - cdOffset;
+    push_u32(zip, 0x06054b50u); // end of central directory
+    push_u16(zip, 0);
+    push_u16(zip, 0);
+    push_u16(zip, static_cast<uint16_t>(central.size()));
+    push_u16(zip, static_cast<uint16_t>(central.size()));
+    push_u32(zip, cdSize);
+    push_u32(zip, cdOffset);
+    push_u16(zip, 0);
+    return zip;
+}
+
+static void check_synthetic_pk3_ffi() {
+    std::vector<uint8_t> mapBytes(65536);
+    uint32_t state = 0x51a9c3u;
+    for (size_t i = 0; i < mapBytes.size(); ++i) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        mapBytes[i] = static_cast<uint8_t>(state & 0xffu);
+    }
+    const std::string shaderText = "textures/test/brick\n{\n\tmap textures/test/brick.tga\n}\n";
+    const std::vector<uint8_t> shaderBytes(shaderText.begin(), shaderText.end());
+    const std::vector<uint8_t> zipBytes = build_stored_zip({
+        {"maps/test_level.bsp", mapBytes},
+        {"scripts/test.shader", shaderBytes},
+    });
+
+#ifdef _WIN32
+    const unsigned long pid = static_cast<unsigned long>(_getpid());
+#else
+    const unsigned long pid = static_cast<unsigned long>(getpid());
+#endif
+    const std::filesystem::path pk3Path =
+        std::filesystem::temp_directory_path() / ("mohaa_ffi_check_" + std::to_string(pid) + ".pk3");
+    struct TempGuard {
+        std::filesystem::path path;
+        ~TempGuard() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } guard{pk3Path};
+
+    {
+        std::ofstream out(pk3Path, std::ios::binary | std::ios::trunc);
+        require(out.good(), "create synthetic pk3");
+        out.write(reinterpret_cast<const char *>(zipBytes.data()), static_cast<std::streamsize>(zipBytes.size()));
+        require(out.good(), "write synthetic pk3");
+    }
+
+#ifdef _WIN32
+    const std::string pathStr = pk3Path.u8string();
+#else
+    const std::string pathStr = pk3Path.string();
+#endif
+
+    mohaa_pak_t *pak = nullptr;
+    require(mohaa_pak_open(pathStr.c_str(), pathStr.size(), &pak) == MOHAA_OK && pak != nullptr, "mohaa_pak_open");
+
+    size_t count = 0;
+    require(mohaa_pak_entry_count(pak, &count) == MOHAA_OK && count == 2, "mohaa_pak_entry_count");
+
+    size_t mapOrdinal = 999;
+    const char *mixedQuery = "/MaPs\\Test_Level.BSP";
+    require(mohaa_pak_find(pak, mixedQuery, std::strlen(mixedQuery), &mapOrdinal) == MOHAA_OK && mapOrdinal == 0,
+            "mohaa_pak_find normalized");
+
+    mohaa_pak_entry_t info{};
+    require(mohaa_pak_entry_info(pak, mapOrdinal, &info) == MOHAA_OK, "mohaa_pak_entry_info");
+    require(info.uncompressed_size == mapBytes.size() && info.compressed_size == mapBytes.size(), "entry sizes");
+    require(info.method == MOHAA_PAK_STORED && info.is_dir == 0, "entry method/dir");
+    require(info.crc32 == crc32_ieee(mapBytes.data(), mapBytes.size()), "entry crc32");
+
+    uint32_t checksum = 0, pureChecksum = 0;
+    require(mohaa_pak_checksum(pak, &checksum) == MOHAA_OK && checksum != 0, "mohaa_pak_checksum");
+    require(mohaa_pak_pure_checksum(pak, 0x12345678u, &pureChecksum) == MOHAA_OK && pureChecksum != 0,
+            "mohaa_pak_pure_checksum");
+
+    std::vector<uint8_t> smallBuf(16);
+    size_t written = 0;
+    require(mohaa_pak_read_all(pak, mapOrdinal, smallBuf.data(), smallBuf.size(), &written) == MOHAA_ERR_CAPACITY,
+            "mohaa_pak_read_all capacity error");
+
+    std::vector<uint8_t> whole(mapBytes.size());
+    require(mohaa_pak_read_all(pak, mapOrdinal, whole.data(), whole.size(), &written) == MOHAA_OK &&
+            written == mapBytes.size() && whole == mapBytes, "mohaa_pak_read_all match");
+
+    mohaa_pak_reader_t *r1 = nullptr;
+    mohaa_pak_reader_t *r2 = nullptr;
+    require(mohaa_pak_reader_open(pak, mapOrdinal, &r1) == MOHAA_OK && r1 != nullptr, "reader_open r1");
+    require(mohaa_pak_reader_open(pak, mapOrdinal, &r2) == MOHAA_OK && r2 != nullptr, "reader_open r2");
+
+    // Verify readers retain the archive mapping after mohaa_pak_free
+    require(mohaa_pak_free(pak) == MOHAA_OK, "mohaa_pak_free");
+    pak = nullptr;
+
+    uint64_t rlen = 0;
+    require(mohaa_pak_reader_len(r1, &rlen) == MOHAA_OK && rlen == mapBytes.size(), "reader_len");
+
+    for (const uint64_t offset : {40000ULL, 1024ULL, 60000ULL, 15ULL, static_cast<uint64_t>(mapBytes.size() - 32)}) {
+        uint64_t pos = 0;
+        require(mohaa_pak_reader_seek_abs(r1, offset) == MOHAA_OK, "reader seek");
+        require(mohaa_pak_reader_tell(r1, &pos) == MOHAA_OK && pos == offset, "reader tell");
+        uint8_t chunk[32]{};
+        size_t nread = 0;
+        require(mohaa_pak_reader_read(r1, chunk, sizeof(chunk), &nread) == MOHAA_OK && nread == sizeof(chunk),
+                "reader read");
+        require(!memcmp(chunk, mapBytes.data() + offset, sizeof(chunk)), "reader bytes match");
+    }
+
+    // Independent cursor check on r2
+    uint64_t pos1 = 0, pos2 = 0;
+    require(mohaa_pak_reader_tell(r1, &pos1) == MOHAA_OK && pos1 == mapBytes.size(), "r1 at EOF");
+    require(mohaa_pak_reader_tell(r2, &pos2) == MOHAA_OK && pos2 == 0, "r2 still at 0");
+    uint8_t eofProbe[8]{};
+    size_t eofRead = 99;
+    require(mohaa_pak_reader_read(r1, eofProbe, sizeof(eofProbe), &eofRead) == MOHAA_OK && eofRead == 0, "r1 EOF");
+
+    require(mohaa_pak_reader_close(r1) == MOHAA_OK, "close r1");
+    require(mohaa_pak_reader_close(r2) == MOHAA_OK, "close r2");
+    std::fprintf(stderr, "Synthetic PK3 FFI checks passed\n");
+}
+#endif
+
+int main() {
+    check_huff();
+    check_msg_spans_and_adaptive();
+    check_entity_delta();
+#ifdef USE_RUST_CORE
+    check_synthetic_pk3_ffi();
+#endif
+    return 0;
+}
+#endif

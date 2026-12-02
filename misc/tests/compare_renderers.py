@@ -21,9 +21,42 @@ import time
 from PIL import Image, ImageChops, ImageStat
 
 ROOT = Path(__file__).resolve().parents[2]
-CLIENT = ROOT / "build-rust/Release/openmohaa.app/Contents/MacOS/openmohaa"
+EXE_EXT = ".exe" if os.name == "nt" else ""
 SCENES = ("main", "training", "dm/mohdm1")
 RENDERERS = ("opengl1", "wgpu", "opengl2")
+
+
+def default_build_dir():
+    env_dir = os.environ.get("MOHAA_BUILD_DIR")
+    if env_dir:
+        return Path(env_dir)
+    for name in ("build", "build-rust"):
+        candidate = ROOT / name
+        if (candidate / "CMakeCache.txt").is_file():
+            return candidate
+    for name in ("build", "build-rust"):
+        candidate = ROOT / name
+        if candidate.is_dir():
+            return candidate
+    return ROOT / "build"
+
+
+def find_client(build_dir):
+    build_dir = Path(build_dir)
+    exe_name = "openmohaa" + EXE_EXT
+    for subdir in ("Release", "RelWithDebInfo", "Debug", ""):
+        base = (build_dir / subdir) if subdir else build_dir
+        if sys.platform == "darwin":
+            bundle_exe = base / "openmohaa.app/Contents/MacOS/openmohaa"
+            if bundle_exe.is_file():
+                return bundle_exe
+        candidate = base / exe_name
+        if candidate.is_file():
+            return candidate
+    release = build_dir / "Release"
+    if sys.platform == "darwin" and (release / "openmohaa.app").is_dir():
+        return release / "openmohaa.app/Contents/MacOS/openmohaa"
+    return release / exe_name
 
 
 def window_frame(pid, home, width, height):
@@ -71,7 +104,8 @@ def capture(args, output, scene, renderer):
                         g_gametype=int(scene.startswith("dm/")), name="RendererTest")
         if scene.startswith("dm/"):
             settings.update(cheats=1, thereisnomonkey=1)
-        cmd = [args.binary.resolve()]
+        binary = args.binary.resolve()
+        cmd = [str(binary)]
         for name, value in settings.items():
             cmd.extend(("+set", name, str(value)))
         if scene != "main":
@@ -82,7 +116,7 @@ def capture(args, output, scene, renderer):
             env["MOHAA_WGPU_DUMP_PNG"] = str(dump)
         deadline = time.monotonic() + args.timeout
         with log.open("wb") as stream:
-            proc = subprocess.Popen(cmd, cwd=cmd[0].parent, env=env, stdin=subprocess.DEVNULL,
+            proc = subprocess.Popen(cmd, cwd=binary.parent, env=env, stdin=subprocess.DEVNULL,
                                     stdout=stream, stderr=subprocess.STDOUT)
 
             def wait_for(description, check):
@@ -181,10 +215,12 @@ def pixel_metrics(img):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--binary", type=Path, default=CLIENT,
-                        help="path to openmohaa binary (default is the macOS .app bundle; pass explicitly on Linux)")
+    parser.add_argument("--build-dir", type=Path, default=default_build_dir(),
+                        help="CMake build directory used to locate the client binary (or set MOHAA_BUILD_DIR)")
+    parser.add_argument("--binary", type=Path, default=None,
+                        help="path to openmohaa executable (auto-detected from --build-dir if omitted)")
     parser.add_argument("--gamedata", type=Path, default=ROOT.parent / "gamedata")
-    parser.add_argument("--output", type=Path, default=ROOT / "build-rust/renderer-comparisons")
+    parser.add_argument("--output", type=Path, default=None)
     parser.add_argument("--renderers", nargs="+", choices=RENDERERS, default=RENDERERS)
     parser.add_argument("--scenes", nargs="+", choices=SCENES, default=SCENES)
     parser.add_argument("--width", type=int, default=1280)
@@ -197,6 +233,12 @@ def main():
     parser.add_argument("--window-capture", action="store_true",
                         help="capture both renderers via macOS WindowServer (requires screen recording access and Swift)")
     args = parser.parse_args()
+    if args.binary is None:
+        args.binary = find_client(args.build_dir)
+    if args.output is None:
+        args.output = args.build_dir / "renderer-comparisons"
+    if os.name == "nt":
+        parser.error("compare_renderers.py requires POSIX FIFOs (macOS or Linux)")
     if "opengl1" not in args.renderers:
         parser.error("--renderers must include opengl1 as the comparison reference")
     if args.window_capture and (sys.platform != "darwin" or args.jpeg or args.fullscreen):

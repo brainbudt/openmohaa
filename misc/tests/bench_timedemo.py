@@ -19,13 +19,42 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 HEADER = re.compile(r"# (\d+) frames [\d.]+ seconds ([\d.]+) fps .+ ms")
+EXE_EXT = ".exe" if os.name == "nt" else ""
+
+
+def default_build_dir():
+    env_dir = os.environ.get("MOHAA_BUILD_DIR")
+    if env_dir:
+        return Path(env_dir)
+    for name in ("build", "build-rust"):
+        candidate = ROOT / name
+        if (candidate / "CMakeCache.txt").is_file():
+            return candidate
+    for name in ("build", "build-rust"):
+        candidate = ROOT / name
+        if candidate.is_dir():
+            return candidate
+    return ROOT / "build"
 
 
 def client(build):
-    release = ROOT / build / "Release"
+    build_dir = Path(build)
+    if not build_dir.is_absolute():
+        build_dir = ROOT / build_dir
+    exe_name = "openmohaa" + EXE_EXT
+    for subdir in ("Release", "RelWithDebInfo", "Debug", ""):
+        base = (build_dir / subdir) if subdir else build_dir
+        if sys.platform == "darwin":
+            bundle_exe = base / "openmohaa.app/Contents/MacOS/openmohaa"
+            if bundle_exe.is_file():
+                return bundle_exe
+        candidate = base / exe_name
+        if candidate.is_file():
+            return candidate
+    release = build_dir / "Release"
     if sys.platform == "darwin" and (release / "openmohaa.app").is_dir():
         return release / "openmohaa.app/Contents/MacOS/openmohaa"
-    return release / ("openmohaa.exe" if os.name == "nt" else "openmohaa")
+    return release / exe_name
 
 
 def read_frames(log):
@@ -53,7 +82,7 @@ def run(binary, label, serial, args, output):
     stem = f"{label}-{serial}"
     console = output / f"{stem}.console.log"
     with tempfile.TemporaryDirectory(prefix="mohaa-timedemo-") as home:
-        cmd = [binary, "+set", "fs_homepath", home, "+set", "fs_basepath", args.gamedata.resolve(),
+        cmd = [str(binary), "+set", "fs_homepath", home, "+set", "fs_basepath", str(args.gamedata.resolve()),
                "+set", "com_target_game", str(args.game), "+set", "net_enabled", "0",
                "+set", "r_swapInterval", "0", "+set", "com_maxfps", "0"]
         for key, value in args.set:
@@ -78,15 +107,23 @@ def run(binary, label, serial, args, output):
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("demo", help="demo name inside the game's demos/ directory")
-    cli.add_argument("--baseline", type=Path, default=client("build-baseline"), help="baseline client executable")
-    cli.add_argument("--rust", type=Path, default=client("build-rust"), help="candidate client executable")
+    cli.add_argument("--build-dir", type=Path, default=default_build_dir(),
+                     help="candidate CMake build directory (or set MOHAA_BUILD_DIR)")
+    cli.add_argument("--baseline", type=Path, default=None, help="baseline client executable")
+    cli.add_argument("--rust", type=Path, default=None, help="candidate client executable")
     cli.add_argument("--gamedata", type=Path, default=ROOT.parent / "gamedata")
-    cli.add_argument("--output", type=Path, default=ROOT / "build-rust/timedemo", help="parent directory for run logs")
+    cli.add_argument("--output", type=Path, default=None, help="parent directory for run logs")
     cli.add_argument("--pairs", type=int, default=5, help="measured pairs after one warm-up pair")
     cli.add_argument("--timeout", type=int, default=120, help="seconds per client invocation")
     cli.add_argument("--game", type=int, choices=[0, 1, 2], default=0)
     cli.add_argument("--set", nargs=2, action="append", default=[], metavar=("CVAR", "VALUE"))
     args = cli.parse_args()
+    if args.baseline is None:
+        args.baseline = client(ROOT / "build-baseline")
+    if args.rust is None:
+        args.rust = client(args.build_dir)
+    if args.output is None:
+        args.output = args.build_dir / "timedemo"
     if min(args.timeout, args.pairs) < 1:
         cli.error("--pairs and --timeout must be positive")
     variants = [("baseline", args.baseline.resolve()), ("rust", args.rust.resolve())]

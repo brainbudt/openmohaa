@@ -4341,6 +4341,455 @@ void UI_TestListCtrl_f(void)
     }
 }
 
+class UIRendererButton : public UIButton
+{
+    str    m_matchCvar;
+    str    m_matchValue;
+    UColor m_hoverBgColor;
+    UColor m_activeBgColor;
+    UColor m_activeFgColor;
+
+    bool IsSelectedValue(void) const
+    {
+        if (!m_matchCvar.length()) {
+            return false;
+        }
+        const char *cur = CvarGetForUI(m_matchCvar.c_str(), "");
+        if (!Q_stricmp(m_matchCvar.c_str(), "r_wgpu_msaa")) {
+            const int curSamples = atoi(cur);
+            const int target     = atoi(m_matchValue.c_str());
+            return target >= 2 ? (curSamples >= 2) : (curSamples < 2);
+        }
+        return !Q_stricmp(cur, m_matchValue.c_str());
+    }
+
+public:
+    CLASS_PROTOTYPE(UIRendererButton);
+
+    UIRendererButton()
+        : m_hoverBgColor(0.24f, 0.28f, 0.20f, 0.96f)
+        , m_activeBgColor(0.32f, 0.36f, 0.22f, 0.98f)
+        , m_activeFgColor(1.0f, 0.94f, 0.62f, 1.0f)
+    {
+    }
+
+    void SetMatchCvar(const char *cvar, const char *value)
+    {
+        m_matchCvar  = cvar;
+        m_matchValue = value;
+    }
+
+    void DrawPressed(void) override
+    {
+        UIRect2D clientFrame = getClientFrame();
+
+        if (clientFrame.size.width > 2.0f && clientFrame.size.height > 2.0f) {
+            DrawBox(
+                1.0f,
+                1.0f,
+                clientFrame.size.width - 2.0f,
+                clientFrame.size.height - 2.0f,
+                m_activeBgColor,
+                m_local_alpha
+            );
+        }
+
+        if (m_borderStyle != border_none) {
+            Draw3DBox(clientFrame, true, m_border_color, m_local_alpha);
+        }
+
+        m_font->setColor(m_activeFgColor);
+        m_font->setAlpha(m_local_alpha);
+
+        clientFrame.pos.x += 1;
+        clientFrame.pos.y += 1;
+
+        m_font->PrintJustified(
+            clientFrame,
+            m_iFontAlignmentHorizontal,
+            m_iFontAlignmentVertical,
+            m_title.c_str(),
+            getVirtualScale()
+        );
+    }
+
+    void DrawUnpressed(void) override
+    {
+        const bool selected    = IsSelectedValue();
+        UIRect2D   clientFrame = getClientFrame();
+
+        if ((selected || m_hovermaterial_active) && clientFrame.size.width > 2.0f && clientFrame.size.height > 2.0f) {
+            DrawBox(
+                1.0f,
+                1.0f,
+                clientFrame.size.width - 2.0f,
+                clientFrame.size.height - 2.0f,
+                selected ? m_activeBgColor : m_hoverBgColor,
+                m_local_alpha
+            );
+        }
+
+        m_font->setColor(selected ? m_activeFgColor : m_foreground_color);
+        m_font->setAlpha(m_local_alpha);
+
+        m_font->PrintJustified(
+            clientFrame,
+            m_iFontAlignmentHorizontal,
+            m_iFontAlignmentVertical,
+            m_title.c_str(),
+            getVirtualScale()
+        );
+    }
+};
+
+CLASS_DECLARATION(UIButton, UIRendererButton, NULL) {
+    {NULL, NULL}
+};
+
+class UIRendererFloatLabel : public UILabel
+{
+public:
+    CLASS_PROTOTYPE(UIRendererFloatLabel);
+
+    void Draw(void) override
+    {
+        char buf[16];
+        Com_sprintf(buf, sizeof(buf), "%.2f", UI_GetCvarFloat(m_cvarname.c_str(), 0.0f));
+        m_font->setColor(
+            UColor(m_foreground_color.r, m_foreground_color.g, m_foreground_color.b, m_foreground_color.a * m_local_alpha)
+        );
+        m_font->PrintJustified(
+            getClientFrame(),
+            m_iFontAlignmentHorizontal,
+            m_iFontAlignmentVertical,
+            buf,
+            getVirtualScale()
+        );
+    }
+};
+
+CLASS_DECLARATION(UILabel, UIRendererFloatLabel, NULL) {
+    {NULL, NULL}
+};
+
+static UIRendererButton *UI_MakeRendererButton(
+    UIWidget   *parent,
+    float       x,
+    float       y,
+    float       w,
+    float       h,
+    const char *name,
+    const char *title,
+    const char *command,
+    const char *matchCvar  = NULL,
+    const char *matchValue = NULL
+)
+{
+    UIRendererButton *btn = new UIRendererButton;
+    btn->InitFrame(parent, x, y, w, h, border_3D, "verdana-12");
+
+    Event evVirtualRes(EV_Layout_VirtualRes);
+    evVirtualRes.AddInteger(1);
+    btn->ProcessEvent(evVirtualRes);
+
+    btn->setName(name);
+    btn->setTitle(title);
+    btn->SetDontLocalize();
+    btn->setBackgroundColor(UColor(0.14f, 0.16f, 0.12f, 0.92f), true);
+    btn->setForegroundColor(UColor(0.95f, 0.92f, 0.80f, 1.0f));
+    btn->setFontHorizontalAlignment(FONT_JUSTHORZ_CENTER);
+    btn->setFontVerticalAlignment(FONT_JUSTVERT_CENTER);
+    btn->LinkCommand(command);
+
+    Event evClickSound("clicksound");
+    evClickSound.AddString("sound/menu/apply.wav");
+    btn->ProcessEvent(evClickSound);
+
+    if (matchCvar && matchValue) {
+        btn->SetMatchCvar(matchCvar, matchValue);
+    }
+
+    return btn;
+}
+
+static void UI_AddLinkString(UILabel *label, const char *value, const char *display)
+{
+    Event ev("linkstring");
+    ev.AddString(value);
+    ev.AddString(display);
+    label->ProcessEvent(ev);
+}
+
+/*
+====================
+UI_RendererOptions_f
+====================
+*/
+static void UI_RendererOptions_f(void)
+{
+    if (UI_ConsoleIsOpen()) {
+        UI_CloseConsole();
+    }
+
+    UI_PushMenu("renderer_options");
+}
+
+/*
+====================
+UI_CreateRendererOptionsMenu
+====================
+*/
+static void UI_CreateRendererOptionsMenu(void)
+{
+    // Ensure wgpu cvars exist with matching defaults/flags even when another renderer is active.
+    Cvar_Get("r_wgpu_msaa", "4", CVAR_ARCHIVE | CVAR_LATCH);
+    Cvar_Get("r_wgpu_anisotropy", "16", CVAR_ARCHIVE | CVAR_LATCH);
+    Cvar_Get("r_wgpu_bloom", "0.25", CVAR_ARCHIVE);
+    Cvar_Get("r_wgpu_sharpen", "0.35", CVAR_ARCHIVE);
+    Cvar_Get("r_wgpu_rt", "0", CVAR_ARCHIVE);
+
+    if (menuManager.FindMenu("renderer_options")) {
+        return;
+    }
+
+    Event evVirtualRes(EV_Layout_VirtualRes);
+    evVirtualRes.AddInteger(1);
+
+    UIWidgetContainer *container = new UIWidgetContainer;
+    container->setName("renderer_options");
+    container->setDirection(D_NONE);
+    container->setAlwaysOnBottom(true);
+    container->InitFrame(NULL, 0, 0, 640, 480);
+    container->ProcessEvent(evVirtualRes);
+
+    Event evBgFill(EV_Layout_BGFill);
+    evBgFill.AddFloat(0.0f);
+    evBgFill.AddFloat(0.0f);
+    evBgFill.AddFloat(0.0f);
+    evBgFill.AddFloat(0.72f);
+    container->ProcessEvent(evBgFill);
+
+    // Main dialog panel
+    UILabel *panel = new UILabel;
+    panel->InitFrame(container, 40, 34, 560, 412, border_3D, "verdana-12");
+    panel->ProcessEvent(evVirtualRes);
+    panel->setName("renderer_options_panel");
+    panel->setBackgroundColor(UColor(0.09f, 0.11f, 0.09f, 0.94f), true);
+    panel->setForegroundColor(UWhite);
+
+    // Title
+    UILabel *title = new UILabel;
+    title->InitFrame(container, 56, 46, 528, 28, border_none, "facfont-20");
+    title->ProcessEvent(evVirtualRes);
+    title->setName("renderer_options_title");
+    title->SetLabel("RENDERER & WGPU SETTINGS");
+    title->SetDontLocalize();
+    title->setBackgroundColor(UColor(0, 0, 0, 0), false);
+    title->setForegroundColor(UColor(0.95f, 0.88f, 0.62f, 1.0f));
+    title->setFontHorizontalAlignment(FONT_JUSTHORZ_CENTER);
+    title->setFontVerticalAlignment(FONT_JUSTVERT_CENTER);
+
+    // Active renderer status
+    const char *activeRenderer = cls.glconfig.renderer_string[0] ? cls.glconfig.renderer_string : "Unknown";
+    UILabel    *status         = new UILabel;
+    status->InitFrame(container, 56, 76, 528, 18, border_none, "verdana-12");
+    status->ProcessEvent(evVirtualRes);
+    status->setName("renderer_options_status");
+    status->SetLabel(va("Active: %s", activeRenderer));
+    status->SetDontLocalize();
+    status->setBackgroundColor(UColor(0, 0, 0, 0), false);
+    status->setForegroundColor(UColor(0.76f, 0.78f, 0.74f, 1.0f));
+    status->setFontHorizontalAlignment(FONT_JUSTHORZ_CENTER);
+    status->setFontVerticalAlignment(FONT_JUSTVERT_CENTER);
+
+    auto makeRowLabel = [&](float y, const char *name, const char *text) {
+        UILabel *lbl = new UILabel;
+        lbl->InitFrame(container, 58, y, 162, 24, border_none, "verdana-12");
+        lbl->ProcessEvent(evVirtualRes);
+        lbl->setName(name);
+        lbl->SetLabel(text);
+        lbl->SetDontLocalize();
+        lbl->setBackgroundColor(UColor(0, 0, 0, 0), false);
+        lbl->setForegroundColor(UColor(0.92f, 0.92f, 0.88f, 1.0f));
+        lbl->setFontHorizontalAlignment(FONT_JUSTHORZ_LEFT);
+        lbl->setFontVerticalAlignment(FONT_JUSTVERT_CENTER);
+        return lbl;
+    };
+
+    auto makeValueBox = [&](float y, const char *name, const char *cvarName, bool isFloat) -> UILabel * {
+        UILabel *val = isFloat ? static_cast<UILabel *>(new UIRendererFloatLabel) : new UILabel;
+        val->InitFrame(container, 226, y, 104, 24, border_indent, "verdana-12");
+        val->ProcessEvent(evVirtualRes);
+        val->setName(name);
+        val->SetDontLocalize();
+        val->setBackgroundColor(UColor(0.05f, 0.06f, 0.05f, 0.90f), true);
+        val->setForegroundColor(UColor(0.96f, 0.92f, 0.72f, 1.0f));
+        val->setFontHorizontalAlignment(FONT_JUSTHORZ_CENTER);
+        val->setFontVerticalAlignment(FONT_JUSTVERT_CENTER);
+        if (cvarName) {
+            val->LinkCvar(cvarName);
+        }
+        return val;
+    };
+
+    // Row 1: Renderer Backend (cl_renderer)
+    float y = 112.0f;
+#ifdef USE_RENDERER_DLOPEN
+    makeRowLabel(y, "lbl_renderer", "Renderer Backend *");
+    UILabel *valRenderer = makeValueBox(y, "val_renderer", "cl_renderer", false);
+    UI_AddLinkString(valRenderer, "wgpu", "wgpu");
+    UI_AddLinkString(valRenderer, "opengl1", "opengl1");
+    UI_AddLinkString(valRenderer, "opengl2", "opengl2");
+    UI_MakeRendererButton(container, 340, y, 116, 24, "btn_rend_wgpu", "wgpu", "set cl_renderer wgpu", "cl_renderer", "wgpu");
+    UI_MakeRendererButton(
+        container, 466, y, 116, 24, "btn_rend_gl1", "opengl1", "set cl_renderer opengl1", "cl_renderer", "opengl1"
+    );
+#else
+    makeRowLabel(y, "lbl_renderer", "Renderer Backend");
+    UILabel *valRenderer = makeValueBox(y, "val_renderer", NULL, false);
+    valRenderer->SetLabel("Static");
+#endif
+
+    // Row 2: MSAA (r_wgpu_msaa)
+    y = 150.0f;
+    makeRowLabel(y, "lbl_msaa", "MSAA *");
+    UILabel *valMsaa = makeValueBox(y, "val_msaa", "r_wgpu_msaa", false);
+    UI_AddLinkString(valMsaa, "0", "Off");
+    UI_AddLinkString(valMsaa, "1", "Off");
+    UI_AddLinkString(valMsaa, "2", "4x MSAA");
+    UI_AddLinkString(valMsaa, "4", "4x MSAA");
+    UI_MakeRendererButton(container, 340, y, 116, 24, "btn_msaa_off", "Off", "set r_wgpu_msaa 1", "r_wgpu_msaa", "1");
+    UI_MakeRendererButton(container, 466, y, 116, 24, "btn_msaa_4x", "4x MSAA", "set r_wgpu_msaa 4", "r_wgpu_msaa", "4");
+
+    // Row 3: Anisotropic Filtering (r_wgpu_anisotropy)
+    y = 188.0f;
+    makeRowLabel(y, "lbl_aniso", "Anisotropy *");
+    UILabel *valAniso = makeValueBox(y, "val_aniso", "r_wgpu_anisotropy", false);
+    UI_AddLinkString(valAniso, "1", "1x (Off)");
+    UI_AddLinkString(valAniso, "2", "2x");
+    UI_AddLinkString(valAniso, "4", "4x");
+    UI_AddLinkString(valAniso, "8", "8x");
+    UI_AddLinkString(valAniso, "16", "16x");
+    UI_MakeRendererButton(container, 340, y, 56, 24, "btn_af_1", "1x", "set r_wgpu_anisotropy 1", "r_wgpu_anisotropy", "1");
+    UI_MakeRendererButton(container, 402, y, 56, 24, "btn_af_4", "4x", "set r_wgpu_anisotropy 4", "r_wgpu_anisotropy", "4");
+    UI_MakeRendererButton(container, 464, y, 56, 24, "btn_af_8", "8x", "set r_wgpu_anisotropy 8", "r_wgpu_anisotropy", "8");
+    UI_MakeRendererButton(container, 526, y, 56, 24, "btn_af_16", "16x", "set r_wgpu_anisotropy 16", "r_wgpu_anisotropy", "16");
+
+    // Row 4: Bloom (r_wgpu_bloom, live)
+    y = 226.0f;
+    makeRowLabel(y, "lbl_bloom", "Bloom");
+    makeValueBox(y, "val_bloom", "r_wgpu_bloom", true);
+    UISlider *bloomSlider = new UISlider;
+    bloomSlider->InitFrame(container, 340, y + 4, 242, 16, border_indent, "verdana-12");
+    bloomSlider->ProcessEvent(evVirtualRes);
+    bloomSlider->setName("slider_bloom");
+    bloomSlider->setBackgroundColor(UColor(0.06f, 0.08f, 0.06f, 0.90f), true);
+    bloomSlider->setForegroundColor(UWhite);
+    bloomSlider->setMaterial(uWinMan.RegisterShader("textures/menu/slider"));
+    bloomSlider->LinkCvar("r_wgpu_bloom");
+    bloomSlider->setType(SLIDER_FLOAT);
+    bloomSlider->setRange(0.0f, 1.0f);
+    bloomSlider->setStep(0.05f);
+
+    // Row 5: Sharpening (r_wgpu_sharpen, live)
+    y = 264.0f;
+    makeRowLabel(y, "lbl_sharpen", "Sharpening");
+    makeValueBox(y, "val_sharpen", "r_wgpu_sharpen", true);
+    UISlider *sharpenSlider = new UISlider;
+    sharpenSlider->InitFrame(container, 340, y + 4, 242, 16, border_indent, "verdana-12");
+    sharpenSlider->ProcessEvent(evVirtualRes);
+    sharpenSlider->setName("slider_sharpen");
+    sharpenSlider->setBackgroundColor(UColor(0.06f, 0.08f, 0.06f, 0.90f), true);
+    sharpenSlider->setForegroundColor(UWhite);
+    sharpenSlider->setMaterial(uWinMan.RegisterShader("textures/menu/slider"));
+    sharpenSlider->LinkCvar("r_wgpu_sharpen");
+    sharpenSlider->setType(SLIDER_FLOAT);
+    sharpenSlider->setRange(0.0f, 1.0f);
+    sharpenSlider->setStep(0.05f);
+
+    // Row 6: Hybrid Raytracing (r_wgpu_rt, live)
+    y = 302.0f;
+    makeRowLabel(y, "lbl_rt", "Raytracing (RT)");
+    UILabel *valRt = makeValueBox(y, "val_rt", "r_wgpu_rt", false);
+    UI_AddLinkString(valRt, "0", "Off");
+    UI_AddLinkString(valRt, "1", "On");
+    UI_AddLinkString(valRt, "2", "High");
+    UI_MakeRendererButton(container, 340, y, 76, 24, "btn_rt_0", "Off", "set r_wgpu_rt 0", "r_wgpu_rt", "0");
+    UI_MakeRendererButton(container, 423, y, 76, 24, "btn_rt_1", "On", "set r_wgpu_rt 1", "r_wgpu_rt", "1");
+    UI_MakeRendererButton(container, 506, y, 76, 24, "btn_rt_2", "High", "set r_wgpu_rt 2", "r_wgpu_rt", "2");
+
+    // Footnotes
+    UILabel *note = new UILabel;
+    note->InitFrame(container, 58, 346, 524, 18, border_none, "verdana-12");
+    note->ProcessEvent(evVirtualRes);
+    note->setName("lbl_note");
+    note->SetLabel("* Renderer, MSAA and Anisotropy changes restart video on Apply.");
+    note->SetDontLocalize();
+    note->setBackgroundColor(UColor(0, 0, 0, 0), false);
+    note->setForegroundColor(UColor(0.74f, 0.76f, 0.70f, 1.0f));
+    note->setFontHorizontalAlignment(FONT_JUSTHORZ_CENTER);
+    note->setFontVerticalAlignment(FONT_JUSTVERT_CENTER);
+
+    UILabel *hint = new UILabel;
+    hint->InitFrame(container, 58, 366, 524, 16, border_none, "verdana-12");
+    hint->ProcessEvent(evVirtualRes);
+    hint->setName("lbl_hint");
+    hint->SetLabel("Console commands: wgpu_menu / renderer_options");
+    hint->SetDontLocalize();
+    hint->setBackgroundColor(UColor(0, 0, 0, 0), false);
+    hint->setForegroundColor(UColor(0.60f, 0.62f, 0.58f, 1.0f));
+    hint->setFontHorizontalAlignment(FONT_JUSTHORZ_CENTER);
+    hint->setFontVerticalAlignment(FONT_JUSTVERT_CENTER);
+
+    // Bottom action bar
+    UI_MakeRendererButton(container, 58, 398, 116, 28, "btn_back", "Back", "popmenu 1");
+    UI_MakeRendererButton(container, 194, 398, 116, 28, "btn_apply", "Apply", "ui_checkrestart; popmenu 0");
+    UI_MakeRendererButton(container, 330, 398, 116, 28, "btn_vid_restart", "Vid Restart", "popmenu 0; vid_restart");
+    UI_MakeRendererButton(container, 466, 398, 116, 28, "btn_defaults", "Defaults", "ui_resetcvars");
+
+    Menu *menu = new Menu("renderer_options");
+    menu->setFullscreen(qfalse);
+    menu->setVidMode(-1);
+    menu->AddMenuItem(container);
+    menu->ForceHide();
+}
+
+/*
+====================
+UI_InjectVideoOptionsRendererButton
+====================
+*/
+static void UI_InjectVideoOptionsRendererButton(void)
+{
+#ifdef USE_RENDERER_DLOPEN
+    Menu *videoMenu = menuManager.FindMenu("video_options");
+    if (!videoMenu || videoMenu->GetNamedWidget("wgpu_renderer_btn")) {
+        return;
+    }
+
+    UIWidget *container = videoMenu->GetContainerWidget();
+    if (!container || !container->isVirtual()) {
+        return;
+    }
+
+    // Retail video_options (AA, Spearhead, Breakthrough) places Back at x=8..104,
+    // Apply at x=280..376, and Default Settings at x=536..632 along y=448..472.
+    // Place the Renderer / WGPU entry cleanly centered in the 160px gap [376..536].
+    UIRendererButton *btn = UI_MakeRendererButton(
+        container,
+        392,
+        448,
+        128,
+        24,
+        "wgpu_renderer_btn",
+        "Renderer / WGPU",
+        "pushmenu renderer_options"
+    );
+    btn->setShow(false);
+    videoMenu->AddMenuItem(btn);
+#endif
+}
+
 class StatsUpdater : public Listener
 {
 public:
@@ -5153,6 +5602,8 @@ void CL_ShutdownUI(void)
     Cmd_RemoveCommand("devcon");
     Cmd_RemoveCommand("+statistics");
     Cmd_RemoveCommand("-statistics");
+    Cmd_RemoveCommand("wgpu_menu");
+    Cmd_RemoveCommand("renderer_options");
 
     for (int i = 0; i < hudList.NumObjects(); i++) {
         hudList.RemoveObjectAt(i);
@@ -5369,6 +5820,8 @@ void CL_InitializeUI(void)
     Cmd_AddCommand("gotoreturnmenu", UI_PushReturnMenu_f);
     Cmd_AddCommand("salesscreen", UI_SalesScreen_f);
     Cmd_AddCommand("launchgamespy", UI_LaunchGameSpy_f);
+    Cmd_AddCommand("wgpu_menu", UI_RendererOptions_f);
+    Cmd_AddCommand("renderer_options", UI_RendererOptions_f);
 
     if (developer->integer) {
         UColor bgColor;
@@ -5448,6 +5901,9 @@ void CL_InitializeUI(void)
     FS_FreeFileList(filenames);
 
     uWinMan.CreateMenus();
+
+    UI_CreateRendererOptionsMenu();
+    UI_InjectVideoOptionsRendererButton();
 
     // find the crosshair
     // Removed in 2.0

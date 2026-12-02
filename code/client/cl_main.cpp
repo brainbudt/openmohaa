@@ -3200,16 +3200,30 @@ void CL_InitRef( void ) {
 #define RENDERER_ARCH_DLL_EXT DLL_SUFFIX DLL_EXT
 
 #ifdef USE_RENDERER_DLOPEN
-	cl_renderer = Cvar_Get("cl_renderer", "opengl1", CVAR_ARCHIVE | CVAR_LATCH);
+	cl_renderer = Cvar_Get("cl_renderer", "wgpu", CVAR_ARCHIVE | CVAR_LATCH);
 
+	qboolean triedOpenGL1 = !strcmp(cl_renderer->string, "opengl1");
 	Com_sprintf(dllName, sizeof(dllName), "renderer_%s" RENDERER_ARCH_DLL_EXT, cl_renderer->string);
 
-	if(!(rendererLib = Sys_LoadDll(dllName, qfalse)) && strcmp(cl_renderer->string, cl_renderer->resetString))
+	rendererLib = Sys_LoadDll(dllName, qfalse);
+	if(!rendererLib && strcmp(cl_renderer->string, cl_renderer->resetString))
 	{
 		Com_Printf("failed:\n\"%s\"\n", Sys_LibraryError());
 		Cvar_ForceReset("cl_renderer");
+		if(!strcmp(cl_renderer->string, "opengl1"))
+		{
+			triedOpenGL1 = qtrue;
+		}
 
 		Com_sprintf(dllName, sizeof(dllName), "renderer_%s" RENDERER_ARCH_DLL_EXT, cl_renderer->resetString);
+		rendererLib = Sys_LoadDll(dllName, qfalse);
+	}
+
+	if(!rendererLib && !triedOpenGL1)
+	{
+		Com_Printf("failed:\n\"%s\"\nFalling back to \"opengl1\" renderer for this session...\n", Sys_LibraryError());
+
+		Com_sprintf(dllName, sizeof(dllName), "renderer_opengl1" RENDERER_ARCH_DLL_EXT);
 		rendererLib = Sys_LoadDll(dllName, qfalse);
 	}
 
