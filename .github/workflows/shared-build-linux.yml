@@ -4,7 +4,7 @@
 # Ubuntu 22.04
 #
 # Using this version instead of 24.04 to use a lower GLIBC version (2.34).
-# ARM is used for more efficiency, and x64 is used for legacy architectures like PowerPC.
+# ARM is used for ARM64 and cross-builds; x64 is used for native amd64 (with wgpu) and legacy PowerPC.
 ##########################
 name: "Linux Builds"
 
@@ -25,13 +25,13 @@ jobs:
     strategy:
       matrix:
         architecture: [
-          {name: 'amd64',   os: "ubuntu-22.04-arm", package: 'x86-64-linux-gnu',      triple: 'x86_64-linux-gnu',      rust_target: 'x86_64-unknown-linux-gnu'},
-          {name: 'i686',    os: "ubuntu-22.04-arm", package: 'i686-linux-gnu',        triple: 'i686-linux-gnu',        rust_target: 'i686-unknown-linux-gnu'},
-          {name: 'arm64',   os: "ubuntu-22.04-arm", package: 'aarch64-linux-gnu',     triple: 'aarch64-linux-gnu',     rust_target: 'aarch64-unknown-linux-gnu'},
-          {name: 'armhf',   os: "ubuntu-22.04-arm", package: 'arm-linux-gnueabihf',   triple: 'arm-linux-gnueabihf',   rust_target: 'arm-unknown-linux-gnueabihf'},
-          {name: 'powerpc', os: "ubuntu-22.04",     package: 'powerpc-linux-gnu',     triple: 'powerpc-linux-gnu',     rust_target: 'powerpc-unknown-linux-gnu'},
-          {name: 'ppc64',   os: "ubuntu-22.04",     package: 'powerpc64-linux-gnu',   triple: 'powerpc64-linux-gnu',   rust_target: 'powerpc64-unknown-linux-gnu'},
-          {name: 'ppc64el', os: "ubuntu-22.04-arm", package: 'powerpc64le-linux-gnu', triple: 'powerpc64le-linux-gnu', rust_target: 'powerpc64le-unknown-linux-gnu'}
+          {name: 'amd64',   os: "ubuntu-22.04",     package: 'x86-64-linux-gnu',      triple: 'x86_64-linux-gnu',      rust_target: 'x86_64-unknown-linux-gnu',      wgpu: true},
+          {name: 'i686',    os: "ubuntu-22.04-arm", package: 'i686-linux-gnu',        triple: 'i686-linux-gnu',        rust_target: 'i686-unknown-linux-gnu',        wgpu: false},
+          {name: 'arm64',   os: "ubuntu-22.04-arm", package: 'aarch64-linux-gnu',     triple: 'aarch64-linux-gnu',     rust_target: 'aarch64-unknown-linux-gnu',     wgpu: true},
+          {name: 'armhf',   os: "ubuntu-22.04-arm", package: 'arm-linux-gnueabihf',   triple: 'arm-linux-gnueabihf',   rust_target: 'arm-unknown-linux-gnueabihf',   wgpu: false},
+          {name: 'powerpc', os: "ubuntu-22.04",     package: 'powerpc-linux-gnu',     triple: 'powerpc-linux-gnu',     rust_target: 'powerpc-unknown-linux-gnu',     wgpu: false},
+          {name: 'ppc64',   os: "ubuntu-22.04",     package: 'powerpc64-linux-gnu',   triple: 'powerpc64-linux-gnu',   rust_target: 'powerpc64-unknown-linux-gnu',   wgpu: false},
+          {name: 'ppc64el', os: "ubuntu-22.04-arm", package: 'powerpc64le-linux-gnu', triple: 'powerpc64le-linux-gnu', rust_target: 'powerpc64le-unknown-linux-gnu', wgpu: false}
         ]
 
     name: "Building for platform linux-${{matrix.architecture.name}}"
@@ -57,6 +57,11 @@ jobs:
       run: |
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends flex bison ninja-build cmake clang libpulse-dev portaudio19-dev libasound2-dev libjack-dev libpipewire-0.3-dev qtbase5-dev libdbus-1-dev
+
+    - name: Install wgpu renderer packages
+      if: matrix.architecture.wgpu
+      run: |
+        sudo apt-get install -y --no-install-recommends pkg-config libclang-dev
 
     - name: Settings
       working-directory: ${{github.workspace}}
@@ -221,8 +226,9 @@ jobs:
         -DOPENAL_LIBRARY='${{github.workspace}}/thirdparties/soft-oal' \
         -DOPENAL_INCLUDE_DIR='${{github.workspace}}/thirdparties/soft-oal/install/include' \
         -DCURL_ROOT='${{github.workspace}}/thirdparties/curl/install' \
-        -DUSE_RENDERER_DLOPEN=OFF \
+        -DUSE_RENDERER_DLOPEN=ON \
         -DBUILD_RENDERER_GL2=OFF \
+        -DBUILD_RENDERER_WGPU=${{ matrix.architecture.wgpu && 'ON' || 'OFF' }} \
         -DGIT_REVISION_BUILD_NUMBER=${{ github.run_number }} \
         -DPRODUCT_VERSION_STAGE='${{ env.RELEASE_STAGE }}'" >> $GITHUB_ENV
 
@@ -248,6 +254,8 @@ jobs:
         cp -l ${{github.workspace}}/thirdparties/curl/install/lib*/libcurl.so.4 '${{github.workspace}}/package/'
         if [ -d ${{github.workspace}}/install/bin ]; then cp -r ${{github.workspace}}/install/bin/openmohaa/. '${{github.workspace}}/package'; fi
         if [ -d ${{github.workspace}}/install/lib ]; then cp -r ${{github.workspace}}/install/lib/openmohaa/. '${{github.workspace}}/package'; fi
+        test -f '${{github.workspace}}/package/renderer_opengl1.so'
+        if [ '${{ matrix.architecture.wgpu }}' = 'true' ]; then test -f '${{github.workspace}}/package/renderer_wgpu.so'; fi
 
     ###
     # Artifacts

@@ -64,6 +64,61 @@ jobs:
     - name: Test
       run: ctest --test-dir build -C Debug --output-on-failure --no-tests=error
 
+  asan-ubsan:
+    name: "ASan + UBSan (CTest)"
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Install required packages
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends flex bison ninja-build cmake clang libsdl2-dev libopenal-dev
+
+    - uses: actions/checkout@v4
+      with:
+        path: 'source'
+
+    - name: Configure CMake
+      env:
+        CC: clang
+        CXX: clang++
+      run: |
+        cmake -S source -B build -G "Ninja Multi-Config" \
+          -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+          -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+          -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+          -DUSE_RUST_CORE=OFF \
+          -DUSE_RENDERER_DLOPEN=OFF \
+          -DBUILD_RENDERER_GL2=OFF \
+          -DBUILD_RENDERER_WGPU=OFF
+
+    - name: Build unit tests
+      run: |
+        TARGETS=$(python3 -c '
+        import json, os, subprocess
+        build_dir = os.path.abspath("build") + os.sep
+        out = subprocess.check_output(
+            ["ctest", "--test-dir", "build", "-C", "Debug", "--show-only=json-v1"],
+            text=True,
+        )
+        seen = []
+        for test in json.loads(out).get("tests", []):
+            cmd = test.get("command") or []
+            if cmd and os.path.abspath(cmd[0]).startswith(build_dir):
+                name = os.path.basename(cmd[0])
+                if name not in seen:
+                    seen.append(name)
+        print(" ".join(seen))
+        ')
+        test -n "$TARGETS"
+        cmake --build build --config Debug --target $TARGETS --parallel
+
+    - name: Test
+      env:
+        ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:abort_on_error=1
+        UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+      run: ctest --test-dir build -C Debug --output-on-failure --no-tests=error
+
   renderer-linux:
     name: "wgpu Renderer (Linux)"
     runs-on: ubuntu-latest
@@ -93,6 +148,97 @@ jobs:
         cargo clippy --all-targets --locked -- -D warnings
         cargo test --locked
 
+  renderer-windows:
+    name: "wgpu Renderer (Windows)"
+    runs-on: windows-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: rustfmt, clippy
+
+    - name: Cache Rust dependencies
+      uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: rust/renderer-wgpu
+
+    - name: Setup libclang and SDL2 runtime path
+      shell: pwsh
+      run: |
+        function Get-PeMachine([string]$Path) {
+          $fs = [System.IO.File]::OpenRead($Path)
+          try {
+            $br = New-Object System.IO.BinaryReader($fs)
+            $fs.Seek(0x3C, [System.IO.SeekOrigin]::Begin) | Out-Null
+            $peOffset = $br.ReadInt32()
+            $fs.Seek($peOffset + 4, [System.IO.SeekOrigin]::Begin) | Out-Null
+            return $br.ReadUInt16()
+          } finally {
+            $fs.Dispose()
+          }
+        }
+
+        $hostLine = (& rustc -vV | Select-String '^host:\s*(.+)$')
+        $rustHost = if ($hostLine) { $hostLine.Matches[0].Groups[1].Value.Trim() } else { '' }
+        $expectedMachine = switch -Wildcard ($rustHost) {
+          'aarch64-*' { 0xAA64 }
+          'i686-*'    { 0x014C }
+          default     { 0x8664 }
+        }
+
+        function Find-Libclang([uint16]$Machine) {
+          $patterns = @(
+            "$($env:PROGRAMFILES)\LLVM\bin\libclang.dll",
+            "$($env:PROGRAMFILES)\Microsoft Visual Studio\*\*\VC\Tools\Llvm\ARM64\bin\libclang.dll",
+            "$($env:PROGRAMFILES)\Microsoft Visual Studio\*\*\VC\Tools\Llvm\x64\bin\libclang.dll",
+            "$($env:PROGRAMFILES)\Microsoft Visual Studio\*\*\VC\Tools\Llvm\bin\libclang.dll"
+          )
+          if ($env:LIBCLANG_PATH) {
+            $patterns = @(
+              $env:LIBCLANG_PATH,
+              (Join-Path $env:LIBCLANG_PATH 'libclang.dll')
+            ) + $patterns
+          }
+          foreach ($pattern in $patterns) {
+            foreach ($file in (Get-Item -Path $pattern -ErrorAction SilentlyContinue)) {
+              if (-not $file.PSIsContainer -and (Get-PeMachine $file.FullName) -eq $Machine) {
+                return $file.DirectoryName
+              }
+            }
+          }
+          return $null
+        }
+
+        $libclangDir = Find-Libclang $expectedMachine
+        if (-not $libclangDir) {
+          choco install llvm --no-progress -y
+          $libclangDir = Find-Libclang $expectedMachine
+        }
+        if (-not $libclangDir) {
+          throw "Could not locate libclang.dll matching rustc host '$rustHost' (PE machine 0x$($expectedMachine.ToString('X4')))"
+        }
+        Write-Host "Using LIBCLANG_PATH=$libclangDir (rustc host: $rustHost)"
+        Add-Content -Path $env:GITHUB_ENV -Value "LIBCLANG_PATH=$libclangDir"
+        Add-Content -Path $env:GITHUB_PATH -Value "${{ github.workspace }}\code\thirdparty\libs\win64"
+
+    - name: Check, test & build renderer-wgpu
+      working-directory: rust/renderer-wgpu
+      shell: pwsh
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $PSNativeCommandUseErrorActionPreference = $true
+        cargo fmt --check
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cargo clippy --all-targets --locked -- -D warnings
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cargo test --locked
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        cargo build --release --locked
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   macos-app:
     name: "macOS Universal App + renderer_wgpu"
     runs-on: macos-15-intel
@@ -118,7 +264,7 @@ jobs:
           source/rust -> build/rust-target
           source/rust/renderer-wgpu
 
-    - name: Check, test & build renderer_wgpu
+    - name: Check & test renderer_wgpu
       working-directory: source/rust/renderer-wgpu
       env:
         MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -126,8 +272,6 @@ jobs:
         cargo fmt --check
         cargo clippy --all-targets --locked -- -D warnings
         cargo test --locked
-        cargo build --release --locked --target aarch64-apple-darwin
-        cargo build --release --locked --target x86_64-apple-darwin
 
     - name: Configure CMake
       run: |
@@ -137,6 +281,7 @@ jobs:
           -DUSE_RENDERER_DLOPEN=ON \
           -DBUILD_MACOS_APP=ON \
           -DBUILD_RENDERER_GL2=OFF \
+          -DBUILD_RENDERER_WGPU=ON \
           -DCMAKE_DISABLE_FIND_PACKAGE_OpenAL=ON \
           -DBISON_EXECUTABLE="$(brew --prefix bison)/bin/bison"
 
@@ -146,12 +291,8 @@ jobs:
     - name: Run CTest
       run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
 
-    - name: Bundle and verify renderer_wgpu
+    - name: Verify bundled renderer_wgpu
       run: |
-        lipo -create \
-          source/rust/renderer-wgpu/target/aarch64-apple-darwin/release/librenderer_wgpu.dylib \
-          source/rust/renderer-wgpu/target/x86_64-apple-darwin/release/librenderer_wgpu.dylib \
-          -output build/Release/openmohaa.app/Contents/MacOS/renderer_wgpu.dylib
         file build/Release/openmohaa.app/Contents/MacOS/openmohaa \
           build/Release/openmohaa.app/Contents/MacOS/renderer_wgpu.dylib
         otool -L build/Release/openmohaa.app/Contents/MacOS/renderer_wgpu.dylib

@@ -63,6 +63,15 @@ jobs:
         echo "CC=clang" >> $GITHUB_ENV
         echo "CXX=clang++" >> $GITHUB_ENV
         echo "MACOSX_DEPLOYMENT_TARGET=11.0" >> $GITHUB_ENV
+        for dir in \
+          "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib" \
+          "/Library/Developer/CommandLineTools/usr/lib" \
+          "$(brew --prefix llvm)/lib"; do
+          if [ -f "$dir/libclang.dylib" ]; then
+            echo "LIBCLANG_PATH=$dir" >> $GITHUB_ENV
+            break
+          fi
+        done
 
     ###
     # SDL
@@ -220,8 +229,9 @@ jobs:
         -DOPENAL_LIBRARY='${{github.workspace}}/thirdparties/soft-oal/install' \
         -DOPENAL_INCLUDE_DIR='${{github.workspace}}/thirdparties/soft-oal/install/include/AL' \
         -DCURL_ROOT='${{github.workspace}}/thirdparties/curl/install' \
-        -DUSE_RENDERER_DLOPEN=OFF \
+        -DUSE_RENDERER_DLOPEN=ON \
         -DBUILD_RENDERER_GL2=OFF \
+        -DBUILD_RENDERER_WGPU=ON \
         -DBUILD_MACOS_APP=OFF \
         -DGIT_REVISION_BUILD_NUMBER=${{ github.run_number }} \
         -DPRODUCT_VERSION_STAGE='${{ env.RELEASE_STAGE }}'" >> $GITHUB_ENV
@@ -248,6 +258,8 @@ jobs:
         cp -l ${{github.workspace}}/thirdparties/curl/install/lib*/libcurl.4.dylib '${{github.workspace}}/package/'
         if [ -d ${{github.workspace}}/install/bin ]; then cp -r ${{github.workspace}}/install/bin/openmohaa/. '${{github.workspace}}/package'; fi
         if [ -d ${{github.workspace}}/install/lib ]; then cp -r ${{github.workspace}}/install/lib/openmohaa/. '${{github.workspace}}/package'; fi
+        test -f '${{github.workspace}}/package/renderer_opengl1.dylib'
+        test -f '${{github.workspace}}/package/renderer_wgpu.dylib'
 
     ###
     # Artifacts

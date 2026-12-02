@@ -110,6 +110,68 @@ jobs:
             echo "CFLAGS=/forceInterlockedFunctions-" >> $env:GITHUB_ENV
         }
 
+    - name: Setup libclang for bindgen
+      shell: pwsh
+      run: |
+        function Get-PeMachine([string]$Path) {
+          $fs = [System.IO.File]::OpenRead($Path)
+          try {
+            $br = New-Object System.IO.BinaryReader($fs)
+            $fs.Seek(0x3C, [System.IO.SeekOrigin]::Begin) | Out-Null
+            $peOffset = $br.ReadInt32()
+            $fs.Seek($peOffset + 4, [System.IO.SeekOrigin]::Begin) | Out-Null
+            return $br.ReadUInt16()
+          } finally {
+            $fs.Dispose()
+          }
+        }
+
+        $hostLine = (& rustc -vV | Select-String '^host:\s*(.+)$')
+        $rustHost = if ($hostLine) { $hostLine.Matches[0].Groups[1].Value.Trim() } else { '' }
+        $expectedMachine = switch -Wildcard ($rustHost) {
+          'aarch64-*' { 0xAA64 }
+          'i686-*'    { 0x014C }
+          default     { 0x8664 }
+        }
+
+        function Find-Libclang([uint16]$Machine) {
+          $patterns = @(
+            "$($env:PROGRAMFILES)\LLVM\bin\libclang.dll",
+            "$($env:PROGRAMFILES)\Microsoft Visual Studio\*\*\VC\Tools\Llvm\ARM64\bin\libclang.dll",
+            "$($env:PROGRAMFILES)\Microsoft Visual Studio\*\*\VC\Tools\Llvm\x64\bin\libclang.dll",
+            "$($env:PROGRAMFILES)\Microsoft Visual Studio\*\*\VC\Tools\Llvm\bin\libclang.dll"
+          )
+          if ($env:LIBCLANG_PATH) {
+            $patterns = @(
+              $env:LIBCLANG_PATH,
+              (Join-Path $env:LIBCLANG_PATH 'libclang.dll')
+            ) + $patterns
+          }
+          foreach ($pattern in $patterns) {
+            foreach ($file in (Get-Item -Path $pattern -ErrorAction SilentlyContinue)) {
+              if (-not $file.PSIsContainer -and (Get-PeMachine $file.FullName) -eq $Machine) {
+                return $file.DirectoryName
+              }
+            }
+          }
+          return $null
+        }
+
+        $libclangDir = Find-Libclang $expectedMachine
+        if (-not $libclangDir) {
+          if ($expectedMachine -eq 0xAA64 -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+            winget install -e --id LLVM.LLVM --architecture arm64 --accept-source-agreements --accept-package-agreements --silent
+          } else {
+            choco install llvm --no-progress -y
+          }
+          $libclangDir = Find-Libclang $expectedMachine
+        }
+        if (-not $libclangDir) {
+          throw "Could not locate libclang.dll matching rustc host '$rustHost' (PE machine 0x$($expectedMachine.ToString('X4')))"
+        }
+        Write-Host "Using LIBCLANG_PATH=$libclangDir (rustc host: $rustHost)"
+        Add-Content -Path $env:GITHUB_ENV -Value "LIBCLANG_PATH=$libclangDir"
+
     ###
     # SDL
     ###
@@ -237,8 +299,9 @@ jobs:
         -DOPENAL_INCLUDE_DIR='${{github.workspace}}/thirdparties/soft-oal/install/include/AL' `
         -DCURL_ROOT='${{github.workspace}}/thirdparties/curl/install' `
         -DFLEX_EXECUTABLE='${{github.workspace}}/thirdparties/winflexbison-install/win_flex.exe' `
-        -DUSE_RENDERER_DLOPEN=OFF `
+        -DUSE_RENDERER_DLOPEN=ON `
         -DBUILD_RENDERER_GL2=OFF `
+        -DBUILD_RENDERER_WGPU=ON `
         -DPRODUCT_VERSION_STAGE='${{ env.RELEASE_STAGE }}'".Replace("`r", "").Replace("`n", "") >> $env:GITHUB_ENV
 
     - name: Configure CMake
@@ -262,6 +325,11 @@ jobs:
         Copy-Item '${{github.workspace}}/thirdparties/curl/install/bin/*.dll' -Destination '${{github.workspace}}/package'
         if (Test-Path ${{github.workspace}}/install/bin) { Copy-Item '${{github.workspace}}/install/bin/*' -Include '*.dll','*.exe','*.pdb' -Destination '${{github.workspace}}/package' }
         if (Test-Path ${{github.workspace}}/install/lib) { Copy-Item '${{github.workspace}}/install/lib/*' -Include '*.dll','*.exe','*.pdb' -Destination '${{github.workspace}}/package' }
+        foreach ($plugin in @('renderer_opengl1.dll', 'renderer_wgpu.dll')) {
+          if (-not (Test-Path "${{github.workspace}}/package/$plugin")) {
+            throw "Expected renderer plugin missing from package: $plugin"
+          }
+        }
 
     - name: Generate setup files
       working-directory: ${{github.workspace}}

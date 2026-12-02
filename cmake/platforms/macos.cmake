@@ -76,6 +76,17 @@ function(finish_macos_app)
             set_output_dirs(${RENDERER_GL2_BINARY} SUBDIRECTORY ${MACOS_APP_BINARY_DIR})
             add_dependencies(${CLIENT_BINARY} ${RENDERER_GL2_BINARY})
         endif()
+
+        if(BUILD_RENDERER_WGPU AND TARGET ${RENDERER_WGPU_BINARY})
+            set(RENDERER_WGPU_APP_DIR "${CMAKE_BINARY_DIR}/$<CONFIG>/${MACOS_APP_BINARY_DIR}")
+            add_custom_command(TARGET ${RENDERER_WGPU_BINARY} POST_BUILD
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${RENDERER_WGPU_APP_DIR}"
+                COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "${RENDERER_WGPU_OUTPUT}"
+                    "${RENDERER_WGPU_APP_DIR}/${RENDERER_WGPU_FILENAME}"
+                VERBATIM)
+            add_dependencies(${CLIENT_BINARY} ${RENDERER_WGPU_BINARY})
+        endif()
     endif()
 endfunction()
 
@@ -102,6 +113,23 @@ if(NOT "$ENV{APPLE_CERTIFICATE_ID}" STREQUAL "")
                     "$<TARGET_FILE:${TARGET}>"
                 COMMENT "Code Signing for macOS: $<TARGET_FILE_BASE_NAME:${TARGET}>")
         endforeach()
+
+        if(BUILD_CLIENT AND BUILD_RENDERER_WGPU AND USE_RENDERER_DLOPEN AND TARGET ${RENDERER_WGPU_BINARY})
+            set(_wgpu_sign_files "${RENDERER_WGPU_OUTPUT}")
+            if(BUILD_MACOS_APP)
+                list(APPEND _wgpu_sign_files "${CMAKE_BINARY_DIR}/$<CONFIG>/${CLIENT_BINARY}.app/Contents/MacOS/${RENDERER_WGPU_FILENAME}")
+            elseif(RENDERER_WGPU_STAGED_OUTPUT)
+                list(APPEND _wgpu_sign_files "${RENDERER_WGPU_STAGED_OUTPUT}")
+            endif()
+            foreach(_wgpu_file IN LISTS _wgpu_sign_files)
+                add_custom_command(TARGET ${RENDERER_WGPU_BINARY} POST_BUILD
+                    COMMAND codesign --force --options runtime
+                        --entitlements ${CMAKE_SOURCE_DIR}/cmake/entitlements.plist
+                        --sign "$ENV{APPLE_CERTIFICATE_ID}"
+                        "${_wgpu_file}"
+                    COMMENT "Code Signing for macOS: ${RENDERER_WGPU_BASENAME}")
+            endforeach()
+        endif()
     endfunction()
 endif()
 
