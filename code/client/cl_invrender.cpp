@@ -67,7 +67,7 @@ void CL_Draw3DModel(
     vec3_t    rotateoffset,
     vec3_t    offset,
     vec3_t    angle,
-    vec3_t    color,
+    vec4_t    color,
     str       anim
 )
 {
@@ -187,10 +187,10 @@ void CL_Draw3DModel(
         ent.actionWeight        = 1.f;
     }
 
-    ent.shaderRGBA[0] = color[0] * 255;
-    ent.shaderRGBA[1] = color[1] * 255;
-    ent.shaderRGBA[2] = color[2] * 255;
-    ent.shaderRGBA[3] = color[3] * 255;
+    ent.shaderRGBA[0] = (byte)Com_Clamp(0, 255, color[0] * 255.0f);
+    ent.shaderRGBA[1] = (byte)Com_Clamp(0, 255, color[1] * 255.0f);
+    ent.shaderRGBA[2] = (byte)Com_Clamp(0, 255, color[2] * 255.0f);
+    ent.shaderRGBA[3] = (byte)Com_Clamp(0, 255, color[3] * 255.0f);
 
     if (cge) {
         vec3_t vViewAngles;

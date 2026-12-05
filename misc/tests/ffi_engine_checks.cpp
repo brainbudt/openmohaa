@@ -257,6 +257,97 @@ static void check_entity_delta() {
     std::fprintf(stderr, "Entity delta parity (protocols 6, 8, 15) passed\n");
 }
 
+static void check_signed_bits_and_playerstate_delta() {
+    for (const int protocol : {6, static_cast<int>(protocol_e::PROTOCOL_MOH), static_cast<int>(protocol_e::PROTOCOL_MOHTA_MIN)}) {
+        s_protocol_cvar.integer = protocol;
+
+        // Signed MSG_WriteBits / MSG_ReadBits round-trips across byte-aligned and unaligned bit widths.
+        struct SignedCase {
+            int bits;
+            int value;
+        };
+        const SignedCase cases[] = {
+            {-8, 0},
+            {-8, 1},
+            {-8, -1},
+            {-8, 127},
+            {-8, -128},
+            {-13, 0},
+            {-13, 1},
+            {-13, -1},
+            {-13, 45},
+            {-13, -45},
+            {-13, 4095},
+            {-13, -4096},
+            {-16, -32768},
+            {-16, 32767},
+            {-16, -135},
+        };
+        byte bitsBuf[256]{};
+        msg_t bitsMsg;
+        MSG_Init(&bitsMsg, bitsBuf, sizeof(bitsBuf));
+        for (const auto &c : cases) {
+            MSG_WriteBits(&bitsMsg, c.value, c.bits);
+        }
+        require(!bitsMsg.overflowed, "signed bits overflow");
+        MSG_BeginReading(&bitsMsg);
+        for (const auto &c : cases) {
+            const int got = MSG_ReadBits(&bitsMsg, c.bits);
+            require(got == c.value, "signed bits round-trip");
+        }
+
+        // Playerstate delta round-trip for negative/positive integer and fractional fLeanAngle and viewangles.
+        const float leanSamples[] = {-45.0f, -44.25f, -1.0f, 0.0f, 1.0f, 44.25f, 45.0f};
+        for (const float lean : leanSamples) {
+            playerState_t from{};
+            playerState_t to{};
+            to.commandTime   = 12345;
+            to.fLeanAngle    = lean;
+            to.viewangles[0] = -15.0f;
+            to.viewangles[1] = -135.0f;
+            to.viewangles[2] = -0.25f;
+            to.viewheight    = 82;
+
+            byte psBuf[1024]{};
+            msg_t psMsg;
+            MSG_Init(&psMsg, psBuf, sizeof(psBuf));
+            MSG_WriteDeltaPlayerstate(&psMsg, &from, &to, 0.05f);
+            require(!psMsg.overflowed, "playerstate delta overflow");
+
+            MSG_BeginReading(&psMsg);
+            playerState_t decoded{};
+            MSG_ReadDeltaPlayerstate(&psMsg, &from, &decoded, 0.05f);
+            require(decoded.fLeanAngle == lean, "playerstate fLeanAngle round-trip");
+            require(decoded.viewangles[0] == to.viewangles[0], "playerstate viewangles[0] round-trip");
+            require(decoded.viewangles[1] == to.viewangles[1], "playerstate viewangles[1] round-trip");
+            require(decoded.viewangles[2] == to.viewangles[2], "playerstate viewangles[2] round-trip");
+            require(decoded.viewheight == to.viewheight, "playerstate viewheight round-trip");
+        }
+
+        // Negative bone_tag (-8 signed bits) entity delta round-trip.
+        entityState_t eFrom{};
+        entityState_t eTo{};
+        eFrom.number = 9;
+        eTo.number   = 9;
+        eTo.bone_tag[0] = -1;
+        eTo.bone_tag[1] = -42;
+        eTo.bone_tag[2] = 17;
+        byte entBuf[512]{};
+        msg_t entMsg;
+        MSG_Init(&entMsg, entBuf, sizeof(entBuf));
+        MSG_WriteDeltaEntity(&entMsg, &eFrom, &eTo, qfalse, 0.05f);
+        require(!entMsg.overflowed, "negative bone_tag overflow");
+        MSG_BeginReading(&entMsg);
+        const int entNum = MSG_ReadEntityNum(&entMsg);
+        require(entNum == 9, "negative bone_tag entNum");
+        entityState_t eDecoded{};
+        MSG_ReadDeltaEntity(&entMsg, &eFrom, &eDecoded, entNum, 0.05f);
+        require(eDecoded.bone_tag[0] == -1 && eDecoded.bone_tag[1] == -42 && eDecoded.bone_tag[2] == 17,
+                "negative bone_tag round-trip");
+    }
+    std::fprintf(stderr, "Signed bits & playerstate lean delta (protocols 6, 8, 15) passed\n");
+}
+
 #ifdef USE_RUST_CORE
 static uint32_t crc32_ieee(const uint8_t *data, size_t len) {
     uint32_t crc = 0xffffffffu;
@@ -460,6 +551,7 @@ int main() {
     check_huff();
     check_msg_spans_and_adaptive();
     check_entity_delta();
+    check_signed_bits_and_playerstate_delta();
 #ifdef USE_RUST_CORE
     check_synthetic_pk3_ffi();
 #endif

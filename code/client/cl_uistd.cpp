@@ -1576,7 +1576,7 @@ void UIFakkLabel::Draw(void)
         return;
     }
 
-    VectorSet4(color, 255, 255, 255, 255);
+    VectorSet4(color, 1, 1, 1, 1);
 
     if (m_rendermodel) {
         if (!m_cvarname.length()) {
