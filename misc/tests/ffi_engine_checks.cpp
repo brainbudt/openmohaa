@@ -522,7 +522,10 @@ static void check_synthetic_pk3_ffi() {
     uint64_t rlen = 0;
     require(mohaa_pak_reader_len(r1, &rlen) == MOHAA_OK && rlen == mapBytes.size(), "reader_len");
 
-    for (const uint64_t offset : {40000ULL, 1024ULL, 60000ULL, 15ULL, static_cast<uint64_t>(mapBytes.size() - 32)}) {
+    const uint64_t offsets[] = {
+        40000u, 1024u, 60000u, 15u, static_cast<uint64_t>(mapBytes.size() - 32),
+    };
+    for (const uint64_t offset : offsets) {
         uint64_t pos = 0;
         require(mohaa_pak_reader_seek_abs(r1, offset) == MOHAA_OK, "reader seek");
         require(mohaa_pak_reader_tell(r1, &pos) == MOHAA_OK && pos == offset, "reader tell");
