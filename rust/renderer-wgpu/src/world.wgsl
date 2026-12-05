@@ -49,6 +49,7 @@ struct Output {
     @location(4) @interpolate(flat) rt_mat: vec4<f32>,
     @location(5) @interpolate(flat) inst_id: u32,
     @location(6) @interpolate(flat) env_mode: u32,
+    @location(7) clip_w: f32,
 }
 fn world_unit(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     let len2 = dot(v, v);
@@ -102,8 +103,9 @@ fn resolve_fragment_uv(v: Output, geom_n: vec3<f32>, view_dir: vec3<f32>) -> vec
     let base_uv = select(uv, lm, tc_gen == 1u);
     let out_uv = apply_uv_mod(base_uv, world_pos, inst.uv_row0, inst.uv_row1);
     let env_mode = select(0u, 1u, tc_gen == 2u);
+    let clip = scene.view_projection * vec4<f32>(world_pos, 1.0);
     return Output(
-        scene.view_projection * vec4<f32>(world_pos, 1.0),
+        clip,
         world_pos,
         out_uv,
         lm,
@@ -111,6 +113,7 @@ fn resolve_fragment_uv(v: Output, geom_n: vec3<f32>, view_dir: vec3<f32>) -> vec
         inst.rt_mat,
         instance_index,
         env_mode,
+        clip.w,
     );
 }
 @vertex fn vs_skinned(
@@ -196,8 +199,9 @@ fn resolve_fragment_uv(v: Output, geom_n: vec3<f32>, view_dir: vec3<f32>) -> vec
         base_uv = vec2<f32>(0.5 + refl.y * 0.5, 0.5 - refl.z * 0.5);
     }
     let out_uv = apply_uv_mod(base_uv, world_pos, inst.uv_row0, inst.uv_row1);
+    let clip = scene.view_projection * vec4<f32>(world_pos, 1.0);
     return Output(
-        scene.view_projection * vec4<f32>(world_pos, 1.0),
+        clip,
         world_pos,
         out_uv,
         vec2<f32>(0.0),
@@ -205,6 +209,7 @@ fn resolve_fragment_uv(v: Output, geom_n: vec3<f32>, view_dir: vec3<f32>) -> vec
         inst.rt_mat,
         instance_index,
         0u,
+        clip.w,
     );
 }
 override fog_mode: u32 = 0u;
@@ -228,8 +233,9 @@ override rt_rough_cache: bool = false;
     let hit = rt_trace_closest(v.position+n*rt_ray_bias(v.position),dir,0.01,6144.0);
     // Rough surfaces integrate radiance. Sharp glass and water validate the actual
     // triangle against their full-resolution ray to retain parallax and seams.
+    let inv_w = 1.0 / v.clip_w;
     let payload = select(hit.index+1u,pack4x8unorm(vec4<f32>(hit.color,0)),v.rt_mat.z==2.0);
-    return vec4<f32>(n.xy,select(-v.clip.w,v.clip.w,n.z>=0.0),select(0.0,1.0+f32(payload),hit.hit));
+    return vec4<f32>(n.xy,select(-inv_w,inv_w,n.z>=0.0),select(0.0,1.0+f32(payload),hit.hit));
 }
 
 // A compact mask shares the same rays between all full-resolution material samples.
@@ -311,7 +317,7 @@ fn unpack_light(code: f32) -> vec3<f32> {
     let xy = vec2<u32>(round((n.xy*0.5+0.5)*255.0));
     let guide = xy.x | (xy.y<<8u) | (u32(n.z>=0.0)<<16u) | (sun<<17u) |
         (dominant_id<<18u) | (u32(dominant_clear)<<22u) | (u32(v.rt_mat.z>=1.0)<<23u);
-    let flags = vec4<f32>(f32(guide),v.clip.w,
+    let flags = vec4<f32>(f32(guide),1.0/v.clip_w,
         pack_light(incident-dominant_diffuse),pack_light(specular-dominant_specular));
     let baked = base.rgb * textureSampleLevel(lightmap,lightmap_sampler,v.lm,0.0).rgb;
     // Every 11-bit chunk of the visibility mask is exactly representable in binary16.
@@ -351,10 +357,11 @@ fn visibility_at(v:Output, n:vec3<f32>) -> Visibility {
     let lo = clamp(base,vec2<i32>(0),size-1);
     let hi = clamp(base+1,vec2<i32>(0),size-1);
     let f = fract(coord);
-    let a = light_tap(lo,n,v.clip.w,(1.0-f.x)*(1.0-f.y));
-    let b = light_tap(vec2<i32>(hi.x,lo.y),n,v.clip.w,f.x*(1.0-f.y));
-    let c = light_tap(vec2<i32>(lo.x,hi.y),n,v.clip.w,(1.0-f.x)*f.y);
-    let d = light_tap(hi,n,v.clip.w,f.x*f.y);
+    let inv_w = 1.0 / v.clip_w;
+    let a = light_tap(lo,n,inv_w,(1.0-f.x)*(1.0-f.y));
+    let b = light_tap(vec2<i32>(hi.x,lo.y),n,inv_w,f.x*(1.0-f.y));
+    let c = light_tap(vec2<i32>(lo.x,hi.y),n,inv_w,(1.0-f.x)*f.y);
+    let d = light_tap(hi,n,inv_w,f.x*f.y);
     let weights = vec4<f32>(a.weight,b.weight,c.weight,d.weight);
     let inv = 1.0/(dot(weights,vec4<f32>(1))+0.001);
     return Visibility(vec4<u32>(a.dominant,b.dominant,c.dominant,d.dominant),
@@ -383,8 +390,9 @@ fn reflection_candidate(v:Output, n:vec3<f32>, depth_gradient:vec2<f32>) -> Refl
         let tap=textureLoad(reflection_hits,pixel+layer,0);
         let normal=vec3<f32>(tap.xy,sign(tap.z)*sqrt(max(0.0,1.0-dot(tap.xy,tap.xy))));
         // Predict reciprocal W on grazing surfaces so the footprint follows their plane.
-        let expected = v.clip.w + dot(depth_gradient,vec2<f32>(pixel)-coord);
-        let dz = abs(abs(tap.z)-expected)/max(v.clip.w,1e-8);
+        let inv_w = 1.0 / v.clip_w;
+        let expected = inv_w + dot(depth_gradient,vec2<f32>(pixel)-coord);
+        let dz = abs(abs(tap.z)-expected)/max(inv_w,1e-8);
         let bilinear = select(1.0-f,f,corner!=vec2<i32>(0));
         let w = select(0.0,bilinear.x*bilinear.y * exp(-32.0*dz)*max(0.15,dot(n,normal)),tap.z!=0.0);
         total += w;
@@ -441,7 +449,8 @@ fn ocean_texel(p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, time: f32) -> vec3<f3
     let uv = projected.xy/projected.w*vec2<f32>(0.5,-0.5);
     let atlas = vec2<f32>(textureDimensions(reflection_hits));
     let extent = vec2<f32>(atlas.x,max(1.0,atlas.y/3.0));
-    let depth_gradient = vec2<f32>(dpdx(v.clip.w),dpdy(v.clip.w)) /
+    let inv_w = 1.0 / v.clip_w;
+    let depth_gradient = vec2<f32>(dpdx(inv_w),dpdy(inv_w)) /
         max(abs(vec2<f32>(dpdx(uv.x),dpdy(uv.y))*extent),vec2<f32>(1e-8));
     var lighting = textureSample(lightmap, lightmap_sampler, v.lm).rgb;
     if alpha_fails(alpha_test, base.a, scene.foliage) { discard; }
@@ -450,7 +459,7 @@ fn ocean_texel(p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, time: f32) -> vec3<f3
     var spec = vec3<f32>(0);
     var vis: Visibility;
     let has_mask = textureDimensions(light_visibility).x > 1u;
-    let detail = receiver && v.rt_mat.w != 0.35 && v.clip.w > 1.0/2048.0;
+    let detail = receiver && v.rt_mat.w != 0.35 && inv_w > 1.0/2048.0;
     if has_mask && receiver && (detail || rt.counts.w > 0u || scene.counts.x > 0u) {
         vis = visibility_at(v,geom_n);
     }
@@ -512,7 +521,7 @@ fn ocean_texel(p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, time: f32) -> vec3<f3
     if fog_mode == 1u { fog_color = vec3<f32>(0.0); }
     if fog_mode == 2u { fog_color = vec3<f32>(1.0); }
     if fog_mode != 3u && scene.fog.y > scene.fog.x {
-        fog_amount = clamp((1.0/v.clip.w-scene.fog.x)/(scene.fog.y-scene.fog.x), 0.0, 1.0);
+        fog_amount = clamp((v.clip_w-scene.fog.x)/(scene.fog.y-scene.fog.x), 0.0, 1.0);
     }
     if rt_reflective && rt_enabled && rt.counts.x != 0u && rt.params.z > 0.001 && v.rt_mat.x > 0.01 {
         let reflected = rt_reflected_direction(v.position,geom_n,bump_n,view_dir,v.rt_mat);
