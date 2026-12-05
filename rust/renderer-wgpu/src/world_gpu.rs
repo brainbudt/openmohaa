@@ -2469,7 +2469,7 @@ mod gpu_tests {
     }
     var rgb=base.rgb*lighting;
     if fog_mode != 3u && scene.fog.y>scene.fog.x {
-        let amount=clamp((1.0/v.clip.w-scene.fog.x)/(scene.fog.y-scene.fog.x),0.0,1.0);
+        let amount=clamp((v.clip_w-scene.fog.x)/(scene.fog.y-scene.fog.x),0.0,1.0);
         var fog_color=scene.fog_color.rgb;
         if fog_mode==1u {fog_color=vec3<f32>(0.0);}
         if fog_mode==2u {fog_color=vec3<f32>(1.0);}

@@ -79,8 +79,8 @@ jobs:
         echo "CMAKE_GENERATOR=Ninja Multi-Config" >> $GITHUB_ENV
         echo "CC=clang" >> $GITHUB_ENV
         echo "CXX=clang++" >> $GITHUB_ENV
-        echo "CFLAGS='--target=${{ matrix.architecture.triple }}'" >> $GITHUB_ENV
-        echo "CXXFLAGS='--target=${{ matrix.architecture.triple }}'" >> $GITHUB_ENV
+        echo "CFLAGS=--target=${{ matrix.architecture.triple }}" >> $GITHUB_ENV
+        echo "CXXFLAGS=--target=${{ matrix.architecture.triple }}" >> $GITHUB_ENV
 
     ###
     # SDL

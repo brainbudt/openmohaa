@@ -1062,6 +1062,13 @@ pub struct Batch {
     pub surfaces: Vec<Surface>,
 }
 impl Batch {
+    /// Override every vertex color to fullbright `rgba` (for `RDF_NOWORLDMODEL` UI views).
+    pub fn set_unlit_color(&mut self, rgba: [u8; 4]) {
+        for v in &mut self.vertices {
+            v.color = rgba;
+        }
+    }
+
     /// Append to world or per-view geometry. Returned ranges address the shared Mesh.
     pub fn append_to(
         mut self,
