@@ -21,10 +21,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
 #include "server.h"
-#ifdef USE_RUST_CORE
-#include "mohaa_rust_sim.h"
 #include "../qcommon/cm_local.h"
-#endif
 #include "../qcommon/bg_compat.h"
 
 #define	CULL_IN		0		// completely unclipped
@@ -285,6 +282,7 @@ Build a client snapshot structure
 #define	MAX_SNAPSHOT_ENTITIES	1024
 typedef struct {
 	int		numSnapshotEntities;
+	qboolean	sorted;
 	int		snapshotEntities[MAX_SNAPSHOT_ENTITIES];	
 } snapshotEntityNumbers_t;
 
@@ -446,9 +444,10 @@ qboolean SV_ClientIsVisible(int toNum, int fromNum, int distCheck, const vec3_t 
 	playerState_t *fromPs, *toPs;
 	vec3_t dir;
 	vec3_t fromOrigin, toOrigin;
-	vec3_t toRight;
 	float dot;
 	float speed;
+
+	(void)right;
 	
 	if (!g_netoptimize->integer || !sv_netoptimize->integer) {
 		return qtrue;
@@ -468,28 +467,11 @@ qboolean SV_ClientIsVisible(int toNum, int fromNum, int distCheck, const vec3_t 
 		return qtrue;
 	}
 
-    fromPs = SV_GameClientNum(fromNum);
-    toPs = SV_GameClientNum(toNum);
+	fromPs = SV_GameClientNum(fromNum);
+	toPs = SV_GameClientNum(toNum);
 
-	if (fromPs->fLeanAngle == 0) {
-		VectorCopy(fromPs->vEyePos, fromOrigin);
-	} else if (fromPs->fLeanAngle >= 0) {
-		VectorMA(fromPs->vEyePos, 30, right, fromOrigin);
-	} else {
-		VectorMA(fromPs->vEyePos, -30, right, fromOrigin);
-    }
-    VectorCopy(fromPs->vEyePos, fromOrigin);
-
-	if (toPs->fLeanAngle == 0) {
-		VectorCopy(toPs->vEyePos, toOrigin);
-	} else if (toPs->fLeanAngle >= 0) {
-		AngleVectors(toPs->viewangles, toRight, NULL, NULL);
-		VectorMA(toPs->vEyePos, 30, toRight, toOrigin);
-	} else {
-		AngleVectors(toPs->viewangles, toRight, NULL, NULL);
-		VectorMA(toPs->vEyePos, -30, toRight, toOrigin);
-    }
-    VectorCopy(toPs->vEyePos, toOrigin);
+	VectorCopy(fromPs->vEyePos, fromOrigin);
+	VectorCopy(toPs->vEyePos, toOrigin);
 
 	VectorSubtract(toOrigin, fromOrigin, dir);
 	VectorNormalize(dir);
@@ -548,6 +530,10 @@ static void SV_AddEntToSnapshot( svEntity_t *svEnt, gentity_t *gEnt, snapshotEnt
 	}
 
 	gEnt->r.lastNetTime = svs.time - svs.startTime;
+	if ( eNums->numSnapshotEntities > 0
+		&& gEnt->s.number <= eNums->snapshotEntities[ eNums->numSnapshotEntities - 1 ] ) {
+		eNums->sorted = qfalse;
+	}
 	eNums->snapshotEntities[ eNums->numSnapshotEntities ] = gEnt->s.number;
 	eNums->numSnapshotEntities++;
 }
@@ -628,10 +614,9 @@ static void SV_AddEntitiesVisibleFromPoint(const vec3_t origin, clientSnapshot_t
 	int		clientarea, clientcluster;
 	int		leafnum;
 	byte	*clientpvs;
-#ifndef USE_RUST_CORE
-	int i, l;
-	byte *bitvector;
-#endif
+	int		i, l;
+	int		pvsBytes, pvsBits;
+	byte	*bitvector;
 	gentity_t* skyorigin = NULL;
 	int		check = 0;
 	vec3_t	forward, right;
@@ -653,9 +638,8 @@ static void SV_AddEntitiesVisibleFromPoint(const vec3_t origin, clientSnapshot_t
 	frame->areabytes = CM_WriteAreaBits( frame->areabits, clientarea );
 
 	clientpvs = CM_ClusterPVS (clientcluster);
-#ifdef USE_RUST_CORE
-    const size_t pvsBytes = cm.clusterBytes > 0 ? (size_t)cm.clusterBytes : 0;
-#endif
+	pvsBytes = cm.clusterBytes > 0 ? cm.clusterBytes : 0;
+	pvsBits = pvsBytes << 3;
 
 	AngleVectors(angles, forward, right, NULL);
 
@@ -778,40 +762,39 @@ static void SV_AddEntitiesVisibleFromPoint(const vec3_t origin, clientSnapshot_t
 			continue;
 		}
 
-#ifdef USE_RUST_CORE
-        if (!mohaa_sim_visible(clientpvs, pvsBytes, svCheckEnt->clusternums,
-                               svCheckEnt->numClusters, svCheckEnt->lastCluster)) {
-            continue;
-        }
-#else
 		bitvector = clientpvs;
+		if ( !bitvector || pvsBits <= 0 ) {
+			continue;
+		}
 
-		l = 0;
-		for ( i=0 ; i < svCheckEnt->numClusters ; i++ ) {
+		l = -1;
+		for ( i = 0; i < svCheckEnt->numClusters; i++ ) {
 			l = svCheckEnt->clusternums[i];
-			if ( bitvector[l >> 3] & (1 << (l&7) ) ) {
+			if ( (unsigned)l < (unsigned)pvsBits && ( bitvector[l >> 3] & ( 1 << ( l & 7 ) ) ) ) {
 				break;
 			}
 		}
 
 		// if we haven't found it to be visible,
-		// check overflow clusters that coudln't be stored
+		// check overflow clusters that couldn't be stored
 		if ( i == svCheckEnt->numClusters ) {
-			if ( svCheckEnt->lastCluster ) {
-				for ( ; l <= svCheckEnt->lastCluster ; l++ ) {
-					if ( bitvector[l >> 3] & (1 << (l&7) ) ) {
+			if ( svCheckEnt->lastCluster > l && l >= 0 ) {
+				int maxCluster = svCheckEnt->lastCluster;
+				if ( maxCluster >= pvsBits ) {
+					maxCluster = pvsBits - 1;
+				}
+				for ( l = l + 1; l <= maxCluster; l++ ) {
+					if ( bitvector[l >> 3] & ( 1 << ( l & 7 ) ) ) {
 						break;
 					}
 				}
-				if ( l > svCheckEnt->lastCluster ) {
+				if ( l > maxCluster ) {
 					continue;	// not visible
 				}
 			} else {
 				continue;
 			}
 		}
-
-#endif
 
 		if (svEnt->snapshotCounter == sv.snapshotCounter) {
 			ent->s.renderfx &= ~(RF_WRAP_FRAMES | RF_SHADOW_PLANE);
@@ -1075,6 +1058,7 @@ static void SV_BuildClientSnapshot( client_t *client, snapshotCandidates_t *list
 
 	// clear everything in this snapshot
 	entityNumbers.numSnapshotEntities = 0;
+	entityNumbers.sorted = qtrue;
 	Com_Memset( frame->areabits, 0, sizeof( frame->areabits ) );
 
   // https://zerowing.idsoftware.com/bugzilla/show_bug.cgi?id=62
@@ -1125,8 +1109,10 @@ static void SV_BuildClientSnapshot( client_t *client, snapshotCandidates_t *list
 	// in the list which will need to be resorted for the delta compression
 	// to work correctly.  This also catches the error condition
 	// of an entity being included twice.
-	qsort( entityNumbers.snapshotEntities, entityNumbers.numSnapshotEntities, 
-		sizeof( entityNumbers.snapshotEntities[0] ), SV_QsortEntityNumbers );
+	if ( !entityNumbers.sorted ) {
+		qsort( entityNumbers.snapshotEntities, entityNumbers.numSnapshotEntities, 
+			sizeof( entityNumbers.snapshotEntities[0] ), SV_QsortEntityNumbers );
+	}
 
 	// now that all viewpoint's areabits have been OR'd together, invert
 	// all of them to make it a mask vector, which is what the renderer wants

@@ -39,6 +39,7 @@ This is just for OpenGL conformance testing, it should never be the fastest
 */
 static void APIENTRY R_ArrayElementDiscrete( GLint index ) {
 	qglColor4ubv( tess.svars.colors[ index ] );
+	glState.colorIsWhite = qfalse;
 	if ( glState.currenttmu ) {
 		qglMultiTexCoord2fARB( 0, tess.svars.texcoords[ 0 ][ index ][0], tess.svars.texcoords[ 0 ][ index ][1] );
 		qglMultiTexCoord2fARB( 1, tess.svars.texcoords[ 1 ][ index ][0], tess.svars.texcoords[ 1 ][ index ][1] );
@@ -160,26 +161,32 @@ instead of using the single glDrawElements call that may be inefficient
 without compiled vertex arrays.
 ==================
 */
-static void R_DrawElements( int numIndexes, const glIndex_t *indexes ) {
+static void R_DrawElements( int numIndexes, const glIndex_t *indexes, int numVertexes ) {
 	int		primitives;
 
 	primitives = r_primitives->integer;
 
-	// default is to use triangles if compiled vertex arrays are present
+	// default is to use glDrawRangeElements / glDrawElements directly; modern drivers
+	// without GL_EXT_compiled_vertex_array must not fall back to immediate-mode strips
 	if ( primitives == 0 ) {
-		if ( qglLockArraysEXT ) {
-			primitives = 2;
-		} else {
-			primitives = 1;
-		}
+		primitives = 2;
 	}
 
 
 	if ( primitives == 2 ) {
-		qglDrawElements( GL_TRIANGLES, 
-						numIndexes,
-						GL_INDEX_TYPE,
-						indexes );
+		if ( qglDrawRangeElements && numVertexes > 0 ) {
+			qglDrawRangeElements( GL_TRIANGLES,
+								  0,
+								  (GLuint)(numVertexes - 1),
+								  numIndexes,
+								  GL_INDEX_TYPE,
+								  indexes );
+		} else {
+			qglDrawElements( GL_TRIANGLES,
+							 numIndexes,
+							 GL_INDEX_TYPE,
+							 indexes );
+		}
 		return;
 	}
 
@@ -206,20 +213,18 @@ SURFACE SHADERS
 */
 
 shaderCommands_t	tess;
-static qboolean	setArraysOnce;
 
 /*
 =================
-R_BindAnimatedImage
+R_GetAnimatedImage
 
 =================
 */
-static void R_BindAnimatedImage( textureBundle_t *bundle ) {
+static image_t *R_GetAnimatedImage( textureBundle_t *bundle ) {
 	int index;
 
 	if (bundle->numImageAnimations <= 1) {
-		GL_Bind(bundle->image[0]);
-		return;
+		return bundle->image[0];
 	}
 
 	// it is necessary to do this messy calc to make sure animations line up
@@ -236,7 +241,7 @@ static void R_BindAnimatedImage( textureBundle_t *bundle ) {
 		index = bundle->numImageAnimations - 1;
 	}
 
-	GL_Bind(bundle->image[index]);
+	return bundle->image[index];
 }
 
 /*
@@ -247,34 +252,35 @@ Draws triangle outlines for debugging
 ================
 */
 static void DrawTris (shaderCommands_t *input, int flags) {
-	GL_Bind( tr.whiteImage );
-	qglColor3f (1,1,1);
+	GL_DisableMultitexture();
+	GL_BindUnit( 0, tr.whiteImage );
+	GL_DisableColorArrayWhite();
 
 	if (flags == 1) {
 		GL_State(GLS_POLYMODE_LINE);
 	} else {
         GL_State(GLS_POLYMODE_LINE | GLS_DEPTHMASK_TRUE);
-        qglDepthRange(0, 0);
+        GL_DepthRange(0.0, 0.0);
 	}
 
 	if (flags < 3) {
-		qglDisableClientState(GL_COLOR_ARRAY);
-		qglDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		GL_SetColorArrayEnabled(qfalse);
+		GL_SetTexCoordArrayEnabled(0, qfalse);
 
-		qglVertexPointer(3, GL_FLOAT, 16, input->xyz);	// padded for SIMD
+		GL_SetVertexPointer(3, 16, input->xyz);	// padded for SIMD
 
 		if (qglLockArraysEXT) {
 			qglLockArraysEXT(0, input->numVertexes);
 			GLimp_LogComment("glLockArraysEXT\n");
 		}
 
-		R_DrawElements(input->numIndexes, input->indexes);
+		R_DrawElements(input->numIndexes, input->indexes, input->numVertexes);
 
 		if (qglUnlockArraysEXT) {
 			qglUnlockArraysEXT();
 			GLimp_LogComment("glUnlockArraysEXT\n");
 		}
-		qglDepthRange(0, 1);
+		GL_DepthRange(0.0, 1.0);
 	}
 
 	if (flags > 1) {
@@ -284,9 +290,9 @@ static void DrawTris (shaderCommands_t *input, int flags) {
 		end[1] = end[0] = 0.0;
 
         GL_State(GLS_POLYMODE_LINE | GLS_DEPTHMASK_TRUE);
-        qglDepthRange(0, 0);
+        GL_DepthRange(0.0, 0.0);
 
-        qglDisable(GL_TEXTURE_2D);
+        GL_SetTexture2DEnabled(0, qfalse);
         qglBegin(GL_LINES);
 
         qglColor4f(1.0, 0.0, 0.0, 1.0);
@@ -317,8 +323,9 @@ static void DrawTris (shaderCommands_t *input, int flags) {
         end[0] = end[0] - 5.0;
 
         qglEnd();
-        qglEnable(GL_TEXTURE_2D);
-        qglDepthRange(0.0, 1.0);
+        glState.colorIsWhite = qfalse;
+        GL_SetTexture2DEnabled(0, qtrue);
+        GL_DepthRange(0.0, 1.0);
 
 	}
 }
@@ -334,9 +341,10 @@ static void DrawNormals (shaderCommands_t *input) {
 	int		i;
 	vec3_t	temp;
 
-	GL_Bind( tr.whiteImage );
-	qglColor3f (1,1,1);
-	qglDepthRange( 0, 0 );	// never occluded
+	GL_DisableMultitexture();
+	GL_BindUnit( 0, tr.whiteImage );
+	GL_DisableColorArrayWhite();
+	GL_DepthRange( 0.0, 0.0 );	// never occluded
 	GL_State( GLS_POLYMODE_LINE | GLS_DEPTHMASK_TRUE );
 
 	qglBegin (GL_LINES);
@@ -347,7 +355,7 @@ static void DrawNormals (shaderCommands_t *input) {
 	}
 	qglEnd ();
 
-	qglDepthRange( 0, 1 );
+	GL_DepthRange( 0.0, 1.0 );
 }
 
 /*
@@ -381,8 +389,10 @@ t0 = most upstream according to spec
 t1 = most downstream according to spec
 ===================
 */
-static void DrawMultitextured( shaderCommands_t *input, int stage ) {
+static void DrawMultitextured( shaderCommands_t *input, int stage,
+	const void *tc0Ptr, GLsizei tc0Stride, const void *tc1Ptr, GLsizei tc1Stride ) {
 	shaderStage_t	*pStage;
+	image_t			*img1;
 
 	pStage = tess.xstages[stage];
 
@@ -395,94 +405,32 @@ static void DrawMultitextured( shaderCommands_t *input, int stage ) {
 	}
 
 	//
-	// base
+	// base (TMU 0)
 	//
-	GL_SelectTexture( 0 );
-	qglTexCoordPointer( 2, GL_FLOAT, 0, input->svars.texcoords[0] );
-	R_BindAnimatedImage( &pStage->bundle[0] );
-
-/*
-    //
-	// Removed in 2.0
-    //
-	if (pStage->stateBits & GLS_MULTITEXTURE_ENV)
-	{
-		glState.cntnvblendmode = pStage->multitextureEnv;
-		glState.cntTexEnvExt = GLS_MULTITEXTURE_ENV;
-
-		if (pStage->multitextureEnv == GL_ADD)
-		{
-			qglTexEnvf(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_ADD);
-			qglTexEnvf(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE0);
-			qglTexEnvf(GL_TEXTURE_ENV, GL_OPERAND0_RGB, GL_SRC_COLOR);
-			qglTexEnvf(GL_TEXTURE_ENV, GL_SOURCE1_RGB, 0);
-			qglTexEnvf(GL_TEXTURE_ENV, GL_OPERAND1_RGB, GL_ONE_MINUS_SRC_COLOR);
-			qglTexEnvf(GL_TEXTURE_ENV, GL_SOURCE2_RGB, GL_TEXTURE1);
-			qglTexEnvf(GL_TEXTURE_ENV, GL_OPERAND2_RGB, GL_SRC_COLOR);
-			qglTexEnvf(GL_TEXTURE_ENV, GL_SOURCE3_RGB, 0);
-			qglTexEnvf(GL_TEXTURE_ENV, GL_OPERAND3_RGB, GL_ONE_MINUS_SRC_COLOR);
-		}
-		else if (pStage->multitextureEnv == GL_MODULATE)
-		{
-			qglTexEnvf(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE);
-			qglTexEnvf(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE0);
-			qglTexEnvf(GL_TEXTURE_ENV, GL_OPERAND0_RGB, GL_SRC_COLOR);
-			qglTexEnvf(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_TEXTURE1);
-			qglTexEnvf(GL_TEXTURE_ENV, GL_OPERAND1_RGB, GL_SRC_COLOR);
-		}
-		else
-		{
-			ri.Printf(3, "Unknown MT mode for: %s\n", input->shader);
-		}
-	}
-*/
+	GL_SetTexCoordPointer( 0, tc0Stride, tc0Ptr );
+	GL_BindUnit( 0, R_GetAnimatedImage( &pStage->bundle[0] ) );
 
 	//
-	// lightmap/secondary pass
+	// lightmap/secondary pass (TMU 1, kept lazily active)
 	//
-	GL_SelectTexture( 1 );
-	qglEnable( GL_TEXTURE_2D );
-	qglEnableClientState( GL_TEXTURE_COORD_ARRAY );
-
+	GL_SetTexture2DEnabled( 1, qtrue );
 	if ( r_lightmap->integer && pStage->bundle[1].isLightmap ) {
-		GL_TexEnv( GL_REPLACE );
-/*
-    //
-	// Removed in 2.0
-    //
-	} else if (pStage->stateBits & GLS_MULTITEXTURE_ENV) {
-		glState.cntTexEnvExt = GLS_MULTITEXTURE_ENV;
-
-		GL_TexEnv(GL_COMBINE);
-		qglTexEnvf(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_INTERPOLATE);
-		qglTexEnvf(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_PRIMARY_COLOR);
-		qglTexEnvf(GL_TEXTURE_ENV, GL_OPERAND0_RGB, GL_SRC_COLOR);
-		qglTexEnvf(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_PREVIOUS);
-		qglTexEnvf(GL_TEXTURE_ENV, GL_OPERAND1_RGB, GL_SRC_COLOR);
-		qglTexEnvf(GL_TEXTURE_ENV, GL_SOURCE2_RGB, GL_SRC_ALPHA);
-		qglTexEnvf(GL_TEXTURE_ENV, GL_OPERAND2_RGB, GL_SRC_ALPHA);
-*/
+		GL_TexEnvUnit( 1, GL_REPLACE );
 	} else {
-		GL_TexEnv( pStage->multitextureEnv );
+		GL_TexEnvUnit( 1, pStage->multitextureEnv );
 	}
 
-	qglTexCoordPointer( 2, GL_FLOAT, 0, input->svars.texcoords[1] );
+	GL_SetTexCoordPointer( 1, tc1Stride, tc1Ptr );
 
 	if (!input->dlightMap || !pStage->bundle[1].isLightmap) {
-		R_BindAnimatedImage(&pStage->bundle[1]);
+		img1 = R_GetAnimatedImage(&pStage->bundle[1]);
 	} else {
-		GL_Bind(tr.dlightImages[input->dlightMap - 1]);
+		img1 = tr.dlightImages[input->dlightMap - 1];
 	}
+	GL_BindUnit( 1, img1 );
+	glState.tmu1Active = qtrue;
 
-	R_DrawElements( input->numIndexes, input->indexes );
-
-	qglDisable(GL_TEXTURE_2D);
-	//
-	// disable texturing on TEXTURE1, then select TEXTURE0
-	//
-	qglDisableClientState(GL_TEXTURE_COORD_ARRAY);
-
-	GL_SelectTexture( 0 );
+	R_DrawElements( input->numIndexes, input->indexes, input->numVertexes );
 }
 
 
@@ -719,12 +667,11 @@ static void ProjectDlightTexture( void ) {
 			continue;
 		}
 
-		qglEnableClientState(GL_COLOR_ARRAY);
-		qglEnableClientState(GL_TEXTURE_COORD_ARRAY);
-		qglColorPointer(4, GL_UNSIGNED_BYTE, 0, colorArray);
-		qglTexCoordPointer(2, GL_FLOAT, 0, texCoordsArray[0]);
+		GL_DisableMultitexture();
+		GL_SetColorPointer(colorArray);
+		GL_SetTexCoordPointer(0, 0, texCoordsArray[0]);
 
-		GL_Bind( tr.dlightImage );
+		GL_BindUnit( 0, tr.dlightImage );
 		// include GLS_DEPTHFUNC_EQUAL so alpha tested surfaces don't add light
 		// where they aren't rendered
 		if ( dl->type & additive) {
@@ -733,7 +680,7 @@ static void ProjectDlightTexture( void ) {
 		else {
 			GL_State( GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL );
 		}
-		R_DrawElements( numIndexes, hitIndexes );
+		R_DrawElements( numIndexes, hitIndexes, tess.numVertexes );
 		backEnd.pc.c_totalIndexes += numIndexes;
 		backEnd.pc.c_dlightIndexes += numIndexes;
 	}
@@ -1096,112 +1043,154 @@ static void ComputeColors( shaderStage_t *pStage )
 		);
 		break;
 	case AGEN_DIST_FADE:
-		if (backEnd.currentStaticModel)
 		{
+			const float fDistNear = tess.shader->fDistNear;
+			const float fDistRange = tess.shader->fDistRange;
 			unsigned char alpha;
 
-			for (i = 0; i < tess.numVertexes; i++) {
-				float len;
-				vec3_t org, v;
+			if (backEnd.currentStaticModel)
+			{
+				vec3_t v, localView;
 
 				VectorSubtract(backEnd.viewParms.ori.origin, backEnd.currentStaticModel->origin, v);
-				org[0] = tess.xyz[i][0] - DotProduct(v, backEnd.currentStaticModel->axis[0]);
-				org[1] = tess.xyz[i][1] - DotProduct(v, backEnd.currentStaticModel->axis[1]);
-				org[2] = tess.xyz[i][2] - DotProduct(v, backEnd.currentStaticModel->axis[2]);
-			
-				len = (VectorLength(org) - tess.shader->fDistNear) / tess.shader->fDistRange;
-				if (len < 0) {
-					alpha = 0xff;
-				} else if (len > 1) {
-					alpha = 0;
-				} else {
-					alpha = ((1.0 - len) * 255.0);
-                }
-                tess.svars.colors[i][3] = alpha;
-			}
-		}
-		else
-        {
-            unsigned char alpha;
+				localView[0] = DotProduct(v, backEnd.currentStaticModel->axis[0]);
+				localView[1] = DotProduct(v, backEnd.currentStaticModel->axis[1]);
+				localView[2] = DotProduct(v, backEnd.currentStaticModel->axis[2]);
 
-            for (i = 0; i < tess.numVertexes; i++) {
-                float len;
-                vec3_t org, v;
+				for (i = 0; i < tess.numVertexes; i++) {
+					float len;
+					vec3_t org;
 
-				if (backEnd.currentEntity) {
-					VectorSubtract(backEnd.viewParms.ori.origin, backEnd.currentEntity->e.origin, v);
-					org[0] = tess.xyz[i][0] - DotProduct(v, backEnd.currentEntity->e.axis[0]);
-					org[1] = tess.xyz[i][1] - DotProduct(v, backEnd.currentEntity->e.axis[1]);
-					org[2] = tess.xyz[i][2] - DotProduct(v, backEnd.currentEntity->e.axis[2]);
-				} else {
-					VectorCopy(backEnd.viewParms.ori.origin, org);
+					org[0] = tess.xyz[i][0] - localView[0];
+					org[1] = tess.xyz[i][1] - localView[1];
+					org[2] = tess.xyz[i][2] - localView[2];
+
+					len = (VectorLength(org) - fDistNear) / fDistRange;
+					if (len < 0) {
+						alpha = 0xff;
+					} else if (len > 1) {
+						alpha = 0;
+					} else {
+						alpha = ((1.0 - len) * 255.0);
+					}
+					tess.svars.colors[i][3] = alpha;
 				}
+			}
+			else if (backEnd.currentEntity)
+			{
+				vec3_t v, localView;
 
-				
-				len = (VectorLength(org) - tess.shader->fDistNear) / tess.shader->fDistRange;
+				VectorSubtract(backEnd.viewParms.ori.origin, backEnd.currentEntity->e.origin, v);
+				localView[0] = DotProduct(v, backEnd.currentEntity->e.axis[0]);
+				localView[1] = DotProduct(v, backEnd.currentEntity->e.axis[1]);
+				localView[2] = DotProduct(v, backEnd.currentEntity->e.axis[2]);
+
+				for (i = 0; i < tess.numVertexes; i++) {
+					float len;
+					vec3_t org;
+
+					org[0] = tess.xyz[i][0] - localView[0];
+					org[1] = tess.xyz[i][1] - localView[1];
+					org[2] = tess.xyz[i][2] - localView[2];
+
+					len = (VectorLength(org) - fDistNear) / fDistRange;
+					if (len < 0) {
+						alpha = 0xff;
+					} else if (len > 1) {
+						alpha = 0;
+					} else {
+						alpha = ((1.0 - len) * 255.0);
+					}
+					tess.svars.colors[i][3] = alpha;
+				}
+			}
+			else if (tess.numVertexes > 0)
+			{
+				float len = (VectorLength(backEnd.viewParms.ori.origin) - fDistNear) / fDistRange;
 				if (len < 0) {
 					alpha = 0xff;
 				} else if (len > 1) {
 					alpha = 0;
 				} else {
 					alpha = ((1.0 - len) * 255.0);
-                }
-                tess.svars.colors[i][3] = alpha;
+				}
+				RB_CalcAlphaFromConstant((unsigned char*)tess.svars.colors, alpha);
 			}
 		}
 		break;
 	case AGEN_ONE_MINUS_DIST_FADE:
-		if (backEnd.currentStaticModel)
 		{
+			const float fDistNear = tess.shader->fDistNear;
+			const float fDistRange = tess.shader->fDistRange;
 			unsigned char alpha;
 
-			for (i = 0; i < tess.numVertexes; i++) {
-				float len;
-				vec3_t org, v;
+			if (backEnd.currentStaticModel)
+			{
+				vec3_t v, localView;
 
-                VectorSubtract(backEnd.viewParms.ori.origin, backEnd.currentStaticModel->origin, v);
-                org[0] = tess.xyz[i][0] - DotProduct(v, backEnd.currentStaticModel->axis[0]);
-                org[1] = tess.xyz[i][1] - DotProduct(v, backEnd.currentStaticModel->axis[1]);
-                org[2] = tess.xyz[i][2] - DotProduct(v, backEnd.currentStaticModel->axis[2]);
-			
-				len = (VectorLength(org) - tess.shader->fDistNear) / tess.shader->fDistRange;
-				if (len < 0) {
-					alpha = 0;
-				} else if (len > 1) {
-					alpha = 0xff;
-				} else {
-					alpha = (len * 255.0);
-                }
-                tess.svars.colors[i][3] = alpha;
-			}
-		}
-		else
-        {
-            unsigned char alpha;
+				VectorSubtract(backEnd.viewParms.ori.origin, backEnd.currentStaticModel->origin, v);
+				localView[0] = DotProduct(v, backEnd.currentStaticModel->axis[0]);
+				localView[1] = DotProduct(v, backEnd.currentStaticModel->axis[1]);
+				localView[2] = DotProduct(v, backEnd.currentStaticModel->axis[2]);
 
-            for (i = 0; i < tess.numVertexes; i++) {
-                float len;
-                vec3_t org, v;
+				for (i = 0; i < tess.numVertexes; i++) {
+					float len;
+					vec3_t org;
 
-				if (backEnd.currentEntity) {
-                    VectorSubtract(backEnd.viewParms.ori.origin, backEnd.currentEntity->e.origin, v);
-                    org[0] = tess.xyz[i][0] - DotProduct(v, backEnd.currentEntity->e.axis[0]);
-                    org[1] = tess.xyz[i][1] - DotProduct(v, backEnd.currentEntity->e.axis[1]);
-                    org[2] = tess.xyz[i][2] - DotProduct(v, backEnd.currentEntity->e.axis[2]);
-				} else {
-					VectorCopy(backEnd.viewParms.ori.origin, org);
+					org[0] = tess.xyz[i][0] - localView[0];
+					org[1] = tess.xyz[i][1] - localView[1];
+					org[2] = tess.xyz[i][2] - localView[2];
+
+					len = (VectorLength(org) - fDistNear) / fDistRange;
+					if (len < 0) {
+						alpha = 0;
+					} else if (len > 1) {
+						alpha = 0xff;
+					} else {
+						alpha = (len * 255.0);
+					}
+					tess.svars.colors[i][3] = alpha;
 				}
+			}
+			else if (backEnd.currentEntity)
+			{
+				vec3_t v, localView;
 
-				
-				len = (VectorLength(org) - tess.shader->fDistNear) / tess.shader->fDistRange;
+				VectorSubtract(backEnd.viewParms.ori.origin, backEnd.currentEntity->e.origin, v);
+				localView[0] = DotProduct(v, backEnd.currentEntity->e.axis[0]);
+				localView[1] = DotProduct(v, backEnd.currentEntity->e.axis[1]);
+				localView[2] = DotProduct(v, backEnd.currentEntity->e.axis[2]);
+
+				for (i = 0; i < tess.numVertexes; i++) {
+					float len;
+					vec3_t org;
+
+					org[0] = tess.xyz[i][0] - localView[0];
+					org[1] = tess.xyz[i][1] - localView[1];
+					org[2] = tess.xyz[i][2] - localView[2];
+
+					len = (VectorLength(org) - fDistNear) / fDistRange;
+					if (len < 0) {
+						alpha = 0;
+					} else if (len > 1) {
+						alpha = 0xff;
+					} else {
+						alpha = (len * 255.0);
+					}
+					tess.svars.colors[i][3] = alpha;
+				}
+			}
+			else if (tess.numVertexes > 0)
+			{
+				float len = (VectorLength(backEnd.viewParms.ori.origin) - fDistNear) / fDistRange;
 				if (len < 0) {
 					alpha = 0;
 				} else if (len > 1) {
 					alpha = 0xff;
 				} else {
 					alpha = (len * 255.0);
-                }
-                tess.svars.colors[i][3] = alpha;
+				}
+				RB_CalcAlphaFromConstant((unsigned char*)tess.svars.colors, alpha);
 			}
 		}
 		break;
@@ -1230,7 +1219,7 @@ static void ComputeColors( shaderStage_t *pStage )
 					float len;
 
 					len = VectorLength(org);
-					alpha = (((VectorLength(org) - tess.shader->fDistNear) / tess.shader->fDistRange) * 255.0);
+					alpha = (((len - tess.shader->fDistNear) / tess.shader->fDistRange) * 255.0);
 				}
 
 				if (pStage->alphaGen == AGEN_TIKI_DIST_FADE) {
@@ -1256,8 +1245,8 @@ static void ComputeColors( shaderStage_t *pStage )
 				} else {
 					float len;
 
-                    len = VectorLength(org);
-                    alpha = (((VectorLength(org) - tess.shader->fDistNear) / tess.shader->fDistRange) * 255.0);
+					len = VectorLength(org);
+					alpha = (((len - tess.shader->fDistNear) / tess.shader->fDistRange) * 255.0);
 				}
 
 				if (pStage->alphaGen == AGEN_TIKI_DIST_FADE) {
@@ -1295,138 +1284,264 @@ static void ComputeColors( shaderStage_t *pStage )
 
 /*
 ===============
-ComputeTexCoords
+ComputeTexCoordsBundle
 ===============
 */
-static void ComputeTexCoords( shaderStage_t *pStage ) {
+static void ComputeTexCoordsBundle( shaderStage_t *pStage, int b ) {
 	int		i;
-	int		b;
+	int		tm;
 
-	for ( b = 0; b < NUM_TEXTURE_BUNDLES && pStage->bundle[b].image[0]; b++ ) {
-		int tm;
-
-		//
-		// generate the texture coordinates
-		//
-		switch ( pStage->bundle[b].tcGen )
-		{
-		case TCGEN_IDENTITY:
-			Com_Memset( tess.svars.texcoords[b], 0, sizeof( float ) * 2 * tess.numVertexes );
-			break;
-		case TCGEN_TEXTURE:
-			for ( i = 0 ; i < tess.numVertexes ; i++ ) {
-				tess.svars.texcoords[b][i][0] = tess.texCoords[i][0][0];
-				tess.svars.texcoords[b][i][1] = tess.texCoords[i][0][1];
-			}
-			break;
-		case TCGEN_LIGHTMAP:
-			for ( i = 0 ; i < tess.numVertexes ; i++ ) {
-				tess.svars.texcoords[b][i][0] = tess.texCoords[i][1][0];
-				tess.svars.texcoords[b][i][1] = tess.texCoords[i][1][1];
-			}
-			break;
-		case TCGEN_ENVIRONMENT_MAPPED:
-			RB_CalcEnvironmentTexCoords( ( float * ) tess.svars.texcoords[b] );
-            break;
-		case TCGEN_VECTOR:
-			for (i = 0; i < tess.numVertexes; i++) {
-				tess.svars.texcoords[b][i][0] = DotProduct(tess.xyz[i], pStage->bundle[b].tcGenVectors[0]);
-				tess.svars.texcoords[b][i][1] = DotProduct(tess.xyz[i], pStage->bundle[b].tcGenVectors[1]);
-			}
-			break;
-        case TCGEN_ENVIRONMENT_MAPPED2:
-            RB_CalcEnvironmentTexCoords2((float*)tess.svars.texcoords[b]);
-            break;
-		case TCGEN_SUN_REFLECTION:
-			RB_CalcSunReflectionTexCoords(tess.svars.texcoords[b][0]);
-			break;
-        default:
-            ri.Printf(
-				PRINT_DEVELOPER,
-                "WARNING: invalid tcGen '%d' specified for shader '%s'\n",
-                pStage->bundle[b].tcGen,
-                tess.shader->name
-			);
-			break;
+	//
+	// generate the texture coordinates
+	//
+	switch ( pStage->bundle[b].tcGen )
+	{
+	case TCGEN_IDENTITY:
+		Com_Memset( tess.svars.texcoords[b], 0, sizeof( float ) * 2 * tess.numVertexes );
+		break;
+	case TCGEN_TEXTURE:
+		for ( i = 0 ; i < tess.numVertexes ; i++ ) {
+			tess.svars.texcoords[b][i][0] = tess.texCoords[i][0][0];
+			tess.svars.texcoords[b][i][1] = tess.texCoords[i][0][1];
 		}
+		break;
+	case TCGEN_LIGHTMAP:
+		for ( i = 0 ; i < tess.numVertexes ; i++ ) {
+			tess.svars.texcoords[b][i][0] = tess.texCoords[i][1][0];
+			tess.svars.texcoords[b][i][1] = tess.texCoords[i][1][1];
+		}
+		break;
+	case TCGEN_ENVIRONMENT_MAPPED:
+		RB_CalcEnvironmentTexCoords( ( float * ) tess.svars.texcoords[b] );
+        break;
+	case TCGEN_VECTOR:
+		for (i = 0; i < tess.numVertexes; i++) {
+			tess.svars.texcoords[b][i][0] = DotProduct(tess.xyz[i], pStage->bundle[b].tcGenVectors[0]);
+			tess.svars.texcoords[b][i][1] = DotProduct(tess.xyz[i], pStage->bundle[b].tcGenVectors[1]);
+		}
+		break;
+    case TCGEN_ENVIRONMENT_MAPPED2:
+        RB_CalcEnvironmentTexCoords2((float*)tess.svars.texcoords[b]);
+        break;
+	case TCGEN_SUN_REFLECTION:
+		RB_CalcSunReflectionTexCoords(tess.svars.texcoords[b][0]);
+		break;
+    default:
+        ri.Printf(
+			PRINT_DEVELOPER,
+            "WARNING: invalid tcGen '%d' specified for shader '%s'\n",
+            pStage->bundle[b].tcGen,
+            tess.shader->name
+		);
+		break;
+	}
 
-		//
-		// alter texture coordinates
-		//
-		for ( tm = 0; tm < pStage->bundle[b].numTexMods ; tm++ ) {
-			switch ( pStage->bundle[b].texMods[tm].type )
-			{
-			case TMOD_NONE:
-				tm = TR_MAX_TEXMODS;		// break out of for loop
-				break;
+	//
+	// alter texture coordinates
+	//
+	for ( tm = 0; tm < pStage->bundle[b].numTexMods ; tm++ ) {
+		switch ( pStage->bundle[b].texMods[tm].type )
+		{
+		case TMOD_NONE:
+			tm = TR_MAX_TEXMODS;		// break out of for loop
+			break;
 
-			case TMOD_TURBULENT:
-				RB_CalcTurbulentTexCoords( &pStage->bundle[b].texMods[tm].wave, 
-						                 ( float * ) tess.svars.texcoords[b] );
-				break;
+		case TMOD_TURBULENT:
+			RB_CalcTurbulentTexCoords( &pStage->bundle[b].texMods[tm].wave, 
+					                 ( float * ) tess.svars.texcoords[b] );
+			break;
 
-			case TMOD_ENTITY_TRANSLATE:
-				RB_CalcScrollTexCoords( backEnd.currentEntity->e.shaderTexCoord,
+		case TMOD_ENTITY_TRANSLATE:
+			RB_CalcScrollTexCoords( backEnd.currentEntity->e.shaderTexCoord,
+								 ( float * ) tess.svars.texcoords[b] );
+			break;
+
+		case TMOD_SCROLL:
+			RB_CalcScrollTexCoords( pStage->bundle[b].texMods[tm].scroll,
 									 ( float * ) tess.svars.texcoords[b] );
-				break;
+			break;
 
-			case TMOD_SCROLL:
-				RB_CalcScrollTexCoords( pStage->bundle[b].texMods[tm].scroll,
-										 ( float * ) tess.svars.texcoords[b] );
-				break;
+		case TMOD_SCALE:
+			RB_CalcScaleTexCoords( pStage->bundle[b].texMods[tm].scale,
+								 ( float * ) tess.svars.texcoords[b] );
+			break;
+		
+		case TMOD_STRETCH:
+			RB_CalcStretchTexCoords( &pStage->bundle[b].texMods[tm].wave, 
+					               ( float * ) tess.svars.texcoords[b] );
+			break;
 
-			case TMOD_SCALE:
-				RB_CalcScaleTexCoords( pStage->bundle[b].texMods[tm].scale,
-									 ( float * ) tess.svars.texcoords[b] );
-				break;
-			
-			case TMOD_STRETCH:
-				RB_CalcStretchTexCoords( &pStage->bundle[b].texMods[tm].wave, 
-						               ( float * ) tess.svars.texcoords[b] );
-				break;
+		case TMOD_TRANSFORM:
+			RB_CalcTransformTexCoords( &pStage->bundle[b].texMods[tm],
+					                 ( float * ) tess.svars.texcoords[b] );
+			break;
 
-			case TMOD_TRANSFORM:
-				RB_CalcTransformTexCoords( &pStage->bundle[b].texMods[tm],
-						                 ( float * ) tess.svars.texcoords[b] );
-				break;
+		case TMOD_ROTATE:
+			RB_CalcRotateTexCoords( pStage->bundle[b].texMods[tm].rotateSpeed,
+									pStage->bundle[b].texMods[tm].rotateCoef,
+									( float * ) tess.svars.texcoords[b],
+									pStage->bundle[b].texMods[tm].rotateStart );
+			break;
 
-			case TMOD_ROTATE:
-				RB_CalcRotateTexCoords( pStage->bundle[b].texMods[tm].rotateSpeed,
-										pStage->bundle[b].texMods[tm].rotateCoef,
-										( float * ) tess.svars.texcoords[b],
-										pStage->bundle[b].texMods[tm].rotateStart );
-				break;
+		case TMOD_OFFSET:
+			RB_CalcOffsetTexCoords(pStage->bundle[b].texMods[tm].scroll, tess.svars.texcoords[b][0]);
+			break;
 
-			case TMOD_OFFSET:
-				RB_CalcOffsetTexCoords(pStage->bundle[b].texMods[tm].scroll, tess.svars.texcoords[b][0]);
-				break;
+        case TMOD_PARALLAX:
+			RB_CalcParallaxTexCoords(pStage->bundle[b].texMods[tm].rate, tess.svars.texcoords[b][0]);
+            break;
 
-            case TMOD_PARALLAX:
-				RB_CalcParallaxTexCoords(pStage->bundle[b].texMods[tm].rate, tess.svars.texcoords[b][0]);
-                break;
+        case TMOD_MACRO:
+			RB_CalcMacroTexCoords(pStage->bundle[b].texMods[tm].scale, tess.svars.texcoords[b][0]);
+            break;
 
-            case TMOD_MACRO:
-				RB_CalcMacroTexCoords(pStage->bundle[b].texMods[tm].scale, tess.svars.texcoords[b][0]);
-                break;
+        case TMOD_WAVETRANS:
+			RB_CalcTransWaveTexCoords(&pStage->bundle[b].texMods[tm].wave, tess.svars.texcoords[b][0]);
+            break;
 
-            case TMOD_WAVETRANS:
-				RB_CalcTransWaveTexCoords(&pStage->bundle[b].texMods[tm].wave, tess.svars.texcoords[b][0]);
-                break;
+        case TMOD_WAVETRANT:
+			RB_CalcTransWaveTexCoordsT(&pStage->bundle[b].texMods[tm].wave, tess.svars.texcoords[b][0]);
+            break;
 
-            case TMOD_WAVETRANT:
-				RB_CalcTransWaveTexCoordsT(&pStage->bundle[b].texMods[tm].wave, tess.svars.texcoords[b][0]);
-                break;
+        case TMOD_BULGETRANS:
+			RB_CalcBulgeTexCoords(&pStage->bundle[b].texMods[tm].wave, tess.svars.texcoords[b][0]);
+            break;
 
-            case TMOD_BULGETRANS:
-				RB_CalcBulgeTexCoords(&pStage->bundle[b].texMods[tm].wave, tess.svars.texcoords[b][0]);
-                break;
-
-			default:
-				ri.Printf(PRINT_WARNING, "WARNING: invalid tcMod '%d' specified for shader '%s'\n", pStage->bundle[b].texMods[tm].type, tess.shader->name );
-				break;
-			}
+		default:
+			ri.Printf(PRINT_WARNING, "WARNING: invalid tcMod '%d' specified for shader '%s'\n", pStage->bundle[b].texMods[tm].type, tess.shader->name );
+			break;
 		}
 	}
+}
+
+/*
+===============
+R_TryStageConstantColor
+
+Returns qtrue and writes the exact per-stage constant RGBA color when ComputeColors
+would fill every vertex with the exact same 4 bytes, avoiding per-vertex fill and
+GL_COLOR_ARRAY upload.
+===============
+*/
+static qboolean R_TryStageConstantColor( const shaderStage_t *pStage, byte outColor[4] )
+{
+	switch ( pStage->rgbGen )
+	{
+	case CGEN_IDENTITY:
+		outColor[0] = 0xff;
+		outColor[1] = 0xff;
+		outColor[2] = 0xff;
+		outColor[3] = 0xff;
+		break;
+	case CGEN_IDENTITY_LIGHTING:
+		outColor[0] = (byte)tr.identityLightByte;
+		outColor[1] = (byte)tr.identityLightByte;
+		outColor[2] = (byte)tr.identityLightByte;
+		outColor[3] = (byte)tr.identityLightByte;
+		break;
+	case CGEN_CONSTANT:
+		outColor[0] = pStage->colorConst[0];
+		outColor[1] = pStage->colorConst[1];
+		outColor[2] = pStage->colorConst[2];
+		outColor[3] = pStage->colorConst[3];
+		break;
+	case CGEN_GLOBAL_COLOR:
+		outColor[0] = backEnd.color2D[0];
+		outColor[1] = backEnd.color2D[1];
+		outColor[2] = backEnd.color2D[2];
+		outColor[3] = backEnd.color2D[3];
+		break;
+	case CGEN_ENTITY:
+		if ( !backEnd.currentEntity ) {
+			return qfalse;
+		}
+		outColor[0] = backEnd.currentEntity->e.shaderRGBA[0];
+		outColor[1] = backEnd.currentEntity->e.shaderRGBA[1];
+		outColor[2] = backEnd.currentEntity->e.shaderRGBA[2];
+		outColor[3] = backEnd.currentEntity->e.shaderRGBA[3];
+		break;
+	case CGEN_ONE_MINUS_ENTITY:
+		if ( !backEnd.currentEntity ) {
+			return qfalse;
+		}
+		outColor[0] = 255 - backEnd.currentEntity->e.shaderRGBA[0];
+		outColor[1] = 255 - backEnd.currentEntity->e.shaderRGBA[1];
+		outColor[2] = 255 - backEnd.currentEntity->e.shaderRGBA[2];
+		outColor[3] = 255 - backEnd.currentEntity->e.shaderRGBA[3];
+		break;
+	case CGEN_LIGHTING_GRID:
+		if ( !backEnd.currentEntity ) {
+			Com_Memcpy( outColor, &backEnd.currentStaticModel->iGridLighting, 4 );
+		} else if ( backEnd.currentEntity != &tr.worldEntity ) {
+			Com_Memcpy( outColor, &backEnd.currentEntity->iGridLighting, 4 );
+		} else {
+			return qfalse;
+		}
+		break;
+	default:
+		return qfalse;
+	}
+
+	switch ( pStage->alphaGen )
+	{
+	case AGEN_SKIP:
+		break;
+	case AGEN_IDENTITY:
+		if ( pStage->rgbGen != CGEN_IDENTITY && pStage->rgbGen != CGEN_LIGHTING_GRID ) {
+			outColor[3] = 0xff;
+		}
+		break;
+	case AGEN_CONSTANT:
+		outColor[3] = pStage->colorConst[3];
+		break;
+	case AGEN_GLOBAL_ALPHA:
+		outColor[3] = backEnd.color2D[3];
+		break;
+	case AGEN_ENTITY:
+		if ( !backEnd.currentEntity ) {
+			return qfalse;
+		}
+		outColor[3] = backEnd.currentEntity->e.shaderRGBA[3];
+		break;
+	case AGEN_ONE_MINUS_ENTITY:
+		if ( !backEnd.currentEntity ) {
+			return qfalse;
+		}
+		outColor[3] = 255 - backEnd.currentEntity->e.shaderRGBA[3];
+		break;
+	case AGEN_SKYALPHA:
+		outColor[3] = (byte)(tr.refdef.sky_alpha * 255.0);
+		break;
+	case AGEN_ONE_MINUS_SKYALPHA:
+		outColor[3] = (byte)((1.0 - tr.refdef.sky_alpha) * 255.0);
+		break;
+	default:
+		return qfalse;
+	}
+
+	return qtrue;
+}
+
+static qboolean R_CanUseDirectVertexColors( const shaderStage_t *pStage )
+{
+	if ( !tess.vertexColorValid ) {
+		return qfalse;
+	}
+	if ( pStage->rgbGen == CGEN_EXACT_VERTEX && pStage->alphaGen == AGEN_SKIP ) {
+		return qtrue;
+	}
+	if ( pStage->rgbGen == CGEN_VERTEX && tr.identityLight == 1.0f &&
+		( pStage->alphaGen == AGEN_SKIP || pStage->alphaGen == AGEN_IDENTITY || pStage->alphaGen == AGEN_VERTEX ) ) {
+		return qtrue;
+	}
+	if ( backEnd.currentStaticModel && r_drawspherelights->integer &&
+		!backEnd.currentStaticModel->useSpecialLighting && tr.identityLight == 1.0f ) {
+		if ( ( pStage->rgbGen == CGEN_LIGHTING_SPHERICAL && ( pStage->alphaGen == AGEN_SKIP || pStage->alphaGen == AGEN_IDENTITY ) ) ||
+			 ( pStage->rgbGen == CGEN_STATIC && pStage->alphaGen == AGEN_SKIP ) ) {
+			return qtrue;
+		}
+	}
+	return qfalse;
 }
 
 /*
@@ -1435,10 +1550,15 @@ static void ComputeTexCoords( shaderStage_t *pStage ) {
 static void RB_IterateStagesGeneric( shaderCommands_t *input )
 {
 	int stage;
+	const qboolean allowDirect = (r_primitives->integer != 3);
 
 	for (stage = 0; stage < MAX_SHADER_STAGES; stage++)
 	{
 		shaderStage_t* pStage = tess.xstages[stage];
+		const void *tc0Ptr;
+		GLsizei tc0Stride;
+		byte constColor[4];
+		qboolean tc0UsedByColor;
 
 		if (!pStage)
 		{
@@ -1452,13 +1572,33 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
 			continue;
 		}
 
-		ComputeTexCoords(pStage);
-		ComputeColors(pStage);
+		tc0UsedByColor = (pStage->rgbGen == CGEN_SCOORD || pStage->rgbGen == CGEN_TCOORD ||
+			pStage->alphaGen == AGEN_SCOORD || pStage->alphaGen == AGEN_TCOORD);
 
-		if (!setArraysOnce)
-		{
-			qglEnableClientState(GL_COLOR_ARRAY);
-			qglColorPointer(4, GL_UNSIGNED_BYTE, 0, input->svars.colors);
+		// Resolve bundle 0 texture coordinates (direct pointer when unmodified!)
+		if (pStage->bundle[0].image[0]) {
+			if (allowDirect && !tc0UsedByColor && pStage->bundle[0].numTexMods == 0 &&
+				(pStage->bundle[0].tcGen == TCGEN_TEXTURE || pStage->bundle[0].tcGen == TCGEN_LIGHTMAP)) {
+				tc0Ptr = (pStage->bundle[0].tcGen == TCGEN_TEXTURE) ? (const void *)tess.texCoords[0][0] : (const void *)tess.texCoords[0][1];
+				tc0Stride = 16;
+			} else {
+				ComputeTexCoordsBundle(pStage, 0);
+				tc0Ptr = input->svars.texcoords[0];
+				tc0Stride = 0;
+			}
+		} else {
+			tc0Ptr = input->svars.texcoords[0];
+			tc0Stride = 0;
+		}
+
+		// Resolve stage color (constant glColor4ubv, direct vertexColors, or computed svars.colors)
+		if (allowDirect && R_TryStageConstantColor(pStage, constColor)) {
+			GL_DisableColorArray4ub(constColor);
+		} else if (allowDirect && R_CanUseDirectVertexColors(pStage)) {
+			GL_SetColorPointer(tess.vertexColors);
+		} else {
+			ComputeColors(pStage);
+			GL_SetColorPointer(input->svars.colors);
 		}
 
 		//
@@ -1466,10 +1606,27 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
 		//
 		if (pStage->bundle[1].image[0] != 0)
 		{
-			DrawMultitextured(input, stage);
+			const void *tc1Ptr;
+			GLsizei tc1Stride;
+
+			if (allowDirect && pStage->bundle[1].numTexMods == 0 &&
+				(pStage->bundle[1].tcGen == TCGEN_TEXTURE || pStage->bundle[1].tcGen == TCGEN_LIGHTMAP)) {
+				tc1Ptr = (pStage->bundle[1].tcGen == TCGEN_TEXTURE) ? (const void *)tess.texCoords[0][0] : (const void *)tess.texCoords[0][1];
+				tc1Stride = 16;
+			} else {
+				ComputeTexCoordsBundle(pStage, 1);
+				tc1Ptr = input->svars.texcoords[1];
+				tc1Stride = 0;
+			}
+
+			DrawMultitextured(input, stage, tc0Ptr, tc0Stride, tc1Ptr, tc1Stride);
 		}
 		else
 		{
+			image_t *img0;
+
+			GL_DisableMultitexture();
+
 			if (backEnd.in2D) {
 				GL_State(pStage->stateBits | GLS_DEPTHTEST_DISABLE);
 			}
@@ -1477,31 +1634,29 @@ static void RB_IterateStagesGeneric( shaderCommands_t *input )
 				GL_State(pStage->stateBits);
 			}
 
-			if (!setArraysOnce)
-			{
-				qglTexCoordPointer(2, GL_FLOAT, 0, input->svars.texcoords[0]);
-			}
+			GL_SetTexCoordPointer(0, tc0Stride, tc0Ptr);
 
 			//
-			// set state
+			// set texture
 			//
 			if (pStage->bundle[0].vertexLightmap && r_vertexLight->integer && r_lightmap->integer)
 			{
-				GL_Bind(tr.whiteImage);
+				img0 = tr.whiteImage;
 			}
-			else {
-				if (input->dlightMap && tess.xstages[stage]->bundle[0].isLightmap) {
-					GL_Bind(tr.dlightImages[input->dlightMap - 1]);
-				}
-				else {
-					R_BindAnimatedImage(&pStage->bundle[0]);
-				}
+			else if (input->dlightMap && pStage->bundle[0].isLightmap)
+			{
+				img0 = tr.dlightImages[input->dlightMap - 1];
 			}
+			else
+			{
+				img0 = R_GetAnimatedImage(&pStage->bundle[0]);
+			}
+			GL_BindUnit(0, img0);
 
 			//
 			// draw
 			//
-			R_DrawElements(input->numIndexes, input->indexes);
+			R_DrawElements(input->numIndexes, input->indexes, input->numVertexes);
 		}
 		// allow skipping out to show just lightmaps during development
 		if (r_lightmap->integer && (pStage->bundle[0].isLightmap || pStage->bundle[1].isLightmap || pStage->bundle[0].vertexLightmap))
@@ -1551,45 +1706,15 @@ void RB_StageIteratorGeneric( void )
 	}
 
 	//
-	// if there is only a single pass then we can enable color
-	// and texture arrays before we compile, otherwise we need
-	// to avoid compiling those arrays since they will change
-	// during multipass rendering
+	// lock XYZ (cached vertex pointer; only toggle arrays around CVA lock when extension exists)
 	//
-	if (tess.numPasses > 1 || (tess.xstages[0] && tess.xstages[0]->multitextureEnv))
-	{
-		setArraysOnce = qfalse;
-		qglDisableClientState(GL_COLOR_ARRAY);
-		qglDisableClientState(GL_TEXTURE_COORD_ARRAY);
-	}
-	else
-	{
-		setArraysOnce = qtrue;
-
-		qglEnableClientState(GL_COLOR_ARRAY);
-		qglColorPointer(4, GL_UNSIGNED_BYTE, 0, tess.svars.colors);
-
-		qglEnableClientState(GL_TEXTURE_COORD_ARRAY);
-		qglTexCoordPointer(2, GL_FLOAT, 0, tess.svars.texcoords[0]);
-	}
-
-	//
-	// lock XYZ
-	//
-	qglVertexPointer (3, GL_FLOAT, 16, input->xyz);	// padded for SIMD
+	GL_SetVertexPointer(3, 16, input->xyz);	// padded for SIMD
 	if (qglLockArraysEXT)
 	{
+		GL_SetColorArrayEnabled(qfalse);
+		GL_SetTexCoordArrayEnabled(0, qfalse);
 		qglLockArraysEXT(0, input->numVertexes);
 		GLimp_LogComment( "glLockArraysEXT\n" );
-	}
-
-	//
-	// enable color and texcoord arrays after the lock if necessary
-	//
-	if ( !setArraysOnce )
-	{
-		qglEnableClientState( GL_TEXTURE_COORD_ARRAY );
-		qglEnableClientState( GL_COLOR_ARRAY );
 	}
 
 	//
@@ -1629,33 +1754,53 @@ void RB_StageIteratorGeneric( void )
 void RB_StageIteratorVertexLitTextureUnfogged( void )
 {
 	shaderCommands_t *input;
-	shader_t		*shader;
+	shaderStage_t	*pStage;
+	qboolean		useConstantColor = qfalse;
+	qboolean		useDirectVertexColors = qfalse;
+	byte			constColor[4];
+	const qboolean	allowDirect = (r_primitives->integer != 3);
 
 	input = &tess;
-
-	shader = input->shader;
+	pStage = input->xstages[0];
 
 	if (backEnd.currentSphere->TessFunction && r_drawspherelights->integer)
 	{
-		//
-		// compute colors using the sphere function
-		//
-		backEnd.currentSphere->TessFunction((unsigned char*)tess.svars.colors);
+		if (allowDirect && backEnd.currentSphere->TessFunction == RB_CalcLightGridColor)
+		{
+			if (!backEnd.currentEntity) {
+				Com_Memcpy(constColor, &backEnd.currentStaticModel->iGridLighting, 4);
+				useConstantColor = qtrue;
+			} else if (backEnd.currentEntity != &tr.worldEntity) {
+				Com_Memcpy(constColor, &backEnd.currentEntity->iGridLighting, 4);
+				useConstantColor = qtrue;
+			} else {
+				RB_CalcLightGridColor((unsigned char*)tess.svars.colors);
+			}
+		}
+		else
+		{
+			// compute colors using the sphere function
+			backEnd.currentSphere->TessFunction((unsigned char*)tess.svars.colors);
+		}
 	}
 	else if (backEnd.currentStaticModel)
 	{
-		//
-		// compute colors
-		//
-		ComputeColors(input->xstages[0]);
+		if (allowDirect && R_TryStageConstantColor(pStage, constColor)) {
+			useConstantColor = qtrue;
+		} else if (allowDirect && R_CanUseDirectVertexColors(pStage)) {
+			useDirectVertexColors = qtrue;
+		} else {
+			ComputeColors(pStage);
+		}
 	}
 	else
 	{
-		//
-		// calculate using previously calculated lighting grid
-		// for the entity
-		//
-		RB_CalcLightGridColor((unsigned char*)tess.svars.colors);
+		if (allowDirect && backEnd.currentEntity && backEnd.currentEntity != &tr.worldEntity) {
+			Com_Memcpy(constColor, &backEnd.currentEntity->iGridLighting, 4);
+			useConstantColor = qtrue;
+		} else {
+			RB_CalcLightGridColor((unsigned char*)tess.svars.colors);
+		}
 	}
 
 	//
@@ -1668,6 +1813,8 @@ void RB_StageIteratorVertexLitTextureUnfogged( void )
 		GLimp_LogComment( va("--- RB_StageIteratorVertexLitTexturedUnfogged( %s ) ---\n", tess.shader->name) );
 	}
 
+	GL_DisableMultitexture();
+
 	//
 	// set face culling appropriately
 	//
@@ -1676,12 +1823,15 @@ void RB_StageIteratorVertexLitTextureUnfogged( void )
 	//
 	// set arrays and lock
 	//
-	qglEnableClientState( GL_COLOR_ARRAY);
-	qglEnableClientState( GL_TEXTURE_COORD_ARRAY);
-
-	qglColorPointer( 4, GL_UNSIGNED_BYTE, 0, tess.svars.colors );
-	qglTexCoordPointer( 2, GL_FLOAT, 16, tess.texCoords[0][0] );
-	qglVertexPointer (3, GL_FLOAT, 16, input->xyz);
+	if (useConstantColor) {
+		GL_DisableColorArray4ub(constColor);
+	} else if (useDirectVertexColors) {
+		GL_SetColorPointer(tess.vertexColors);
+	} else {
+		GL_SetColorPointer(tess.svars.colors);
+	}
+	GL_SetTexCoordPointer(0, 16, tess.texCoords[0][0]);
+	GL_SetVertexPointer(3, 16, input->xyz);
 
 	if ( qglLockArraysEXT )
 	{
@@ -1692,9 +1842,9 @@ void RB_StageIteratorVertexLitTextureUnfogged( void )
 	//
 	// call special shade routine
 	//
-	R_BindAnimatedImage( &tess.xstages[0]->bundle[0] );
-	GL_State( tess.xstages[0]->stateBits );
-	R_DrawElements( input->numIndexes, input->indexes );
+	GL_BindUnit( 0, R_GetAnimatedImage( &pStage->bundle[0] ) );
+	GL_State( pStage->stateBits );
+	R_DrawElements( input->numIndexes, input->indexes, input->numVertexes );
 
 	// 
 	// now do any dynamic lighting needed
@@ -1713,12 +1863,13 @@ void RB_StageIteratorVertexLitTextureUnfogged( void )
 	}
 }
 
-//define	REPLACE_MODE
-
 void RB_StageIteratorLightmappedMultitextureUnfogged( void ) {
 	shaderCommands_t *input;
+	shaderStage_t	*pStage;
+	image_t			*lmImage;
 
 	input = &tess;
+	pStage = input->xstages[0];
 
 	//
 	// log this call
@@ -1735,46 +1886,31 @@ void RB_StageIteratorLightmappedMultitextureUnfogged( void ) {
 	GL_Cull( input->shader->cullType );
 
 	//
-	// set color, pointers, and lock
+	// set state, pointers, and constant white color (avoids uploading constantColor255)
 	//
-	GL_State( GLS_DEFAULT | (tess.xstages[0]->stateBits & (GLS_ATEST_BITS | GLS_FOG_BITS)));
-	qglVertexPointer( 3, GL_FLOAT, 16, input->xyz );
-
-#ifdef REPLACE_MODE
-	qglDisableClientState( GL_COLOR_ARRAY );
-	qglColor3f( 1, 1, 1 );
-	qglShadeModel( GL_FLAT );
-#else
-	qglEnableClientState( GL_COLOR_ARRAY );
-	qglColorPointer( 4, GL_UNSIGNED_BYTE, 0, tess.constantColor255 );
-#endif
+	GL_State( GLS_DEFAULT | (pStage->stateBits & (GLS_ATEST_BITS | GLS_FOG_BITS)));
+	GL_SetVertexPointer( 3, 16, input->xyz );
+	GL_DisableColorArrayWhite();
 
 	//
-	// select base stage
+	// base texture (TMU 0)
 	//
-	GL_SelectTexture( 0 );
-
-	qglEnableClientState( GL_TEXTURE_COORD_ARRAY );
-	R_BindAnimatedImage( &tess.xstages[0]->bundle[0] );
-	qglTexCoordPointer( 2, GL_FLOAT, 16, tess.texCoords[0][0] );
+	GL_SetTexCoordPointer( 0, 16, tess.texCoords[0][0] );
+	GL_BindUnit( 0, R_GetAnimatedImage( &pStage->bundle[0] ) );
 
 	//
-	// configure second stage
+	// lightmap (TMU 1) -- kept lazily active across consecutive multitextured surfaces
 	//
-	GL_SelectTexture( 1 );
-	qglEnable( GL_TEXTURE_2D );
-	if ( r_lightmap->integer ) {
-		GL_TexEnv( GL_REPLACE );
+	GL_SetTexture2DEnabled( 1, qtrue );
+	GL_TexEnvUnit( 1, r_lightmap->integer ? GL_REPLACE : GL_MODULATE );
+	if (tess.dlightMap && pStage->bundle[1].isLightmap) {
+		lmImage = tr.dlightImages[tess.dlightMap - 1];
 	} else {
-		GL_TexEnv( GL_MODULATE );
+		lmImage = R_GetAnimatedImage(&pStage->bundle[1]);
 	}
-	if (tess.dlightMap && tess.xstages[0]->bundle[1].isLightmap) {
-		GL_Bind(tr.dlightImages[tess.dlightMap - 1]);
-	} else {
-		R_BindAnimatedImage(&tess.xstages[0]->bundle[1]);
-	}
-	qglEnableClientState( GL_TEXTURE_COORD_ARRAY );
-	qglTexCoordPointer( 2, GL_FLOAT, 16, tess.texCoords[0][1] );
+	GL_BindUnit( 1, lmImage );
+	GL_SetTexCoordPointer( 1, 16, tess.texCoords[0][1] );
+	glState.tmu1Active = qtrue;
 
 	//
 	// lock arrays
@@ -1784,19 +1920,7 @@ void RB_StageIteratorLightmappedMultitextureUnfogged( void ) {
 		GLimp_LogComment( "glLockArraysEXT\n" );
 	}
 
-	R_DrawElements( input->numIndexes, input->indexes );
-
-	//
-	// disable texturing on TEXTURE1, then select TEXTURE0
-	//
-	qglDisable( GL_TEXTURE_2D );
-	qglDisableClientState( GL_TEXTURE_COORD_ARRAY );
-
-	GL_SelectTexture( 0 );
-#ifdef REPLACE_MODE
-	GL_TexEnv( GL_MODULATE );
-	qglShadeModel( GL_SMOOTH );
-#endif
+	R_DrawElements( input->numIndexes, input->indexes, input->numVertexes );
 
 	// 
 	// now do any dynamic lighting needed

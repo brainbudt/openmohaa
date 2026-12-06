@@ -44,9 +44,13 @@ static SDL_Joystick *stick = NULL;
 
 static qboolean mouseAvailable = qfalse;
 static qboolean mouseActive = qfalse;
+static qboolean windowFocused = qfalse;
+static SDL_bool relativeMouseMode = SDL_FALSE;
+static qboolean cursorShown = qfalse;
 
 static cvar_t *in_mouse             = NULL;
 static cvar_t *in_nograb;
+static cvar_t *in_r_fullscreen      = NULL;
 
 static cvar_t *in_joystick          = NULL;
 static cvar_t *in_joystickThreshold = NULL;
@@ -382,6 +386,15 @@ static void IN_GobbleMotionEvents( void )
 		Com_Printf( "IN_GobbleMotionEvents failed: %s\n", SDL_GetError( ) );
 }
 
+static qboolean IN_IsFullscreen( void )
+{
+	if( !in_r_fullscreen )
+	{
+		in_r_fullscreen = Cvar_FindVar( "r_fullscreen" );
+	}
+	return ( in_r_fullscreen && in_r_fullscreen->integer != 0 ) ? qtrue : qfalse;
+}
+
 /*
 ===============
 IN_ActivateMouse
@@ -393,11 +406,17 @@ static void IN_ActivateMouse( qboolean isFullscreen )
 		return;
 
 	SDL_bool grab = isFullscreen || !in_nograb->integer ? SDL_TRUE : SDL_FALSE;
-	if (!mouseActive || in_nograb->modified || SDL_GetRelativeMouseMode() != grab) {
+	if (!mouseActive || in_nograb->modified || relativeMouseMode != grab) {
 		if (SDL_SetRelativeMouseMode(grab) < 0) {
 			mouseActive = qfalse;
+			relativeMouseMode = SDL_FALSE;
+			cursorShown = qfalse;
 			SDL_SetWindowGrab(SDL_window, SDL_FALSE);
 			return;
+		}
+		relativeMouseMode = grab;
+		if (grab) {
+			cursorShown = qfalse;
 		}
 		SDL_SetWindowGrab(SDL_window, grab);
 		if (!mouseActive)
@@ -420,8 +439,11 @@ static void IN_DeactivateMouse( qboolean isFullscreen )
 
 	// Always show the cursor when the mouse is disabled,
 	// but not when fullscreen
-	if( !isFullscreen )
+	if( !isFullscreen && !cursorShown )
+	{
 		SDL_ShowCursor( SDL_TRUE );
+		cursorShown = qtrue;
+	}
 
 	if( !mouseAvailable )
 		return;
@@ -432,6 +454,13 @@ static void IN_DeactivateMouse( qboolean isFullscreen )
 
 		SDL_SetWindowGrab( SDL_window, SDL_FALSE );
 		SDL_SetRelativeMouseMode( SDL_FALSE );
+		relativeMouseMode = SDL_FALSE;
+
+		if( !isFullscreen )
+		{
+			SDL_ShowCursor( SDL_TRUE );
+			cursorShown = qtrue;
+		}
 
 		// Don't warp the mouse unless the cursor is within the window
 		if( SDL_GetWindowFlags( SDL_window ) & SDL_WINDOW_MOUSE_FOCUS )
@@ -1122,7 +1151,7 @@ static void IN_ProcessEvents( void )
 						case SDL_BUTTON_X2:     b = K_MOUSE5;     break;
 						default:                b = K_AUX1 + ( e.button.button - SDL_BUTTON_X2 + 1 ) % 16; break;
 					}
-					if( b >= K_MOUSE1 && b <= K_MOUSE5 && !SDL_GetRelativeMouseMode() )
+					if( b >= K_MOUSE1 && b <= K_MOUSE5 && !relativeMouseMode )
 					{
 						int x = e.button.x, y = e.button.y;
 						IN_MouseToPixels(&x, &y);
@@ -1175,14 +1204,26 @@ static void IN_ProcessEvents( void )
 						}
 						break;
 
+					case SDL_WINDOWEVENT_SHOWN:
+						windowFocused = ( SDL_GetWindowFlags( SDL_window ) & SDL_WINDOW_INPUT_FOCUS ) ? qtrue : qfalse;
+						break;
 					case SDL_WINDOWEVENT_MINIMIZED:    Cvar_SetValue( "com_minimized", 1 ); break;
 					case SDL_WINDOWEVENT_RESTORED:
-					case SDL_WINDOWEVENT_MAXIMIZED:    Cvar_SetValue( "com_minimized", 0 ); break;
+					case SDL_WINDOWEVENT_MAXIMIZED:
+						windowFocused = ( SDL_GetWindowFlags( SDL_window ) & SDL_WINDOW_INPUT_FOCUS ) ? qtrue : qfalse;
+						relativeMouseMode = SDL_GetRelativeMouseMode();
+						Cvar_SetValue( "com_minimized", 0 );
+						break;
 					case SDL_WINDOWEVENT_FOCUS_LOST:
+						windowFocused = qfalse;
 						Cvar_SetValue( "com_unfocused", 1 );
 						Com_QueueEvent( in_eventTime, SE_KEY, KEY_CLEAR_STATES_EVENT, qfalse, 0, NULL );
 						break;
-					case SDL_WINDOWEVENT_FOCUS_GAINED: Cvar_SetValue( "com_unfocused", 0 ); break;
+					case SDL_WINDOWEVENT_FOCUS_GAINED:
+						windowFocused = qtrue;
+						relativeMouseMode = SDL_GetRelativeMouseMode();
+						Cvar_SetValue( "com_unfocused", 0 );
+						break;
 				}
 				break;
 
@@ -1232,7 +1273,7 @@ void IN_Frame( void )
 	loading = ( clc.state != CA_DISCONNECTED && clc.state != CA_ACTIVE );
 
 	// update isFullscreen since it might of changed since the last vid_restart
-	cls.glconfig.isFullscreen = Cvar_VariableIntegerValue( "r_fullscreen" ) != 0;
+	cls.glconfig.isFullscreen = IN_IsFullscreen();
 
 	if( !cls.glconfig.isFullscreen && ( Key_GetCatcher( ) & (KEYCATCH_CONSOLE|KEYCATCH_UI) ) )
 	{
@@ -1244,7 +1285,7 @@ void IN_Frame( void )
 		// Loading in windowed mode
 		IN_DeactivateMouse( cls.glconfig.isFullscreen );
 	}
-	else if( !( SDL_GetWindowFlags( SDL_window ) & SDL_WINDOW_INPUT_FOCUS ) )
+	else if( !windowFocused )
 	{
 		// Window not got focus
 		IN_DeactivateMouse( cls.glconfig.isFullscreen );
@@ -1255,8 +1296,11 @@ void IN_Frame( void )
 	IN_ProcessEvents( );
 
 	// Polled controller state is sampled now, after processing queued SDL events.
-	in_eventTime = Sys_Milliseconds( );
-	IN_JoyMove();
+	if( gamepad || stick )
+	{
+		in_eventTime = Sys_Milliseconds( );
+		IN_JoyMove();
+	}
 
 	// Rebuild once the window settles, including moves between monitors of different density.
 	if (windowChangePending && SDL_GetTicks() - windowChangeTime >= 1000) {
@@ -1309,6 +1353,9 @@ void IN_Init( void *windowData )
 		windowChangePending = qfalse;
 		mouseAvailable = qfalse;
 		mouseActive = qfalse;
+		windowFocused = qfalse;
+		relativeMouseMode = SDL_FALSE;
+		cursorShown = qfalse;
 		Cvar_SetValue( "com_unfocused", 0 );
 		Cvar_SetValue( "com_minimized", 0 );
 		Com_DPrintf( "------------------------------------\n" );
@@ -1322,6 +1369,7 @@ void IN_Init( void *windowData )
 	}
 
 	SDL_window = (SDL_Window *)windowData;
+	in_r_fullscreen = Cvar_FindVar( "r_fullscreen" );
 	windowChangePending = qfalse;
 	eventClockOffset = (Uint32)Sys_Milliseconds() - SDL_GetTicks();
 	SDL_GetWindowSize(SDL_window, &initialWindowWidth, &initialWindowHeight);
@@ -1333,10 +1381,13 @@ void IN_Init( void *windowData )
 	SDL_StartTextInput( );
 
 	mouseAvailable = ( in_mouse->value != 0 );
-	IN_DeactivateMouse( Cvar_VariableIntegerValue( "r_fullscreen" ) != 0 );
+	relativeMouseMode = SDL_GetRelativeMouseMode();
+	cursorShown = qfalse;
+	IN_DeactivateMouse( IN_IsFullscreen() );
 
 	appState = SDL_GetWindowFlags( SDL_window );
-	Cvar_SetValue( "com_unfocused",	!( appState & SDL_WINDOW_INPUT_FOCUS ) );
+	windowFocused = ( appState & SDL_WINDOW_INPUT_FOCUS ) ? qtrue : qfalse;
+	Cvar_SetValue( "com_unfocused",	!windowFocused );
 	Cvar_SetValue( "com_minimized", appState & SDL_WINDOW_MINIMIZED );
 
 	IN_InitJoystick( );
@@ -1354,14 +1405,20 @@ void IN_Shutdown( void )
 	{
 		mouseAvailable = qfalse;
 		mouseActive = qfalse;
+		windowFocused = qfalse;
+		relativeMouseMode = SDL_FALSE;
+		cursorShown = qfalse;
 		SDL_window = NULL;
 		return;
 	}
 
 	SDL_StopTextInput( );
 
-	IN_DeactivateMouse( Cvar_VariableIntegerValue( "r_fullscreen" ) != 0 );
+	IN_DeactivateMouse( IN_IsFullscreen() );
 	mouseAvailable = qfalse;
+	windowFocused = qfalse;
+	relativeMouseMode = SDL_FALSE;
+	cursorShown = qfalse;
 
 	IN_ShutdownJoystick( );
 

@@ -34,6 +34,30 @@ impl GpuBone {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct GpuMorphDelta {
+    pub offset: [f32; 3],
+    pub slot: u32,
+}
+const _: () = assert!(size_of::<GpuMorphDelta>() == 16);
+const _: () = assert!(std::mem::offset_of!(GpuMorphDelta, offset) == 0);
+const _: () = assert!(std::mem::offset_of!(GpuMorphDelta, slot) == 12);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
+pub struct GpuExtraWeight {
+    pub offset: [f32; 3],
+    pub weight: f32,
+    pub bone: u32,
+    pub pad: [u32; 3],
+}
+const _: () = assert!(size_of::<GpuExtraWeight>() == 32);
+const _: () = assert!(std::mem::offset_of!(GpuExtraWeight, offset) == 0);
+const _: () = assert!(std::mem::offset_of!(GpuExtraWeight, weight) == 12);
+const _: () = assert!(std::mem::offset_of!(GpuExtraWeight, bone) == 16);
+const _: () = assert!(std::mem::offset_of!(GpuExtraWeight, pad) == 20);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]
 pub struct SkinnedVertex {
     /// Each weight `[offset.x, offset.y, offset.z, bone_weight]` relative to its bone.
     pub offsets: [[f32; 4]; 4],
@@ -41,6 +65,10 @@ pub struct SkinnedVertex {
     pub bones: [u32; 4],
     pub normal: [f32; 3],
     pub uv: [f32; 2],
+    /// Packed `(start << 8) | count` into the shared `GpuMorphDelta` pool.
+    pub morph_span: u32,
+    /// Packed `(start << 8) | count` into the shared `GpuExtraWeight` pool.
+    pub extra_weight_span: u32,
 }
 
 #[repr(C)]
@@ -75,11 +103,13 @@ impl GpuEntityLighting {
 }
 
 const _: () = assert!(size_of::<GpuBone>() == 48);
-const _: () = assert!(size_of::<SkinnedVertex>() == 100);
+const _: () = assert!(size_of::<SkinnedVertex>() == 108);
 const _: () = assert!(std::mem::offset_of!(SkinnedVertex, offsets) == 0);
 const _: () = assert!(std::mem::offset_of!(SkinnedVertex, bones) == 64);
 const _: () = assert!(std::mem::offset_of!(SkinnedVertex, normal) == 80);
 const _: () = assert!(std::mem::offset_of!(SkinnedVertex, uv) == 92);
+const _: () = assert!(std::mem::offset_of!(SkinnedVertex, morph_span) == 100);
+const _: () = assert!(std::mem::offset_of!(SkinnedVertex, extra_weight_span) == 104);
 const _: () = assert!(size_of::<GpuEntityLighting>() == 288);
 
 #[repr(C)]
@@ -132,18 +162,60 @@ impl Default for NativeSkinnedSurface {
     }
 }
 #[repr(C)]
-struct NativeSkinnedOutput {
+#[derive(Copy, Clone, Default)]
+struct NativeSkinnedCounts {
+    base: Counts,
+    morph_deltas: u32,
+    extra_weights: u32,
+    morph_slots: u32,
+}
+const _: () = assert!(size_of::<NativeSkinnedCounts>() == 24);
+const _: () = assert!(std::mem::offset_of!(NativeSkinnedCounts, base) == 0);
+const _: () = assert!(std::mem::offset_of!(NativeSkinnedCounts, morph_deltas) == 12);
+const _: () = assert!(std::mem::offset_of!(NativeSkinnedCounts, extra_weights) == 16);
+const _: () = assert!(std::mem::offset_of!(NativeSkinnedCounts, morph_slots) == 20);
+
+#[repr(C)]
+struct NativeSkinnedFullOutput {
     vertices: *mut SkinnedVertex,
     indices: *mut u32,
     surfaces: *mut NativeSkinnedSurface,
-    capacity: Counts,
-    used: Counts,
-    _load_scale: f32,
-    _bone_count: u32,
+    morph_deltas: *mut GpuMorphDelta,
+    extra_weights: *mut GpuExtraWeight,
+    morph_slots: *mut u16,
+    capacity: NativeSkinnedCounts,
+    used: NativeSkinnedCounts,
+    load_scale: f32,
+    bone_count: u32,
     all_gpu_skinnable: u8,
     has_any_morphs: u8,
-    _pad: [u8; 2],
+    has_extra_weights: u8,
+    _pad: u8,
 }
+const _: () = assert!(
+    std::mem::offset_of!(NativeSkinnedFullOutput, capacity) == 6 * size_of::<*mut u8>()
+);
+const _: () = assert!(
+    std::mem::offset_of!(NativeSkinnedFullOutput, used) == 6 * size_of::<*mut u8>() + 24
+);
+const _: () = assert!(
+    std::mem::offset_of!(NativeSkinnedFullOutput, load_scale) == 6 * size_of::<*mut u8>() + 48
+);
+const _: () = assert!(
+    std::mem::offset_of!(NativeSkinnedFullOutput, bone_count) == 6 * size_of::<*mut u8>() + 52
+);
+const _: () = assert!(
+    std::mem::offset_of!(NativeSkinnedFullOutput, all_gpu_skinnable)
+        == 6 * size_of::<*mut u8>() + 56
+);
+const _: () = assert!(
+    std::mem::offset_of!(NativeSkinnedFullOutput, has_any_morphs) == 6 * size_of::<*mut u8>() + 57
+);
+const _: () = assert!(
+    std::mem::offset_of!(NativeSkinnedFullOutput, has_extra_weights)
+        == 6 * size_of::<*mut u8>() + 58
+);
+
 #[repr(C)]
 #[derive(Copy, Clone, Default)]
 struct NativePoseResult {
@@ -154,6 +226,7 @@ struct NativePoseResult {
     mins: [f32; 3],
     maxs: [f32; 3],
 }
+const _: () = assert!(size_of::<NativePoseResult>() == 40);
 const _: () = assert!(size_of::<Vertex>() == 32 && std::mem::offset_of!(Vertex, color) == 28);
 
 unsafe extern "C" {
@@ -171,7 +244,16 @@ unsafe extern "C" {
         out: &mut Output,
     ) -> i32;
     fn wgt_bake_local(ri: &RefImport, t: *mut dtiki_t, out: &mut Output) -> i32;
-    fn wgt_extract_skinned(ri: &RefImport, t: *mut dtiki_t, out: &mut NativeSkinnedOutput) -> i32;
+    fn wgt_measure_skinned_full(
+        ri: &RefImport,
+        t: *mut dtiki_t,
+        out: &mut NativeSkinnedCounts,
+    ) -> i32;
+    fn wgt_extract_skinned_full(
+        ri: &RefImport,
+        t: *mut dtiki_t,
+        out: &mut NativeSkinnedFullOutput,
+    ) -> i32;
     fn wgt_eval_pose(
         ri: &RefImport,
         e: &refEntity_t,
@@ -179,11 +261,37 @@ unsafe extern "C" {
         bones_capacity: u32,
         result: &mut NativePoseResult,
     ) -> i32;
+    fn wgt_eval_pose_ex(
+        ri: &RefImport,
+        e: &refEntity_t,
+        bones_out: *mut GpuBone,
+        bones_capacity: u32,
+        result: &mut NativePoseResult,
+        query_morphs: i32,
+        morph_indices: *const u16,
+        num_morph_indices: i32,
+        morph_weights_out: *mut f32,
+        has_active_morphs_out: *mut i32,
+    ) -> i32;
     fn wgt_pack_lighting(
         src: *const crate::lighting::ModelLighting,
         rgba: *const u8,
         dst: *mut GpuEntityLighting,
     );
+    fn wgt_set_frame_number(frame_number: i32);
+    fn wgt_invalidate_pose_cache();
+}
+
+/// Renderer export callback wired into `table::EXPORTS.SetFrameNumber`.
+/// Updates the C TIKI bridge's per-frame pose cache generation.
+pub extern "C" fn SetFrameNumber(frame: i32) {
+    crate::guard_void(|| unsafe { wgt_set_frame_number(frame) });
+}
+
+/// Invalidates the C per-frame pose cache and static rest-pose cache.
+/// Call whenever TIKI models are freed or unloaded (`FreeModels`, `LoadWorld`).
+pub fn invalidate_pose_cache() {
+    unsafe { wgt_invalidate_pose_cache() };
 }
 
 #[derive(Clone, Copy)]
@@ -335,14 +443,15 @@ impl<'a> Engine<'a> {
             surfaces,
         })
     }
-    /// Extracts immutable GPU-skinning geometry and surface metadata for a TIKI.
+    /// Extracts immutable full GPU-skinning geometry, surface metadata, morph target deltas,
+    /// and overflow (>4) bone weights for a TIKI.
     pub fn extract_skinned(
         self,
         t: Tiki,
         mut shader: impl FnMut(&str) -> i32,
     ) -> Result<ExtractedSkinned, &'static str> {
-        let mut cap = Counts::default();
-        if unsafe { wgt_measure(self.0, t.as_ptr(), &mut cap) } == 0 {
+        let mut cap = NativeSkinnedCounts::default();
+        if unsafe { wgt_measure_skinned_full(self.0, t.as_ptr(), &mut cap) } == 0 {
             return Err("invalid TIKI mesh");
         }
         fn buffer<T: Clone + Default>(n: u32) -> Result<Vec<T>, &'static str> {
@@ -352,28 +461,46 @@ impl<'a> Engine<'a> {
             v.resize(n as usize, T::default());
             Ok(v)
         }
-        let mut vertices: Vec<SkinnedVertex> = buffer(cap.vertices)?;
-        let mut indices: Vec<u32> = buffer(cap.indices)?;
-        let mut raw_surfaces: Vec<NativeSkinnedSurface> = buffer(cap.surfaces)?;
-        let mut out = NativeSkinnedOutput {
+        let mut vertices: Vec<SkinnedVertex> = buffer(cap.base.vertices)?;
+        let mut indices: Vec<u32> = buffer(cap.base.indices)?;
+        let mut raw_surfaces: Vec<NativeSkinnedSurface> = buffer(cap.base.surfaces)?;
+        let mut morph_deltas: Vec<GpuMorphDelta> = buffer(cap.morph_deltas)?;
+        let mut extra_weights: Vec<GpuExtraWeight> = buffer(cap.extra_weights)?;
+        let mut morph_slots: Vec<u16> = buffer(cap.morph_slots)?;
+        let mut out = NativeSkinnedFullOutput {
             vertices: vertices.as_mut_ptr(),
             indices: indices.as_mut_ptr(),
             surfaces: raw_surfaces.as_mut_ptr(),
+            morph_deltas: morph_deltas.as_mut_ptr(),
+            extra_weights: extra_weights.as_mut_ptr(),
+            morph_slots: morph_slots.as_mut_ptr(),
             capacity: cap,
-            used: Counts::default(),
-            _load_scale: 1.,
-            _bone_count: 0,
+            used: NativeSkinnedCounts::default(),
+            load_scale: 1.,
+            bone_count: 0,
             all_gpu_skinnable: 0,
             has_any_morphs: 0,
-            _pad: [0; 2],
+            has_extra_weights: 0,
+            _pad: 0,
         };
-        if unsafe { wgt_extract_skinned(self.0, t.as_ptr(), &mut out) } == 0 {
+        if unsafe { wgt_extract_skinned_full(self.0, t.as_ptr(), &mut out) } == 0 {
             return Err("failed to extract skinned TIKI mesh");
         }
-        vertices.truncate(out.used.vertices as usize);
-        indices.truncate(out.used.indices as usize);
-        let mut surfaces = Vec::with_capacity(out.used.surfaces as usize);
-        for raw in raw_surfaces.into_iter().take(out.used.surfaces as usize) {
+        vertices.truncate(out.used.base.vertices as usize);
+        indices.truncate(out.used.base.indices as usize);
+        morph_deltas.truncate(out.used.morph_deltas as usize);
+        extra_weights.truncate(out.used.extra_weights as usize);
+        morph_slots.truncate(out.used.morph_slots as usize);
+        let has_any_morphs = out.has_any_morphs != 0 && !morph_slots.is_empty();
+        if !has_any_morphs {
+            morph_slots.clear();
+            morph_deltas.clear();
+        }
+        let mut surfaces = Vec::with_capacity(out.used.base.surfaces as usize);
+        for raw in raw_surfaces
+            .into_iter()
+            .take(out.used.base.surfaces as usize)
+        {
             let range = raw.first
                 ..raw
                     .first
@@ -395,35 +522,52 @@ impl<'a> Engine<'a> {
                 shaders,
             });
         }
+        let has_extra_weights = out.has_extra_weights != 0 && !extra_weights.is_empty();
         Ok(ExtractedSkinned {
             vertices,
             indices,
             surfaces,
+            morph_deltas,
+            extra_weights,
+            morph_slots,
+            load_scale: out.load_scale,
+            bone_count: out.bone_count,
             all_gpu_skinnable: out.all_gpu_skinnable != 0,
-            has_any_morphs: out.has_any_morphs != 0,
+            has_any_morphs,
+            has_extra_weights,
         })
     }
-    /// Evaluates only the bone palette and morph activity for an entity (zero malloc).
+    /// Evaluates only the bone palette and morph activity for an entity (zero temporary malloc).
     /// Appends the evaluated bones directly onto `bones_out` and returns the slice offset.
+    #[allow(dead_code)]
     pub fn eval_pose(self, entity: Entity<'_>, bones_out: &mut Vec<GpuBone>) -> Option<PoseResult> {
         let start = bones_out.len();
         let bone_offset = u32::try_from(start).ok()?;
-        bones_out.resize(start + MAX_BONES, GpuBone::IDENTITY);
+        bones_out.reserve(MAX_BONES);
         let mut res = NativePoseResult::default();
         let ok = unsafe {
             wgt_eval_pose(
                 self.0,
                 entity.0,
-                bones_out[start..].as_mut_ptr(),
+                bones_out
+                    .spare_capacity_mut()
+                    .as_mut_ptr()
+                    .cast::<GpuBone>(),
                 MAX_BONES as u32,
                 &mut res,
             )
         };
         if ok == 0 || res.bone_count as usize > MAX_BONES {
-            bones_out.truncate(start);
             return None;
         }
-        bones_out.truncate(start + res.bone_count as usize);
+        let end = start
+            .checked_add(res.bone_count as usize)
+            .filter(|&e| u32::try_from(e).is_ok())?;
+        // SAFETY: `wgt_eval_pose` succeeded and wrote `res.bone_count <= MAX_BONES`
+        // initialized `GpuBone` elements into the reserved spare capacity.
+        unsafe {
+            bones_out.set_len(end);
+        }
         Some(PoseResult {
             bone_offset,
             bone_count: res.bone_count,
@@ -431,6 +575,97 @@ impl<'a> Engine<'a> {
             load_scale: res.load_scale,
             radius: res.radius,
             local_bounds: Bounds(res.mins, res.maxs),
+        })
+    }
+    /// Evaluates an entity's bone palette and (only when `!morph_slots.is_empty()`) its
+    /// compact model-local morph weights, appending directly into caller-owned buffers with
+    /// zero temporary allocations.
+    pub fn eval_pose_ex_into(
+        self,
+        entity: Entity<'_>,
+        bones_out: &mut Vec<GpuBone>,
+        morph_slots: &[u16],
+        morph_weights_out: &mut Vec<f32>,
+    ) -> Result<PoseEvalEx, &'static str> {
+        let bone_start = bones_out.len();
+        let bone_offset = u32::try_from(bone_start).map_err(|_| "bone buffer offset overflow")?;
+        let query_morphs = !morph_slots.is_empty();
+        let morph_start = morph_weights_out.len();
+        let (morph_indices_ptr, num_morph_indices, morph_weights_ptr) = if query_morphs {
+            let count =
+                i32::try_from(morph_slots.len()).map_err(|_| "morph slot count overflow")?;
+            let _ = morph_start
+                .checked_add(morph_slots.len())
+                .filter(|&end| end < u32::MAX as usize)
+                .ok_or("morph weight buffer overflow")?;
+            morph_weights_out.reserve(morph_slots.len());
+            (
+                morph_slots.as_ptr(),
+                count,
+                morph_weights_out
+                    .spare_capacity_mut()
+                    .as_mut_ptr()
+                    .cast::<f32>(),
+            )
+        } else {
+            (ptr::null(), 0, ptr::null_mut())
+        };
+
+        bones_out.reserve(MAX_BONES);
+        let bones_ptr = bones_out
+            .spare_capacity_mut()
+            .as_mut_ptr()
+            .cast::<GpuBone>();
+
+        let mut res = NativePoseResult::default();
+        let mut has_active_morphs: i32 = 0;
+        let ok = unsafe {
+            wgt_eval_pose_ex(
+                self.0,
+                entity.0,
+                bones_ptr,
+                MAX_BONES as u32,
+                &mut res,
+                i32::from(query_morphs),
+                morph_indices_ptr,
+                num_morph_indices,
+                morph_weights_ptr,
+                &mut has_active_morphs,
+            )
+        };
+        if ok == 0 || res.bone_count as usize > MAX_BONES {
+            return Err("pose evaluation failed");
+        }
+        let bone_end = bone_start
+            .checked_add(res.bone_count as usize)
+            .filter(|&end| u32::try_from(end).is_ok())
+            .ok_or("bone buffer overflow")?;
+        // SAFETY: `wgt_eval_pose_ex` succeeded and wrote `res.bone_count <= MAX_BONES`
+        // initialized `GpuBone` elements into `bones_out`'s reserved spare capacity.
+        unsafe {
+            bones_out.set_len(bone_end);
+        }
+
+        let morph_offset = if query_morphs && has_active_morphs != 0 {
+            let offset = morph_start as u32;
+            // SAFETY: `wgt_eval_pose_ex` succeeded with `query_morphs != 0` and active morphs,
+            // writing all `morph_slots.len()` initialized `f32` weights into `morph_weights_out`'s
+            // reserved spare capacity.
+            unsafe {
+                morph_weights_out.set_len(morph_start + morph_slots.len());
+            }
+            Some(offset)
+        } else {
+            None
+        };
+
+        Ok(PoseEvalEx {
+            bone_offset,
+            bone_count: res.bone_count,
+            morph_offset,
+            load_scale: res.load_scale,
+            radius: res.radius,
+            bounds: Bounds(res.mins, res.maxs),
         })
     }
     fn geometry(
@@ -632,6 +867,41 @@ impl ModelRegistry {
         });
         self.by_name.insert(key, handle);
         Some(Registered { handle, init: tiki })
+    }
+    pub fn lookup_existing(&mut self, name: &str, how: Registration) -> Option<Registered> {
+        let key = name.to_ascii_lowercase();
+        let handle = *self.by_name.get(&key)?;
+        let entry = self.entries.get_mut(&handle)?;
+        entry.server_only &= how == Registration::Server;
+        Some(Registered {
+            handle,
+            init: entry.tiki.filter(|_| how == Registration::Effect),
+        })
+    }
+    pub fn insert_tiki(&mut self, name: &str, tiki: Tiki, how: Registration) -> Option<Registered> {
+        if let Some(existing) = self.lookup_existing(name, how) {
+            return Some(existing);
+        }
+        if self.next_tiki >= (1 << 29) {
+            return None;
+        }
+        let key = name.to_ascii_lowercase();
+        let cname = CString::new(name).ok()?;
+        let handle = (1 << 29) + self.next_tiki;
+        self.next_tiki += 1;
+        self.entries.insert(
+            handle,
+            Entry {
+                name: cname,
+                tiki: Some(tiki),
+                server_only: how == Registration::Server,
+            },
+        );
+        self.by_name.insert(key, handle);
+        Some(Registered {
+            handle,
+            init: Some(tiki),
+        })
     }
     pub fn tiki(&self, handle: i32) -> Option<Tiki> {
         self.entries.get(&handle)?.tiki
@@ -1034,23 +1304,124 @@ impl BakedColorTable {
     }
 }
 
+/// Per-surface metadata for a cached static prop mesh.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StaticSurface {
+    /// Local index range into `StaticMesh::indices` (retained for per-mesh fallback).
+    pub indices: Range<u32>,
+    /// Rebased index range into `StaticMeshCache::mega_mesh()` (populated by `build_mega_mesh`).
+    pub mega_indices: Range<u32>,
+    pub bounds: Bounds,
+    pub shader: i32,
+}
+impl From<Surface> for StaticSurface {
+    fn from(s: Surface) -> Self {
+        Self {
+            indices: s.indices,
+            mega_indices: 0..0,
+            bounds: s.bounds,
+            shader: s.shader,
+        }
+    }
+}
+
 /// Immutable local-space geometry baked once per unique static `.tik` model.
 pub struct StaticMesh {
     pub gpu: Option<crate::world_gpu::Mesh>,
-    /// CPU local-space vertices retained until `StaticMeshCache::drop_cpu_geometry` (for BVH build).
+    /// CPU local-space vertices retained until `StaticMeshCache::drop_cpu_geometry` (for mega-mesh packing and cache serialization).
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub vertex_count: usize,
+    /// Base vertex index of this mesh inside `StaticMeshCache::mega_mesh()`.
+    pub vertex_base: u32,
     pub bounds: Bounds,
-    pub surfaces: Vec<Surface>,
+    pub surfaces: Vec<StaticSurface>,
+}
+
+struct PackedMegaMesh {
+    vertices: Vec<Vertex>,
+    indices: Vec<u32>,
+    /// Per-mesh `(vertex_base, surface_mega_indices)` matching `meshes` order.
+    offsets: Vec<(u32, Vec<Range<u32>>)>,
+}
+
+fn pack_mega_mesh(meshes: &[StaticMesh], max_buffer_size: u64) -> Option<PackedMegaMesh> {
+    let mut total_verts: usize = 0;
+    let mut total_indices: usize = 0;
+    for mesh in meshes {
+        if mesh.indices.is_empty() {
+            if mesh.surfaces.iter().any(|s| !s.indices.is_empty()) {
+                return None;
+            }
+            continue;
+        }
+        if mesh.vertices.is_empty() {
+            return None;
+        }
+        let vert_len = mesh.vertices.len();
+        let idx_len = mesh.indices.len();
+        for surf in &mesh.surfaces {
+            if surf.indices.start > surf.indices.end || surf.indices.end as usize > idx_len {
+                return None;
+            }
+        }
+        if mesh.indices.iter().any(|&i| (i as usize) >= vert_len) {
+            return None;
+        }
+        total_verts = total_verts.checked_add(vert_len)?;
+        total_indices = total_indices.checked_add(idx_len)?;
+    }
+    if total_verts == 0 || total_indices == 0 {
+        return None;
+    }
+    u32::try_from(total_verts).ok()?;
+    u32::try_from(total_indices).ok()?;
+    let vb_bytes = (total_verts as u64).checked_mul(size_of::<Vertex>() as u64)?;
+    let ib_bytes = (total_indices as u64).checked_mul(size_of::<u32>() as u64)?;
+    if vb_bytes > max_buffer_size || ib_bytes > max_buffer_size {
+        return None;
+    }
+
+    let mut vertices = Vec::with_capacity(total_verts);
+    let mut indices = Vec::with_capacity(total_indices);
+    let mut offsets = Vec::with_capacity(meshes.len());
+    for mesh in meshes {
+        if mesh.indices.is_empty() || mesh.vertices.is_empty() {
+            offsets.push((0, vec![0..0; mesh.surfaces.len()]));
+            continue;
+        }
+        let vertex_base = vertices.len() as u32;
+        let index_base = indices.len() as u32;
+        vertices.extend_from_slice(&mesh.vertices);
+        indices.extend(mesh.indices.iter().map(|&i| vertex_base + i));
+        let surf_ranges = mesh
+            .surfaces
+            .iter()
+            .map(|surf| {
+                if surf.indices.is_empty() {
+                    0..0
+                } else {
+                    (index_base + surf.indices.start)..(index_base + surf.indices.end)
+                }
+            })
+            .collect();
+        offsets.push((vertex_base, surf_ranges));
+    }
+    Some(PackedMegaMesh {
+        vertices,
+        indices,
+        offsets,
+    })
 }
 
 /// Caches one local-space `StaticMesh` per unique `.tik` path so all BSP placements
-/// of the same prop share a single immutable GPU mesh and draw via GPU instancing.
+/// of the same prop share a single immutable GPU mesh (optionally packed into one
+/// map-wide mega-buffer via `build_mega_mesh`) and draw via GPU instancing.
 #[derive(Default)]
 pub struct StaticMeshCache {
     by_model: HashMap<String, Option<usize>>,
     meshes: Vec<StaticMesh>,
+    mega_mesh: Option<crate::world_gpu::Mesh>,
 }
 impl StaticMeshCache {
     pub fn new() -> Self {
@@ -1082,13 +1453,15 @@ impl StaticMeshCache {
                 }
                 let vertex_count = batch.vertices.len();
                 let id = self.meshes.len();
+                self.mega_mesh = None;
                 self.meshes.push(StaticMesh {
                     gpu,
                     vertices: batch.vertices,
                     indices: batch.indices,
                     vertex_count,
+                    vertex_base: 0,
                     bounds,
-                    surfaces: batch.surfaces,
+                    surfaces: batch.surfaces.into_iter().map(StaticSurface::from).collect(),
                 });
                 id
             });
@@ -1097,9 +1470,46 @@ impl StaticMeshCache {
     }
     pub fn push_prebuilt(&mut self, key: String, mesh: StaticMesh) -> usize {
         let id = self.meshes.len();
+        self.mega_mesh = None;
         self.meshes.push(mesh);
         self.by_model.insert(key, Some(id));
         id
+    }
+    /// Packs all static meshes' CPU vertices and indices into a single GPU mega-buffer
+    /// (`self.mega_mesh`), recording each mesh's `vertex_base` and each surface's `mega_indices`.
+    ///
+    /// If the combined buffers exceed `device.limits().max_buffer_size` (or upload fails),
+    /// `self.mega_mesh` stays `None` and individual per-mesh `mesh.gpu` buffers are built for
+    /// any mesh that does not already have one.
+    pub fn build_mega_mesh(&mut self, device: &wgpu::Device) {
+        let max_buf = device.limits().max_buffer_size;
+        if let Some(packed) = pack_mega_mesh(&self.meshes, max_buf)
+            && let Some(mega) =
+                crate::world_gpu::Mesh::new(device, &packed.vertices, &packed.indices)
+        {
+            for (mesh, (vertex_base, surf_ranges)) in self.meshes.iter_mut().zip(packed.offsets) {
+                mesh.vertex_base = vertex_base;
+                mesh.gpu = None;
+                for (surf, mega_range) in mesh.surfaces.iter_mut().zip(surf_ranges) {
+                    surf.mega_indices = mega_range;
+                }
+            }
+            self.mega_mesh = Some(mega);
+            return;
+        }
+        self.mega_mesh = None;
+        for mesh in &mut self.meshes {
+            mesh.vertex_base = 0;
+            for surf in &mut mesh.surfaces {
+                surf.mega_indices = 0..0;
+            }
+            if mesh.gpu.is_none() && !mesh.vertices.is_empty() && !mesh.indices.is_empty() {
+                mesh.gpu = crate::world_gpu::Mesh::new(device, &mesh.vertices, &mesh.indices);
+            }
+        }
+    }
+    pub fn mega_mesh(&self) -> Option<&crate::world_gpu::Mesh> {
+        self.mega_mesh.as_ref()
     }
     pub fn get(&self, id: usize) -> Option<&StaticMesh> {
         self.meshes.get(id)
@@ -1107,10 +1517,8 @@ impl StaticMeshCache {
     pub fn meshes(&self) -> &[StaticMesh] {
         &self.meshes
     }
-    pub fn meshes_mut(&mut self) -> &mut [StaticMesh] {
-        &mut self.meshes
-    }
-    /// Drops CPU vertex/index copies after BVH construction while keeping GPU meshes and metadata.
+    /// Drops CPU vertex/index copies after `build_mega_mesh` while keeping
+    /// GPU buffers (`mega_mesh` and per-mesh fallbacks), `vertex_base`, `mega_indices`, and metadata.
     pub fn drop_cpu_geometry(&mut self) {
         for m in &mut self.meshes {
             m.vertices = Vec::new();
@@ -1131,10 +1539,20 @@ pub struct ExtractedSkinned {
     pub vertices: Vec<SkinnedVertex>,
     pub indices: Vec<u32>,
     pub surfaces: Vec<SkinnedSurface>,
+    pub morph_deltas: Vec<GpuMorphDelta>,
+    pub extra_weights: Vec<GpuExtraWeight>,
+    pub morph_slots: Vec<u16>,
+    #[allow(dead_code)]
+    pub load_scale: f32,
+    #[allow(dead_code)]
+    pub bone_count: u32,
     pub all_gpu_skinnable: bool,
     pub has_any_morphs: bool,
+    #[allow(dead_code)]
+    pub has_extra_weights: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct PoseResult {
     pub bone_offset: u32,
@@ -1145,23 +1563,140 @@ pub struct PoseResult {
     pub local_bounds: Bounds,
 }
 
+/// Result of zero-allocation `Engine::eval_pose_ex_into`.
+#[derive(Clone, Copy, Debug)]
+pub struct PoseEvalEx {
+    pub bone_offset: u32,
+    pub bone_count: u32,
+    /// Offset into the per-frame morph-weight storage buffer, or `None` when no active
+    /// non-zero morphs are present for this entity on this frame.
+    pub morph_offset: Option<u32>,
+    pub load_scale: f32,
+    pub radius: f32,
+    pub bounds: Bounds,
+}
+
 const TIKI_SURF_SKIN2: i32 = 1 << 1;
 const TIKI_SURF_SKIN3: i32 = (1 << 0) | (1 << 1);
 const TIKI_SURF_NODRAW: i32 = 1 << 2;
 const TIKI_SURF_CROSSFADE: i32 = 1 << 6;
 const RF_CUSTOMSHADERPASS: i32 = 1 << 16;
 
+const MAX_SPAN_ENTRIES: usize = 1 << 24;
+
+/// Validates and rebases a newly extracted mesh's `morph_span` and `extra_weight_span` fields
+/// from local indices into the shared `SkinnedMeshCache` pool.
+///
+/// Checks both the 24-bit span encoding limit (`pool_len + local_len < 1 << 24`) and
+/// `max_storage_bytes`. Leaves `vertices` completely unmodified if any check fails.
+fn try_rebase_skinned_spans(
+    vertices: &mut [SkinnedVertex],
+    pool_morph_len: usize,
+    local_morph_len: usize,
+    pool_extra_len: usize,
+    local_extra_len: usize,
+    max_storage_bytes: u64,
+) -> bool {
+    let morph_ok = local_morph_len == 0
+        || pool_morph_len.checked_add(local_morph_len).is_some_and(|end| {
+            end < MAX_SPAN_ENTRIES
+                && (end as u64)
+                    .checked_mul(size_of::<GpuMorphDelta>() as u64)
+                    .is_some_and(|bytes| bytes <= max_storage_bytes)
+        });
+    let extra_ok = local_extra_len == 0
+        || pool_extra_len.checked_add(local_extra_len).is_some_and(|end| {
+            end < MAX_SPAN_ENTRIES
+                && (end as u64)
+                    .checked_mul(size_of::<GpuExtraWeight>() as u64)
+                    .is_some_and(|bytes| bytes <= max_storage_bytes)
+        });
+    if !morph_ok || !extra_ok {
+        return false;
+    }
+
+    let morph_base = if local_morph_len > 0 {
+        pool_morph_len as u32
+    } else {
+        0
+    };
+    let extra_base = if local_extra_len > 0 {
+        pool_extra_len as u32
+    } else {
+        0
+    };
+    const MAX_START: u32 = (MAX_SPAN_ENTRIES - 1) as u32;
+
+    // Validate all vertex spans before mutating so overflow leaves `vertices` untouched.
+    for v in vertices.iter() {
+        let m_count = v.morph_span & 0xFF;
+        if m_count > 0 {
+            let m_start = v.morph_span >> 8;
+            if (m_start as usize)
+                .checked_add(m_count as usize)
+                .is_none_or(|end| end > local_morph_len)
+                || m_start.checked_add(morph_base).is_none_or(|s| s > MAX_START)
+            {
+                return false;
+            }
+        }
+        let e_count = v.extra_weight_span & 0xFF;
+        if e_count > 0 {
+            let e_start = v.extra_weight_span >> 8;
+            if (e_start as usize)
+                .checked_add(e_count as usize)
+                .is_none_or(|end| end > local_extra_len)
+                || e_start.checked_add(extra_base).is_none_or(|s| s > MAX_START)
+            {
+                return false;
+            }
+        }
+    }
+
+    if morph_base == 0 && extra_base == 0 {
+        return true;
+    }
+
+    for v in vertices.iter_mut() {
+        let m_count = v.morph_span & 0xFF;
+        if m_count > 0 {
+            let m_start = (v.morph_span >> 8) + morph_base;
+            v.morph_span = (m_start << 8) | m_count;
+        }
+        let e_count = v.extra_weight_span & 0xFF;
+        if e_count > 0 {
+            let e_start = (v.extra_weight_span >> 8) + extra_base;
+            v.extra_weight_span = (e_start << 8) | e_count;
+        }
+    }
+    true
+}
+
 /// Immutable per-TIKI GPU-skinning mesh and surface pass table.
 pub struct SkinnedMesh {
     pub gpu: Option<crate::world_gpu::SkinnedMeshGpu>,
     pub surfaces: Vec<SkinnedSurface>,
+    /// Compact global-morph-index table (`morph_slots[local_slot] = global_skel_morph_index`).
+    /// Empty whenever `!has_any_morphs`, allowing `eval_pose_ex_into` to skip morph queries.
+    pub morph_slots: Vec<u16>,
+    #[allow(dead_code)]
+    pub load_scale: f32,
+    #[allow(dead_code)]
+    pub bone_count: u32,
     pub all_gpu_skinnable: bool,
     pub has_any_morphs: bool,
+    #[allow(dead_code)]
+    pub has_extra_weights: bool,
 }
 impl SkinnedMesh {
-    /// Returns true if this mesh can be drawn on GPU for the given evaluated pose.
-    /// Falls back to CPU `wgt_skin` when any vertex has >4 weights or an active non-zero
-    /// facial morph is playing on a model that has morph targets.
+    /// Returns true if this mesh can be drawn via the full GPU skinning path
+    /// (supporting both facial morph targets and >4 bone weights).
+    pub fn can_gpu_skin_full(&self) -> bool {
+        self.gpu.is_some() && self.all_gpu_skinnable
+    }
+
+    /// Legacy check for callers using `Engine::eval_pose` without GPU morph-weight upload.
+    #[allow(dead_code)]
     pub fn can_gpu_skin(&self, pose: &PoseResult) -> bool {
         self.gpu.is_some()
             && self.all_gpu_skinnable
@@ -1223,14 +1758,80 @@ impl SkinnedMesh {
     }
 }
 
-/// Caches one immutable `SkinnedMesh` per live `Tiki` pointer (cleared on `FreeModels`).
+/// Caches one immutable `SkinnedMesh` per live `Tiki` pointer (cleared on `FreeModels`)
+/// alongside the shared GPU pool of morph target deltas and >4-bone overflow weights.
 #[derive(Default)]
 pub struct SkinnedMeshCache {
     entries: HashMap<usize, Option<SkinnedMesh>>,
+    pool_morph_deltas: Vec<GpuMorphDelta>,
+    pool_extra_weights: Vec<GpuExtraWeight>,
+    pool_dirty: bool,
+    aux_gpu: Option<crate::world_gpu::SkinnedAuxGpu>,
 }
 impl SkinnedMeshCache {
     pub fn new() -> Self {
         Self::default()
+    }
+    fn extract_and_pool(
+        &mut self,
+        device: &wgpu::Device,
+        engine: Engine<'_>,
+        tiki: Tiki,
+        shader: impl FnMut(&str) -> i32,
+    ) -> Option<SkinnedMesh> {
+        let mut extracted = engine.extract_skinned(tiki, shader).ok()?;
+        let mut all_gpu_skinnable = extracted.all_gpu_skinnable;
+        let gpu = if all_gpu_skinnable {
+            let limits = device.limits();
+            let max_storage = limits
+                .max_buffer_size
+                .min(u64::from(limits.max_storage_buffer_binding_size));
+            let local_morphs = extracted.morph_deltas.len();
+            let local_extras = extracted.extra_weights.len();
+            if try_rebase_skinned_spans(
+                &mut extracted.vertices,
+                self.pool_morph_deltas.len(),
+                local_morphs,
+                self.pool_extra_weights.len(),
+                local_extras,
+                max_storage,
+            ) {
+                let gpu = crate::world_gpu::SkinnedMeshGpu::new(
+                    device,
+                    &extracted.vertices,
+                    &extracted.indices,
+                );
+                if gpu.is_some() {
+                    if local_morphs > 0 {
+                        self.pool_morph_deltas
+                            .extend_from_slice(&extracted.morph_deltas);
+                        self.pool_dirty = true;
+                    }
+                    if local_extras > 0 {
+                        self.pool_extra_weights
+                            .extend_from_slice(&extracted.extra_weights);
+                        self.pool_dirty = true;
+                    }
+                }
+                gpu
+            } else {
+                all_gpu_skinnable = false;
+                None
+            }
+        } else {
+            None
+        };
+
+        Some(SkinnedMesh {
+            gpu,
+            surfaces: extracted.surfaces,
+            morph_slots: extracted.morph_slots,
+            load_scale: extracted.load_scale,
+            bone_count: extracted.bone_count,
+            all_gpu_skinnable,
+            has_any_morphs: extracted.has_any_morphs,
+            has_extra_weights: extracted.has_extra_weights,
+        })
     }
     pub fn get_or_extract(
         &mut self,
@@ -1240,33 +1841,42 @@ impl SkinnedMeshCache {
         shader: impl FnMut(&str) -> i32,
     ) -> Option<&SkinnedMesh> {
         let key = tiki.as_ptr() as usize;
-        self.entries
-            .entry(key)
-            .or_insert_with(|| {
-                let extracted = engine.extract_skinned(tiki, shader).ok()?;
-                let gpu = if extracted.all_gpu_skinnable {
-                    crate::world_gpu::SkinnedMeshGpu::new(
-                        device,
-                        &extracted.vertices,
-                        &extracted.indices,
-                    )
-                } else {
+        if !self.entries.contains_key(&key) {
+            let built = self.extract_and_pool(device, engine, tiki, shader);
+            self.entries.insert(key, built);
+        }
+        self.entries.get(&key).and_then(Option::as_ref)
+    }
+    /// Lazily uploads/recreates the shared `SkinnedAuxGpu` storage buffers only when newly
+    /// cached models appended morph deltas or >4 bone weights. Steady-state frames do zero
+    /// GPU uploads and return a cheap `Buffer` clone.
+    pub fn aux_gpu(&mut self, device: &wgpu::Device) -> Option<crate::world_gpu::SkinnedAuxGpu> {
+        if self.pool_dirty {
+            self.aux_gpu =
+                if self.pool_morph_deltas.is_empty() && self.pool_extra_weights.is_empty() {
                     None
+                } else {
+                    crate::world_gpu::SkinnedAuxGpu::new(
+                        device,
+                        &self.pool_morph_deltas,
+                        &self.pool_extra_weights,
+                    )
                 };
-                Some(SkinnedMesh {
-                    gpu,
-                    surfaces: extracted.surfaces,
-                    all_gpu_skinnable: extracted.all_gpu_skinnable,
-                    has_any_morphs: extracted.has_any_morphs,
-                })
-            })
-            .as_ref()
+            self.pool_dirty = false;
+        }
+        self.aux_gpu.clone()
     }
     pub fn remove(&mut self, tiki: Tiki) {
         self.entries.remove(&(tiki.as_ptr() as usize));
+        invalidate_pose_cache();
     }
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.pool_morph_deltas.clear();
+        self.pool_extra_weights.clear();
+        self.pool_dirty = false;
+        self.aux_gpu = None;
+        invalidate_pose_cache();
     }
 }
 
@@ -1463,6 +2073,271 @@ mod tests {
     }
 
     #[test]
+    fn skinned_vertex_and_aux_abi_layouts() {
+        assert_eq!(size_of::<GpuMorphDelta>(), 16);
+        assert_eq!(size_of::<GpuExtraWeight>(), 32);
+        assert_eq!(size_of::<SkinnedVertex>(), 108);
+        assert_eq!(std::mem::offset_of!(SkinnedVertex, morph_span), 100);
+        assert_eq!(std::mem::offset_of!(SkinnedVertex, extra_weight_span), 104);
+
+        let v = SkinnedVertex {
+            offsets: [[1., 2., 3., 1.], [0.; 4], [0.; 4], [0.; 4]],
+            bones: [5, 5, 5, 5],
+            normal: [0., 0., 1.],
+            uv: [0.25, 0.75],
+            morph_span: (12 << 8) | 3,
+            extra_weight_span: (7 << 8) | 2,
+        };
+        let bytes = bytemuck::bytes_of(&v);
+        assert_eq!(bytes.len(), 108);
+        assert_eq!(
+            u32::from_le_bytes(bytes[100..104].try_into().unwrap()),
+            (12 << 8) | 3
+        );
+        assert_eq!(
+            u32::from_le_bytes(bytes[104..108].try_into().unwrap()),
+            (7 << 8) | 2
+        );
+
+        let md = GpuMorphDelta {
+            offset: [1., -2., 3.],
+            slot: 9,
+        };
+        assert_eq!(bytemuck::bytes_of(&md).len(), 16);
+        let ew = GpuExtraWeight {
+            offset: [0.5, 0.25, -0.5],
+            weight: 0.2,
+            bone: 14,
+            pad: [0; 3],
+        };
+        assert_eq!(bytemuck::bytes_of(&ew).len(), 32);
+    }
+
+    #[test]
+    fn skinned_aux_span_rebasing_and_overflow_fallback() {
+        let pack = |base: u32, count: u32| (base << 8) | count;
+        let make_verts = || {
+            vec![
+                SkinnedVertex {
+                    morph_span: pack(0, 2),
+                    extra_weight_span: 0,
+                    ..Default::default()
+                },
+                SkinnedVertex {
+                    morph_span: 0,
+                    extra_weight_span: pack(0, 3),
+                    ..Default::default()
+                },
+                SkinnedVertex {
+                    morph_span: pack(2, 1),
+                    extra_weight_span: pack(3, 2),
+                    ..Default::default()
+                },
+            ]
+        };
+
+        // Base 0: spans validate and remain unchanged.
+        let mut verts = make_verts();
+        assert!(try_rebase_skinned_spans(&mut verts, 0, 3, 0, 5, u64::MAX));
+        assert_eq!(verts[0].morph_span, pack(0, 2));
+        assert_eq!(verts[1].morph_span, 0);
+        assert_eq!(verts[2].morph_span, pack(2, 1));
+        assert_eq!(verts[0].extra_weight_span, 0);
+        assert_eq!(verts[1].extra_weight_span, pack(0, 3));
+        assert_eq!(verts[2].extra_weight_span, pack(3, 2));
+
+        // Non-zero pool bases shift only non-empty spans while preserving counts and zero spans.
+        let mut verts = make_verts();
+        assert!(try_rebase_skinned_spans(
+            &mut verts,
+            100,
+            3,
+            40,
+            5,
+            u64::MAX
+        ));
+        assert_eq!(verts[0].morph_span, (100 << 8) | 2);
+        assert_eq!(verts[1].morph_span, 0);
+        assert_eq!(verts[2].morph_span, (102 << 8) | 1);
+        assert_eq!(verts[0].extra_weight_span, 0);
+        assert_eq!(verts[1].extra_weight_span, (40 << 8) | 3);
+        assert_eq!(verts[2].extra_weight_span, (43 << 8) | 2);
+
+        // 24-bit morph span overflow rejects atomically without mutating vertices.
+        let mut overflow = make_verts();
+        let before = overflow.clone();
+        assert!(!try_rebase_skinned_spans(
+            &mut overflow,
+            (1 << 24) - 3,
+            3,
+            0,
+            5,
+            u64::MAX
+        ));
+        assert_eq!(overflow, before);
+
+        // 24-bit extra-weight span overflow rejects atomically without mutating vertices.
+        let mut overflow = make_verts();
+        assert!(!try_rebase_skinned_spans(
+            &mut overflow,
+            0,
+            3,
+            (1 << 24) - 5,
+            5,
+            u64::MAX
+        ));
+        assert_eq!(overflow, before);
+
+        // Storage buffer byte limit rejects cleanly without mutating vertices.
+        let mut too_large = make_verts();
+        assert!(!try_rebase_skinned_spans(&mut too_large, 0, 3, 0, 5, 128));
+        assert_eq!(too_large, before);
+
+        // Model without morphs still succeeds for extra weights even if morph pool is full.
+        let mut no_morphs = vec![SkinnedVertex {
+            morph_span: 0,
+            extra_weight_span: pack(0, 2),
+            ..Default::default()
+        }];
+        assert!(try_rebase_skinned_spans(
+            &mut no_morphs,
+            (1 << 24) - 1,
+            0,
+            12,
+            2,
+            u64::MAX
+        ));
+        assert_eq!(no_morphs[0].morph_span, 0);
+        assert_eq!(no_morphs[0].extra_weight_span, (12 << 8) | 2);
+
+        // Out-of-bounds local span fails validation atomically.
+        let mut bad_local = make_verts();
+        assert!(!try_rebase_skinned_spans(
+            &mut bad_local,
+            10,
+            2,
+            10,
+            5,
+            u64::MAX
+        ));
+        assert_eq!(bad_local, before);
+    }
+
+    #[test]
+    fn static_mesh_cache_mega_mesh_packing_rebases_vertices_and_indices() {
+        let v = |x: f32| Vertex {
+            xyz: [x, 0., 0.],
+            uv: [0., 0.],
+            lm: [0., 0.],
+            color: [255; 4],
+        };
+        let mut cache = StaticMeshCache::new();
+        cache.push_prebuilt(
+            "models/static/a.tik".into(),
+            StaticMesh {
+                gpu: None,
+                vertices: vec![v(1.), v(2.), v(3.)],
+                indices: vec![0, 1, 2],
+                vertex_count: 3,
+                vertex_base: 0,
+                bounds: Bounds([1., 0., 0.], [3., 0., 0.]),
+                surfaces: vec![StaticSurface {
+                    indices: 0..3,
+                    mega_indices: 0..0,
+                    bounds: Bounds([1., 0., 0.], [3., 0., 0.]),
+                    shader: 10,
+                }],
+            },
+        );
+        // Empty mesh in the middle must not disrupt packing.
+        cache.push_prebuilt(
+            "models/static/empty.tik".into(),
+            StaticMesh {
+                gpu: None,
+                vertices: Vec::new(),
+                indices: Vec::new(),
+                vertex_count: 0,
+                vertex_base: 0,
+                bounds: Bounds([0.; 3], [0.; 3]),
+                surfaces: vec![StaticSurface {
+                    indices: 0..0,
+                    mega_indices: 0..0,
+                    bounds: Bounds([0.; 3], [0.; 3]),
+                    shader: 0,
+                }],
+            },
+        );
+        // Second non-empty mesh with two surfaces + a crossfade pass sharing indices 3..6.
+        cache.push_prebuilt(
+            "models/static/b.tik".into(),
+            StaticMesh {
+                gpu: None,
+                vertices: vec![v(10.), v(20.), v(30.), v(40.)],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                vertex_count: 4,
+                vertex_base: 0,
+                bounds: Bounds([10., 0., 0.], [40., 0., 0.]),
+                surfaces: vec![
+                    StaticSurface {
+                        indices: 0..3,
+                        mega_indices: 0..0,
+                        bounds: Bounds([10., 0., 0.], [30., 0., 0.]),
+                        shader: 20,
+                    },
+                    StaticSurface {
+                        indices: 3..6,
+                        mega_indices: 0..0,
+                        bounds: Bounds([10., 0., 0.], [40., 0., 0.]),
+                        shader: 21,
+                    },
+                    StaticSurface {
+                        indices: 3..6,
+                        mega_indices: 0..0,
+                        bounds: Bounds([10., 0., 0.], [40., 0., 0.]),
+                        shader: 22,
+                    },
+                ],
+            },
+        );
+
+        // Device buffer limit smaller than 7 * 32 = 224 bytes must trigger fallback (None).
+        assert!(pack_mega_mesh(cache.meshes(), 223).is_none());
+
+        let packed = pack_mega_mesh(cache.meshes(), 224).unwrap();
+        assert_eq!(packed.vertices.len(), 7);
+        assert_eq!(
+            packed.vertices.iter().map(|p| p.xyz[0]).collect::<Vec<_>>(),
+            vec![1., 2., 3., 10., 20., 30., 40.]
+        );
+        assert_eq!(packed.indices, vec![0, 1, 2, 3, 4, 5, 3, 5, 6]);
+        assert_eq!(packed.offsets.len(), 3);
+        assert_eq!(packed.offsets[0], (0, std::iter::once(0..3).collect()));
+        assert_eq!(packed.offsets[1], (0, std::iter::once(0..0).collect()));
+        assert_eq!(packed.offsets[2], (3, vec![3..6, 6..9, 6..9]));
+
+        // Simulate applying packed offsets then dropping CPU geometry.
+        for (mesh, (vertex_base, surf_ranges)) in cache.meshes.iter_mut().zip(packed.offsets) {
+            mesh.vertex_base = vertex_base;
+            for (surf, mega_range) in mesh.surfaces.iter_mut().zip(surf_ranges) {
+                surf.mega_indices = mega_range;
+            }
+        }
+        cache.drop_cpu_geometry();
+
+        let m2 = cache.get(2).unwrap();
+        assert!(m2.vertices.is_empty() && m2.indices.is_empty());
+        assert_eq!(m2.vertex_count, 4);
+        assert_eq!(m2.vertex_base, 3);
+        // Local `indices` stay intact for per-mesh fallback while `mega_indices` address the mega IB.
+        assert_eq!(m2.surfaces[0].indices, 0..3);
+        assert_eq!(m2.surfaces[0].mega_indices, 3..6);
+        assert_eq!(m2.surfaces[1].indices, 3..6);
+        assert_eq!(m2.surfaces[1].mega_indices, 6..9);
+        assert_eq!(m2.surfaces[2].indices, 3..6);
+        assert_eq!(m2.surfaces[2].mega_indices, 6..9);
+    }
+
+    #[test]
     fn skinned_mesh_resolve_passes_matches_nodraw_skin_crossfade_and_custom_shader() {
         let mesh = SkinnedMesh {
             gpu: None,
@@ -1480,9 +2355,14 @@ mod tests {
                     shaders: [20, 21, 0, 0],
                 },
             ],
+            morph_slots: Vec::new(),
+            load_scale: 1.,
+            bone_count: 1,
             all_gpu_skinnable: true,
             has_any_morphs: false,
+            has_extra_weights: false,
         };
+        assert!(!mesh.can_gpu_skin_full());
         let mut e: refEntity_t = unsafe { std::mem::zeroed() };
         e.surfaces[0] = TIKI_SURF_NODRAW as u8;
         e.surfaces[1] = TIKI_SURF_CROSSFADE as u8;

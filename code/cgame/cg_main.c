@@ -274,6 +274,7 @@ int qsort_compare_strings(const void *s1, const void *s2)
 
 extern qboolean CG_RegisterSoundsCached(char **fileList, int numFiles);
 extern void     CG_ResetCacheInitTracking(void);
+extern void     CG_ResetViewCaches(void);
 
 /*
 =================
@@ -428,24 +429,26 @@ void CG_ProcessConfigString(int num, qboolean modelOnly)
                 // Fixed in OPM
                 //  not sure why some maps set a digit at the end...
                 size_t len = strlen(cg.rain.currentShader);
-                if (isdigit(cg.rain.currentShader[len - 1])) {
+                if (len > 0 && isdigit((unsigned char)cg.rain.currentShader[len - 1])) {
                     cg.rain.currentShader[len - 1] = 0;
                 }
             }
-            for (i = 0; i < cg.rain.numshaders; ++i) {
+            for (i = 0; i < cg.rain.numshaders && i < MAX_RAIN_SHADERS; ++i) {
                 Com_sprintf(cg.rain.shader[i], sizeof(cg.rain.shader[i]), "%s%i", cg.rain.currentShader, i);
             }
             if (!cg.rain.numshaders) {
                 Q_strncpyz(cg.rain.shader[0], cg.rain.currentShader, sizeof(cg.rain.shader[0]));
             }
+            memset(cg.rain.shaderHandles, 0, sizeof(cg.rain.shaderHandles));
             return;
         case CS_RAIN_NUMSHADERS:
             cg.rain.numshaders = atoi(str);
             if (cg.rain.numshaders) {
-                for (i = 0; i < cg.rain.numshaders; i++) {
+                for (i = 0; i < cg.rain.numshaders && i < MAX_RAIN_SHADERS; i++) {
                     Com_sprintf(cg.rain.shader[i], sizeof(cg.rain.shader[i]), "%s%i", cg.rain.currentShader, i);
                 }
             }
+            memset(cg.rain.shaderHandles, 0, sizeof(cg.rain.shaderHandles));
             return;
         case CS_CURRENT_OBJECTIVE:
             cg.ObjectivesCurrentIndex = atoi(str);
@@ -457,6 +460,8 @@ void CG_ProcessConfigString(int num, qboolean modelOnly)
 
             objective->flags = atoi(Info_ValueForKey(str, "flags"));
             Q_strncpyz(objective->text, Info_ValueForKey(str, "text"), sizeof(objective->text));
+        } else if (num >= CS_WEAPONS && num < CS_WEAPONS + MAX_WEAPONS) {
+            CG_InvalidateZoomWeaponCache();
         }
 
         switch (num) {
@@ -572,6 +577,9 @@ void CG_PrepRefresh(void)
         Com_sprintf(name, sizeof(name), "*%i", i);
         cgs.inlineDrawModel[i] = cgi.R_RegisterModel(name);
         cgi.R_ModelBounds(cgs.inlineDrawModel[i], mins, maxs);
+        VectorCopy(mins, cgs.inlineModelMins[i]);
+        VectorCopy(maxs, cgs.inlineModelMaxs[i]);
+        cgs.inlineModelRadius[i] = RadiusFromBounds(mins, maxs);
 
         for (j = 0; j < 3; j++) {
             cgs.inlineModelMidpoints[i][j] = mins[j] + 0.5 * (maxs[j] - mins[j]);
@@ -595,6 +603,21 @@ void CG_PrepRefresh(void)
     cgs.media.objectivesBackShader     = cgi.R_RegisterShaderNoMip("textures/hud/objectives_backdrop");
     cgs.media.checkedBoxShader         = cgi.R_RegisterShaderNoMip("textures/objectives/filledbox");
     cgs.media.uncheckedBoxShader       = cgi.R_RegisterShaderNoMip("textures/objectives/emptybox");
+    cgs.media.hudAlliesShader          = cgi.R_RegisterShader("textures/hud/allies");
+    cgs.media.hudAxisShader            = cgi.R_RegisterShader("textures/hud/axis");
+    cgs.media.talkingHeadIconModel     = 0;
+    cgs.media.inMenuHeadIconModel      = 0;
+    cgs.media.inMenuArtilleryIconModel = 0;
+    cgs.media.alliesHeadIconModel      = 0;
+    cgs.media.axisHeadIconModel        = 0;
+    cgs.media.headIconLoadedMask       = 0;
+
+    memset(cg.rain.shaderHandles, 0, sizeof(cg.rain.shaderHandles));
+    CG_ResetVSSModels();
+    CG_ResetDrawToolsState();
+    CG_ResetModelAnimCaches();
+    CG_ResetPredictCache();
+    CG_ResetViewCaches();
 
     // go through all the configstrings and process them
     for (i = CS_SYSTEMINFO + 1; i < MAX_CONFIGSTRINGS; i++) {
@@ -643,6 +666,7 @@ void CG_GameStateReceived(void)
     // clear everything
     memset(&cg, 0, sizeof(cg));
     memset(cg_entities, 0, sizeof(cg_entities));
+    CG_ResetViewCaches();
 
     // clear the light styles
     CG_ClearLightStyles();
@@ -674,11 +698,11 @@ void CG_GameStateReceived(void)
 
     CG_RegisterSounds();
 
+    CG_InitializeObjectives();
+
     CG_PrepRefresh();
 
     CG_InitializeSpecialEffectsManager();
-
-    CG_InitializeObjectives();
 }
 
 /*
@@ -691,6 +715,7 @@ The server has beeen restarted, adjust our cgame data accordingly
 void CG_ServerRestarted(void)
 {
     const char *s;
+    int         i;
 
     s                  = CG_ConfigString(CS_LEVEL_START_TIME);
     cgs.levelStartTime = atoi(s);
@@ -708,8 +733,15 @@ void CG_ServerRestarted(void)
     CG_ResetTempModels();
     // Reset resources
     CG_ResetVSSSources();
-    // Reset objectives
+    // Reset and re-parse objectives from current gamestate
     CG_InitializeObjectives();
+    CG_ProcessConfigString(CS_CURRENT_OBJECTIVE, qfalse);
+    for (i = CS_OBJECTIVES; i < CS_OBJECTIVES + MAX_OBJECTIVES; ++i) {
+        CG_ProcessConfigString(i, qfalse);
+    }
+    CG_ResetDrawToolsState();
+    CG_ResetPredictCache();
+    CG_ResetViewCaches();
 }
 
 /*
@@ -731,6 +763,7 @@ void CG_Init(clientGameImport_t *imported, int serverMessageNum, int serverComma
 
     memset(&cg, 0, sizeof(cg));
     memset(&cgs, 0, sizeof(cgs));
+    CG_ResetViewCaches();
     // clear fog values
     cg.farclipOverride = 0;
     cg.farplaneColorOverride[0] = -1;
@@ -889,11 +922,14 @@ void CG_DrawActive(stereoFrame_t stereoView)
     }
 
     // clear around the rendered view if sized down
-    CG_TileClear();
+    if (cg.refdef.x != 0 || cg.refdef.y != 0 || cg.refdef.width != cgs.glconfig.vidWidth
+        || cg.refdef.height != cgs.glconfig.vidHeight) {
+        CG_TileClear();
+    }
 
     // offset vieworg appropriately if we're doing stereo separation
-    VectorCopy(cg.refdef.vieworg, baseOrg);
     if (separation != 0) {
+        VectorCopy(cg.refdef.vieworg, baseOrg);
         VectorMA(cg.refdef.vieworg, -separation, cg.refdef.viewaxis[1], cg.refdef.vieworg);
     }
 

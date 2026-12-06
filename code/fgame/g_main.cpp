@@ -310,6 +310,10 @@ void G_InitGame(int levelTime, int randomSeed)
     }
 }
 
+static bool  s_warmupConfigstringValid  = false;
+static float s_lastWarmupMatchStartTime = 0.0f;
+static char  s_lastWarmupConfigstring[32];
+
 /*
 ============
 G_SpawnEntities
@@ -318,6 +322,7 @@ G_SpawnEntities
 */
 void G_SpawnEntities(char *entities, int svsTime)
 {
+    s_warmupConfigstringValid = false;
     level.SpawnEntities(entities, svsTime);
 }
 
@@ -675,7 +680,19 @@ void G_RunFrame(int levelTime, int frameTime)
         G_CheckExitRules();
         G_CheckStartRules();
 
-        gi.setConfigstring(CS_WARMUP, va("%.0f", dmManager.GetMatchStartTime()));
+        if (g_gametype->integer != GT_SINGLE_PLAYER) {
+            const float matchStartTime = dmManager.GetMatchStartTime();
+            if (!s_warmupConfigstringValid || matchStartTime != s_lastWarmupMatchStartTime) {
+                char warmupBuf[32];
+                Com_sprintf(warmupBuf, sizeof(warmupBuf), "%.0f", matchStartTime);
+                if (!s_warmupConfigstringValid || strcmp(warmupBuf, s_lastWarmupConfigstring) != 0) {
+                    gi.setConfigstring(CS_WARMUP, warmupBuf);
+                    Q_strncpyz(s_lastWarmupConfigstring, warmupBuf, sizeof(s_lastWarmupConfigstring));
+                }
+                s_lastWarmupMatchStartTime = matchStartTime;
+                s_warmupConfigstringValid  = true;
+            }
+        }
 
         if (g_gametype->integer != GT_SINGLE_PLAYER) {
             level.CheckVote();
@@ -1357,6 +1374,8 @@ void G_Cleanup(qboolean samemap)
 {
     gi.Printf("==== CleanupGame ====\n");
 
+    s_warmupConfigstringValid = false;
+
     G_WriteSessionData();
 
     level.CleanUp(samemap, qtrue);
@@ -1693,6 +1712,8 @@ qboolean G_ArchiveLevel(
 
         if (arc.Loading()) {
             arc.Close();
+            L_RebuildListenerEventLists();
+            s_warmupConfigstringValid = false;
             LoadingSavegame = false;
             gi.Printf(HUD_MESSAGE_YELLOW "%s\n", gi.LV_ConvertString("Game Loaded"));
         } else {

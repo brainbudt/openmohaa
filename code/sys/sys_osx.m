@@ -109,8 +109,18 @@ so hidden OpenGL windows never steal focus or show a Dock icon.
 */
 void Sys_MacConfigureHeadlessApp( void )
 {
+	static id<NSObject> headlessActivity = nil;
 	NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
 	[[NSApplication sharedApplication] setActivationPolicy:NSApplicationActivationPolicyProhibited];
+	if ( headlessActivity == nil )
+	{
+		headlessActivity = [[NSProcessInfo processInfo]
+			beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+			reason:@"OpenMoHAA headless"];
+#if !__has_feature(objc_arc)
+		[headlessActivity retain];
+#endif
+	}
 	[pool drain];
 }
 

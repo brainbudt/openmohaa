@@ -111,6 +111,7 @@ UILabel::UILabel()
     m_iNextStateTime    = 0;
     m_iLastDrawTime     = 0;
     m_bOutlinedText     = false;
+    m_cvarPtr           = NULL;
 }
 
 void UILabel::MouseEntered(Event *ev)
@@ -143,12 +144,35 @@ void UILabel::SetLabel(str lab)
     label = lab;
 }
 
-int UILabel::FindLinkString(str val)
+void UILabel::LinkCvar(str cvarname)
+{
+    UIWidget::LinkCvar(cvarname);
+    m_cvarPtr = m_cvarname.length() ? uii.Cvar_Find(m_cvarname.c_str()) : NULL;
+}
+
+cvar_t *UILabel::GetLinkedCvar(void)
+{
+    if (!m_cvarname.length()) {
+        m_cvarPtr = NULL;
+        return NULL;
+    }
+
+    const char *cvarName = m_cvarname.c_str();
+    cvar_t     *cvar     = m_cvarPtr;
+    if (!cvar || !cvar->name || Q_stricmp(cvar->name, cvarName)) {
+        cvar      = uii.Cvar_Find(cvarName);
+        m_cvarPtr = cvar;
+    }
+
+    return cvar;
+}
+
+int UILabel::FindLinkString(const char *val)
 {
     int i;
 
     for (i = 1; i <= m_linkstrings.NumObjects(); i++) {
-        if (val == m_linkstrings.ObjectAt(i)->value) {
+        if (!strcmp(val, m_linkstrings.ObjectAt(i)->value.c_str())) {
             return i;
         }
     }
@@ -236,14 +260,22 @@ void UILabel::EventSetOutlinedText(Event *ev)
 void UILabel::Draw(void)
 {
     const char *string;
-    str         val;
 
     ProcessSounds();
 
     m_iLastDrawTime = uii.Sys_Milliseconds();
 
     if (m_cvarname.length()) {
-        string = uii.Cvar_GetString(m_cvarname, "");
+        cvar_t *cvar = GetLinkedCvar();
+        if (cvar) {
+            if (cvar->latchedString && *cvar->latchedString) {
+                string = cvar->latchedString;
+            } else {
+                string = cvar->string ? cvar->string : "";
+            }
+        } else {
+            string = "";
+        }
 
         //
         // localize the cvar value when possible
@@ -254,21 +286,11 @@ void UILabel::Draw(void)
             }
         }
 
-        if (m_linkstrings.NumObjects()) {
-            cvar_t *cvar = UI_FindCvar(m_cvarname);
-            if (cvar) {
-                int ret;
-
-                if (cvar->latchedString) {
-                    val = cvar->latchedString;
-                } else {
-                    val = cvar->string;
-                }
-
-                ret = FindLinkString(val);
-                if (ret) {
-                    string = m_linkstrings.ObjectAt(ret)->string;
-                }
+        if (m_linkstrings.NumObjects() && cvar) {
+            const char *linkVal = cvar->latchedString ? cvar->latchedString : (cvar->string ? cvar->string : "");
+            int         ret     = FindLinkString(linkVal);
+            if (ret) {
+                string = m_linkstrings.ObjectAt(ret)->string;
             }
         }
 

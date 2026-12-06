@@ -185,7 +185,7 @@ void CG_General(centity_t *cent)
     }
 
     if (s1->renderfx & RF_SKYORIGIN) {
-        AnglesToAxis(cent->lerpAngles, cg.sky_axis);
+        CG_GetLerpAxis(cent, cg.sky_axis);
         VectorCopy(cent->lerpOrigin, cg.sky_origin);
     }
 
@@ -232,8 +232,8 @@ void CG_General(centity_t *cent)
         ent.shaderRGBA[3] = cent->color[3] * 255;
     }
 
-    // convert angles to axis
-    AnglesToAxis(cent->lerpAngles, ent.axis);
+    // convert angles to axis (reusing cached cent->lerpAxis when valid)
+    CG_GetLerpAxis(cent, ent.axis);
 
     // Interpolated state variables
     if (cent->interpolate) {
@@ -258,7 +258,10 @@ void CG_General(centity_t *cent)
 
     if (ent.tiki) {
         // update any emitter's...
-        CG_UpdateEntityEmitters(s1->number, &ent, cent);
+#ifdef USE_RUST_CORE
+        if (CG_HasEntityEmitterWork(ent.tiki, s1->number))
+#endif
+            CG_UpdateEntityEmitters(s1->number, &ent, cent);
     }
 }
 
@@ -304,7 +307,7 @@ void CG_Mover(centity_t *cent)
     memset(&ent, 0, sizeof(ent));
     VectorCopy(cent->lerpOrigin, ent.origin);
     VectorCopy(cent->lerpOrigin, ent.oldorigin);
-    AnglesToAxis(cent->lerpAngles, ent.axis);
+    CG_GetLerpAxis(cent, ent.axis);
 
     ent.renderfx &= ~RF_SHADOW;
 
@@ -467,7 +470,6 @@ void CG_CalcEntityLerpPositions(centity_t *cent)
 
     if (cent->currentState.eType != ET_PLAYER || !cg_smoothClients->integer) {
         float quat[4];
-        float mat[3][3];
 
         if (!cent->interpolate) {
             VectorCopy(cent->currentState.angles, cent->lerpAngles);
@@ -486,12 +488,13 @@ void CG_CalcEntityLerpPositions(centity_t *cent)
             // use spherical interpolation using quaternions so that bound objects
             // rotate properly without gimble lock.
             SlerpQuaternion(cent->currentState.quat, cent->nextState.quat, f, quat);
-            QuatToMat(quat, mat);
-            MatrixToEulerAngles(mat, cent->lerpAngles);
+            QuatToMat(quat, cent->lerpAxis);
+            MatrixToEulerAngles(cent->lerpAxis, cent->lerpAngles);
+            VectorCopy(cent->lerpAngles, cent->lerpAxisAngles);
+            cent->lerpAxisValid = qtrue;
         }
     } else if (cent->interpolate) {
         float quat[4];
-        float mat[3][3];
 
         // if the entity has a valid next state, interpolate a value between the frames
         // unless it is a mover with a known start and stop
@@ -512,8 +515,10 @@ void CG_CalcEntityLerpPositions(centity_t *cent)
             // use spherical interpolation using quaternions so that bound objects
             // rotate properly without gimble lock.
             SlerpQuaternion(cent->currentState.quat, cent->nextState.quat, f, quat);
-            QuatToMat(quat, mat);
-            MatrixToEulerAngles(mat, cent->lerpAngles);
+            QuatToMat(quat, cent->lerpAxis);
+            MatrixToEulerAngles(cent->lerpAxis, cent->lerpAngles);
+            VectorCopy(cent->lerpAngles, cent->lerpAxisAngles);
+            cent->lerpAxisValid = qtrue;
         }
     } else {
         // just use the current frame and evaluate as best we can
@@ -607,35 +612,29 @@ CG_AddPacketEntities
 */
 void CG_AddPacketEntities(void)
 {
-    int        num;
-    centity_t *cent;
-    int        child, parent;
-    qboolean   processed[MAX_ENTITIES];
-    int        i;
+    static unsigned int processedStamp[MAX_GENTITIES];
+    static unsigned int currentStamp = 0;
+    unsigned int        pendingStamp;
+    unsigned int        doneStamp;
+    int                 num;
+    centity_t          *cent;
+    int                 child, parent;
+    qboolean            hasMultibeam = qfalse;
 
-    // the auto-rotating items will all have the same axis
-    cg.autoAngles[0] = 0;
-    cg.autoAngles[1] = (cg.time & 2047) * 360 / 2048.0;
-    cg.autoAngles[2] = 0;
-
-    cg.autoAnglesSlow[0] = 0;
-    cg.autoAnglesSlow[1] = (cg.time & 4095) * 360 / 4096.0f;
-    cg.autoAnglesSlow[2] = 0;
-
-    cg.autoAnglesFast[0] = 0;
-    cg.autoAnglesFast[1] = (cg.time & 1023) * 360 / 1024.0f;
-    cg.autoAnglesFast[2] = 0;
-
-    AnglesToAxis(cg.autoAngles, cg.autoAxis);
-    AnglesToAxis(cg.autoAnglesSlow, cg.autoAxisSlow);
-    AnglesToAxis(cg.autoAnglesFast, cg.autoAxisFast);
-
-    for (i = 0; i < MAX_ENTITIES; i++) {
-        processed[i] = qtrue;
+    currentStamp += 2;
+    if (currentStamp == 0) {
+        memset(processedStamp, 0, sizeof(processedStamp));
+        currentStamp = 2;
     }
+    pendingStamp = currentStamp;
+    doneStamp    = currentStamp + 1;
 
     for (num = 0; num < cg.snap->numEntities; ++num) {
-        processed[cg.snap->entities[num].number] = qfalse;
+        int entNum             = cg.snap->entities[num].number;
+        processedStamp[entNum] = pendingStamp;
+        if (cg_entities[entNum].currentState.eType == ET_MULTIBEAM) {
+            hasMultibeam = qtrue;
+        }
     }
 
     // add each entity sent over by the server
@@ -644,26 +643,74 @@ void CG_AddPacketEntities(void)
         cent  = &cg_entities[child];
         // add the parent first
         // so attachments are consistent
-        for (parent = cent->currentState.parent; parent != ENTITYNUM_NONE && !processed[parent];
+        for (parent = cent->currentState.parent;
+             parent != ENTITYNUM_NONE && processedStamp[parent] == pendingStamp;
              parent = cg_entities[parent].currentState.parent) {
-            processed[parent] = qtrue;
+            processedStamp[parent] = doneStamp;
             CG_AddCEntity(&cg_entities[parent]);
         }
 
-        if (!processed[child]) {
+        if (processedStamp[child] == pendingStamp) {
             // now add the children if not processed
-            processed[child] = qtrue;
+            processedStamp[child] = doneStamp;
             CG_AddCEntity(cent);
         }
     }
 
     // Add in the multibeams at the end
-    for (num = 0; num < cg.snap->numEntities; num++) {
-        cent = &cg_entities[cg.snap->entities[num].number];
-        if (cent->currentState.eType == ET_MULTIBEAM) {
-            CG_MultiBeam(cent);
+    if (hasMultibeam) {
+        for (num = 0; num < cg.snap->numEntities; num++) {
+            cent = &cg_entities[cg.snap->entities[num].number];
+            if (cent->currentState.eType == ET_MULTIBEAM) {
+                CG_MultiBeam(cent);
+            }
         }
     }
+}
+
+refEntity_t *CG_GetCachedParentEntity(centity_t *cent)
+{
+    if (cent->attachCacheFrame == cg.clientFrame && cent->attachCacheParent == cent->currentState.parent) {
+        return cent->attachCacheParentEnt;
+    }
+
+    cent->attachCacheFrame     = cg.clientFrame;
+    cent->attachCacheParent    = cent->currentState.parent;
+    cent->attachCacheParentEnt = cgi.R_GetRenderEntity(cent->currentState.parent);
+    cent->attachCacheHasOrient = qfalse;
+    cent->attachCacheTagNum    = -1;
+    return cent->attachCacheParentEnt;
+}
+
+qboolean CG_GetCachedParentTagOrientation(
+    centity_t *cent, refEntity_t *parent, int tagNum, orientation_t *outOrient, vec3_t outOrigin
+)
+{
+    int i;
+
+    if (cent->attachCacheFrame != cg.clientFrame || cent->attachCacheParent != cent->currentState.parent
+        || cent->attachCacheParentEnt != parent || !cent->attachCacheHasOrient || cent->attachCacheTagNum != tagNum) {
+        cent->attachCacheFrame     = cg.clientFrame;
+        cent->attachCacheParent    = cent->currentState.parent;
+        cent->attachCacheParentEnt = parent;
+        cent->attachCacheTagNum    = tagNum;
+        cent->attachCacheOrient    = cgi.TIKI_Orientation(parent, tagNum);
+
+        VectorCopy(parent->origin, cent->attachCacheOrigin);
+        for (i = 0; i < 3; i++) {
+            VectorMA(cent->attachCacheOrigin, cent->attachCacheOrient.origin[i], parent->axis[i], cent->attachCacheOrigin);
+        }
+        cent->attachCacheHasOrient = qtrue;
+    }
+
+    if (outOrient) {
+        *outOrient = cent->attachCacheOrient;
+    }
+    if (outOrigin) {
+        VectorCopy(cent->attachCacheOrigin, outOrigin);
+    }
+
+    return qtrue;
 }
 
 void CG_GetOrigin(centity_t *cent, vec3_t origin)
@@ -671,23 +718,12 @@ void CG_GetOrigin(centity_t *cent, vec3_t origin)
     if (cent->currentState.parent == ENTITYNUM_NONE) {
         VectorCopy(cent->lerpOrigin, origin);
     } else {
-        int i;
-        orientation_t or ;
-        refEntity_t *parent;
-
-        parent = cgi.R_GetRenderEntity(cent->currentState.parent);
+        refEntity_t *parent = CG_GetCachedParentEntity(cent);
 
         if (!parent) {
             return;
         }
 
-        cgi.R_Model_GetHandle(parent->hModel);
-        or = cgi.TIKI_Orientation(parent, cent->currentState.tag_num);
-
-        VectorCopy(parent->origin, origin);
-
-        for (i = 0; i < 3; i++) {
-            VectorMA(origin, or.origin[i], parent->axis[i], origin);
-        }
+        CG_GetCachedParentTagOrientation(cent, parent, cent->currentState.tag_num, NULL, origin);
     }
 }

@@ -7,10 +7,13 @@ if(NOT USE_RENDERER_DLOPEN)
     return()
 endif()
 
+option(MOHAA_NATIVE_CPU "Tune C/C++ and Rust codegen for the host CPU (-mcpu=native / -C target-cpu=native)" OFF)
+
 include(rust)
 if(NOT RUST_TARGETS)
     mohaa_resolve_rust_targets()
 endif()
+mohaa_resolve_rust_native_rustflags(RENDERER_WGPU_NATIVE_RUSTFLAGS)
 
 set(RENDERER_WGPU_BASENAME renderer_wgpu)
 set(RENDERER_WGPU_BINARY ${RENDERER_WGPU_BASENAME})
@@ -104,6 +107,10 @@ endif()
 set(RENDERER_WGPU_BUILD_ENV
     "CARGO_TARGET_DIR=${RENDERER_WGPU_TARGET_DIR}"
     "RUSTC=${RUSTC_EXECUTABLE}")
+if(RENDERER_WGPU_NATIVE_RUSTFLAGS)
+    list(APPEND RENDERER_WGPU_BUILD_ENV "RUSTFLAGS=${RENDERER_WGPU_NATIVE_RUSTFLAGS}")
+    message(STATUS "MOHAA_NATIVE_CPU: enabling RUSTFLAGS='${RENDERER_WGPU_NATIVE_RUSTFLAGS}' for renderer-wgpu")
+endif()
 if(APPLE)
     list(APPEND RENDERER_WGPU_BUILD_ENV "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
 endif()

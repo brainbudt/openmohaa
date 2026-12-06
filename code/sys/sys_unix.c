@@ -521,7 +521,9 @@ Sys_Milliseconds
 */
 int64_t Sys_Microseconds(void)
 {
-#ifdef CLOCK_MONOTONIC
+#if defined(__APPLE__) && defined(CLOCK_MONOTONIC)
+	return (int64_t)(clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000ULL);
+#elif defined(CLOCK_MONOTONIC)
 	struct timespec ts;
 	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
 		Sys_Error("clock_gettime(CLOCK_MONOTONIC): %s", strerror(errno));
@@ -536,7 +538,11 @@ int64_t Sys_Microseconds(void)
 int Sys_Milliseconds(void)
 {
 	static int64_t base = -1;
+#if defined(__APPLE__) && defined(CLOCK_MONOTONIC)
+	int64_t now = (int64_t)(clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1000000ULL);
+#else
 	int64_t now = Sys_Microseconds() / 1000;
+#endif
 	if (base == -1)
 		base = now;
 	return (int)(now - base);
@@ -1236,6 +1242,13 @@ void Sys_PlatformInit( void )
 	signal( SIGBUS, Sys_SigHandler );
 
 	Sys_SetFloatEnv();
+
+#ifdef __APPLE__
+	if ( Sys_IsHeadless() )
+	{
+		Sys_MacConfigureHeadlessApp();
+	}
+#endif
 
 	stdinIsATTY = isatty( STDIN_FILENO ) &&
 		!( term && ( !strcmp( term, "raw" ) || !strcmp( term, "dumb" ) ) );

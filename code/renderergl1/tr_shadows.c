@@ -204,10 +204,13 @@ void RB_ShadowTessEnd( void ) {
 
 	// draw the silhouette edges
 
-	GL_Bind( tr.whiteImage );
+	GL_DisableMultitexture();
+	GL_BindUnit( 0, tr.whiteImage );
 	qglEnable( GL_CULL_FACE );
+	glState.faceCulling = -1;
 	GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ZERO );
 	qglColor3f( 0.2f, 0.2f, 0.2f );
+	glState.colorIsWhite = qfalse;
 
 	// don't write to the color buffer
 	qglColorMask( GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE );
@@ -302,10 +305,13 @@ void RB_ComputeShadowVolume() {
 
 	// draw the silhouette edges
 
-	GL_Bind( tr.whiteImage );
+	GL_DisableMultitexture();
+	GL_BindUnit( 0, tr.whiteImage );
 	qglEnable( GL_CULL_FACE );
+	glState.faceCulling = -1;
 	GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ZERO );
 	qglColor3f( 0.2f, 0.2f, 0.2f );
+	glState.colorIsWhite = qfalse;
 
 	// don't write to the color buffer
 	qglColorMask( GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE );
@@ -362,13 +368,14 @@ void RB_ShadowFinish( void ) {
 	qglStencilFunc( GL_NOTEQUAL, 0, 255 );
 
 	qglDisable (GL_CLIP_PLANE0);
-	qglDisable (GL_CULL_FACE);
-
-	GL_Bind( tr.whiteImage );
+	GL_DisableMultitexture();
+	GL_BindUnit( 0, tr.whiteImage );
+	GL_Cull( CT_TWO_SIDED );
 
     qglLoadIdentity ();
 
 	qglColor3f( 0.6f, 0.6f, 0.6f );
+	glState.colorIsWhite = qfalse;
 	GL_State( GLS_DEPTHMASK_TRUE | GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ZERO );
 
 //	qglColor3f( 1, 0, 0 );
@@ -382,5 +389,6 @@ void RB_ShadowFinish( void ) {
 	qglEnd ();
 
 	qglColor4f(1,1,1,1);
+	glState.colorIsWhite = qtrue;
 	qglDisable( GL_STENCIL_TEST );
 }

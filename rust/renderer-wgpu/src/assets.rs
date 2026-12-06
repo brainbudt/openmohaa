@@ -1,6 +1,7 @@
 use crate::abi::*;
 use rayon::prelude::*;
 use std::{
+    borrow::Cow,
     collections::HashMap,
     ffi::{CStr, CString, c_char, c_void},
     ptr,
@@ -13,8 +14,15 @@ pub unsafe fn bytes<'a>(s: *const c_char) -> &'a [u8] {
         unsafe { CStr::from_ptr(s) }.to_bytes()
     }
 }
+/// Borrow a UTF-8 C string without allocating, falling back to lossy owned conversion.
+///
+/// # Safety
+/// The caller must keep a non-null C string valid and immutable for `'a`.
+pub unsafe fn name_cow<'a>(s: *const c_char) -> Cow<'a, str> {
+    String::from_utf8_lossy(unsafe { bytes(s) })
+}
 pub fn name(s: *const c_char) -> String {
-    String::from_utf8_lossy(unsafe { bytes(s) }).into_owned()
+    unsafe { name_cow(s) }.into_owned()
 }
 pub fn field(dst: &mut [c_char], s: &str) {
     if dst.is_empty() {
@@ -582,12 +590,39 @@ impl Stage {
         }
     }
 }
-pub fn shader_key(name: &str) -> String {
-    let path = name.replace('\\', "/").to_ascii_lowercase();
-    match path.rsplit_once('.') {
-        Some((stem, "tga" | "jpg" | "jpeg" | "dds")) => stem.to_string(),
-        _ => path,
+/// Normalize a shader name for lookup, borrowing directly when already lowercase
+/// with forward slashes (zero heap allocation on the common path).
+pub fn shader_key_cow(name: &str) -> Cow<'_, str> {
+    let trimmed = match name.rsplit_once('.') {
+        Some((stem, ext))
+            if ext.eq_ignore_ascii_case("tga")
+                || ext.eq_ignore_ascii_case("jpg")
+                || ext.eq_ignore_ascii_case("jpeg")
+                || ext.eq_ignore_ascii_case("dds") =>
+        {
+            stem
+        }
+        _ => name,
+    };
+    if !trimmed
+        .bytes()
+        .any(|b| b == b'\\' || b.is_ascii_uppercase())
+    {
+        Cow::Borrowed(trimmed)
+    } else {
+        let mut out = String::with_capacity(trimmed.len());
+        for ch in trimmed.chars() {
+            out.push(if ch == '\\' {
+                '/'
+            } else {
+                ch.to_ascii_lowercase()
+            });
+        }
+        Cow::Owned(out)
     }
+}
+pub fn shader_key(name: &str) -> String {
+    shader_key_cow(name).into_owned()
 }
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub enum SpriteGen {
@@ -1733,5 +1768,25 @@ mod material_tests {
         // Input (1.0, 0.5) -> rotate(-90) -> (0.5, 0.0) -> scale(2, 1) -> (1.0, 0.0) -> offset -> (1.1, 0.2).
         let m = stage.uv_matrix(1.0);
         assert_close2(apply_uv(m, [1.0, 0.5]), [1.1, 0.2], 1e-5);
+    }
+
+    #[test]
+    fn shader_key_cow_borrows_normalized_names_and_matches_shader_key() {
+        assert!(matches!(
+            shader_key_cow("textures/hud/crosshair"),
+            Cow::Borrowed("textures/hud/crosshair")
+        ));
+        assert!(matches!(
+            shader_key_cow("textures/wall.TGA"),
+            Cow::Borrowed("textures/wall")
+        ));
+        assert!(matches!(
+            shader_key_cow("dir.v1/menu.sign.jpeg"),
+            Cow::Borrowed("dir.v1/menu.sign")
+        ));
+        assert_eq!(shader_key("TEXTURES\\WALL.JPG"), "textures/wall");
+        assert_eq!(shader_key("textures/a.b\\c"), "textures/a.b/c");
+        assert_eq!(shader_key("models/prop.dds"), "models/prop");
+        assert_eq!(shader_key("models/prop.spr"), "models/prop.spr");
     }
 }

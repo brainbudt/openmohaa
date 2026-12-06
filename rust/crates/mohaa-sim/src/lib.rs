@@ -67,33 +67,53 @@ pub struct Frontier {
     sequence: u64,
 }
 impl Frontier {
-    fn exchange(&mut self, a: usize, b: usize) {
-        self.nodes.swap(a, b);
-        self.positions.insert(self.nodes[a].key, a);
-        self.positions.insert(self.nodes[b].key, b);
-    }
-    fn repair(&mut self, mut i: usize) {
+    fn sift_up(&mut self, start: usize) -> usize {
+        let mut i = start;
+        let moving = self.nodes[i];
         while i > 0 {
             let parent = (i - 1) / 2;
-            if !self.nodes[i].precedes(self.nodes[parent]) {
+            let parent_node = self.nodes[parent];
+            if !moving.precedes(parent_node) {
                 break;
             }
-            self.exchange(i, parent);
+            self.nodes[i] = parent_node;
+            *self.positions.get_mut(&parent_node.key).unwrap() = i;
             i = parent;
         }
+        if i != start {
+            self.nodes[i] = moving;
+            *self.positions.get_mut(&moving.key).unwrap() = i;
+        }
+        i
+    }
+    fn sift_down(&mut self, start: usize, write_initial: bool) {
+        let len = self.nodes.len();
+        let mut i = start;
+        let moving = self.nodes[i];
         loop {
             let mut child = 2 * i + 1;
-            if child >= self.nodes.len() {
+            if child >= len {
                 break;
             }
-            if child + 1 < self.nodes.len() && self.nodes[child + 1].precedes(self.nodes[child]) {
+            if child + 1 < len && self.nodes[child + 1].precedes(self.nodes[child]) {
                 child += 1;
             }
-            if !self.nodes[child].precedes(self.nodes[i]) {
+            let child_node = self.nodes[child];
+            if !child_node.precedes(moving) {
                 break;
             }
-            self.exchange(i, child);
+            self.nodes[i] = child_node;
+            *self.positions.get_mut(&child_node.key).unwrap() = i;
             i = child;
+        }
+        if i != start || write_initial {
+            self.nodes[i] = moving;
+            *self.positions.get_mut(&moving.key).unwrap() = i;
+        }
+    }
+    fn repair(&mut self, i: usize) {
+        if self.sift_up(i) == i {
+            self.sift_down(i, false);
         }
     }
     pub fn put(&mut self, key: usize, cost: f32) {
@@ -114,17 +134,20 @@ impl Frontier {
     pub fn remove(&mut self, key: usize) {
         if let Some(i) = self.positions.remove(&key) {
             self.nodes.swap_remove(i);
-            if i < self.nodes.len() {
-                self.positions.insert(self.nodes[i].key, i);
-                self.repair(i);
+            if i < self.nodes.len() && self.sift_up(i) == i {
+                self.sift_down(i, true);
             }
         }
     }
     pub fn pop(&mut self) -> usize {
-        let Some(first) = self.nodes.first().copied() else {
+        if self.nodes.is_empty() {
             return 0;
-        };
-        self.remove(first.key);
+        }
+        let first = self.nodes.swap_remove(0);
+        self.positions.remove(&first.key);
+        if !self.nodes.is_empty() {
+            self.sift_down(0, true);
+        }
         first.key
     }
     pub fn clear(&mut self) {
@@ -138,7 +161,9 @@ impl Frontier {
 pub struct Emitters(HashMap<usize, Vec<i32>>);
 impl Emitters {
     pub fn clear(&mut self) {
-        self.0.clear();
+        for slots in self.0.values_mut() {
+            slots.clear();
+        }
     }
     pub fn register(&mut self, model: usize, slot: i32) {
         self.0.entry(model).or_default().push(slot);
@@ -161,6 +186,7 @@ pub struct Effects {
     // Oldest post wins equal deadlines. Each dispatch re-queries after its callback.
     ordered: BTreeSet<EffectKey>,
     queues: HashMap<i32, BinaryHeap<Reverse<EffectKey>>>,
+    spare_heaps: Vec<BinaryHeap<Reverse<EffectKey>>>,
     sequence: u64,
 }
 impl Effects {
@@ -169,7 +195,11 @@ impl Effects {
         let key = (time, self.sequence, node);
         let next = self.ordered.range(key..).next().map_or(0, |&(_, _, n)| n);
         self.ordered.insert(key);
-        self.queues.entry(entity).or_default().push(Reverse(key));
+        let spare = &mut self.spare_heaps;
+        self.queues
+            .entry(entity)
+            .or_insert_with(|| spare.pop().unwrap_or_default())
+            .push(Reverse(key));
         next
     }
     pub fn due(&self, entity: i32, time: i32) -> bool {
@@ -179,17 +209,25 @@ impl Effects {
             .is_some_and(|Reverse((t, _, _))| *t <= time)
     }
     pub fn pop(&mut self, entity: i32, time: i32) -> usize {
-        if !self.due(entity, time) {
+        if self.queues.is_empty() {
             return 0;
         }
-        let q = self.queues.get_mut(&entity).unwrap();
+        let hashbrown::hash_map::Entry::Occupied(mut entry) = self.queues.entry(entity) else {
+            return 0;
+        };
+        let q = entry.get_mut();
+        if !q.peek().is_some_and(|Reverse((t, _, _))| *t <= time) {
+            return 0;
+        }
         let Reverse(key) = q.pop().unwrap();
-        let node = key.2;
         self.ordered.remove(&key);
         if q.is_empty() {
-            self.queues.remove(&entity);
+            let heap = entry.remove();
+            if heap.capacity() > 0 && self.spare_heaps.len() < 64 {
+                self.spare_heaps.push(heap);
+            }
         }
-        node
+        key.2
     }
 }
 pub fn listener_after_tail(time: i32, tail: i32) -> bool {

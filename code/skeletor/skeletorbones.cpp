@@ -26,11 +26,11 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "qcommon.h"
 #include "skeletor.h"
 
-#ifdef USE_RUST_CORE
-#include "mohaa_rust_skeletor.h"
-static_assert(offsetof(skanGameFrame, nFrameNum) == 0 && offsetof(skanGameFrame, nPrevFrameIndex) == 2 &&
-              offsetof(skanGameFrame, pChannelData) == 4 && sizeof(skanGameFrame) == 8);
-#endif
+static_assert(
+    offsetof(skanGameFrame, nFrameNum) == 0 && offsetof(skanGameFrame, nPrevFrameIndex) == 2
+        && offsetof(skanGameFrame, pChannelData) == 4 && sizeof(skanGameFrame) == 8,
+    "Unexpected skanGameFrame layout"
+);
 
 char            *skelBone_Names[8];
 ChannelNameTable skeletor_c::m_channelNames;
@@ -169,198 +169,188 @@ void SkeletorLoadBonesFromBuffer(skelChannelList_c *boneList, skelHeaderGame_t *
     }
 }
 
+static float s_zeroPos[3]     = {0.0f, 0.0f, 0.0f};
+static float s_identityRot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+
+template<size_t NumComponents>
+static inline float *DecodeRLEChannelData(const skanChannelHdr *channelFrames, int desiredFrameNum)
+{
+    static_assert(
+        NumComponents == 1 || NumComponents == 3 || NumComponents == 4,
+        "Unsupported skanChannelHdr component count"
+    );
+
+    if (!channelFrames || !channelFrames->ary_frames || channelFrames->nFramesInChannel <= 0) {
+        return NULL;
+    }
+
+    const int        nFrames   = channelFrames->nFramesInChannel;
+    constexpr size_t frameSize = sizeof(skanGameFrame) - sizeof(skanGameFrame::pChannelData)
+                               + sizeof(float) * NumComponents;
+    const byte      *base      = reinterpret_cast<const byte *>(channelFrames->ary_frames);
+
+    int i;
+    if (nFrames <= 8) {
+        const byte *ptr = base;
+        for (i = 0; i < nFrames; i++, ptr += frameSize) {
+            if (static_cast<int>(reinterpret_cast<const skanGameFrame *>(ptr)->nFrameNum) >= desiredFrameNum) {
+                break;
+            }
+        }
+    } else {
+        int lo = 0;
+        int hi = nFrames;
+        while (lo < hi) {
+            const int            mid = lo + ((hi - lo) >> 1);
+            const skanGameFrame *f =
+                reinterpret_cast<const skanGameFrame *>(base + static_cast<size_t>(mid) * frameSize);
+            const bool lt = static_cast<int>(f->nFrameNum) < desiredFrameNum;
+            lo            = lt ? (mid + 1) : lo;
+            hi            = lt ? hi : mid;
+        }
+        i = lo;
+    }
+
+    const skanGameFrame *found;
+    if (i == nFrames) {
+        found = reinterpret_cast<const skanGameFrame *>(base + static_cast<size_t>(nFrames - 1) * frameSize);
+    } else {
+        found = reinterpret_cast<const skanGameFrame *>(base + static_cast<size_t>(i) * frameSize);
+        if (static_cast<int>(found->nFrameNum) > desiredFrameNum) {
+            const int prev = static_cast<int>(found->nPrevFrameIndex);
+            if (prev < 0 || prev >= nFrames) {
+                return NULL;
+            }
+            found = reinterpret_cast<const skanGameFrame *>(base + static_cast<size_t>(prev) * frameSize);
+        }
+    }
+
+    return const_cast<float *>(found->pChannelData);
+}
+
+static inline float *DecodeRLEPosValueInline(const skanChannelHdr *channelFrames, int desiredFrameNum)
+{
+    float *sample = DecodeRLEChannelData<3>(channelFrames, desiredFrameNum);
+    return sample ? sample : s_zeroPos;
+}
+
+static inline float *DecodeRLERotValueInline(const skanChannelHdr *channelFrames, int desiredFrameNum)
+{
+    float *sample = DecodeRLEChannelData<4>(channelFrames, desiredFrameNum);
+    return sample ? sample : s_identityRot;
+}
+
 float *DecodeRLEPosValue(skanChannelHdr *channelFrames, int desiredFrameNum)
 {
-#ifdef USE_RUST_CORE
-    float *sample = mohaa_skeletor_decode_frame(channelFrames->ary_frames, channelFrames->nFramesInChannel, 3, desiredFrameNum);
-    static float zero[3] = {};
-    return sample ? sample : zero;
-#else
-    skanGameFrame *foundFrame = channelFrames->ary_frames;
-    size_t         frameSize;
-    int            i;
-
-    frameSize = (sizeof(skanGameFrame) - sizeof(skanGameFrame::pChannelData) + sizeof(vec3_t));
-
-    for (i = 0; i < channelFrames->nFramesInChannel; i++) {
-        if (foundFrame->nFrameNum >= desiredFrameNum) {
-            break;
-        }
-
-        foundFrame = (skanGameFrame *)((byte *)foundFrame + frameSize);
-    }
-
-    if (foundFrame->nFrameNum > desiredFrameNum) {
-        foundFrame = (skanGameFrame *)((byte *)channelFrames->ary_frames + foundFrame->nPrevFrameIndex * frameSize);
-    }
-
-    return foundFrame->pChannelData;
-#endif
+    return DecodeRLEPosValueInline(channelFrames, desiredFrameNum);
 }
 
 float *DecodeRLERotValue(skanChannelHdr *channelFrames, int desiredFrameNum)
 {
-#ifdef USE_RUST_CORE
-    float *sample = mohaa_skeletor_decode_frame(channelFrames->ary_frames, channelFrames->nFramesInChannel, 4, desiredFrameNum);
-    static float identity[4] = {0, 0, 0, 1};
-    return sample ? sample : identity;
-#else
-    skanGameFrame *foundFrame = channelFrames->ary_frames;
-    size_t         frameSize;
-    int            i;
+    return DecodeRLERotValueInline(channelFrames, desiredFrameNum);
+}
 
-    frameSize = (sizeof(skanGameFrame) - sizeof(skanGameFrame::pChannelData) + sizeof(vec4_t));
+static inline int BlendQuatRange(
+    const skanBlendInfo *frames, int numFrames, int globalChannelNum, SkelQuat& outQuat
+)
+{
+    int                             nTotal           = 0;
+    const SkelQuat                 *firstQuat        = NULL;
+    float                           firstWeight      = 0.0f;
+    const skelAnimDataGameHeader_t *lastAnimData     = NULL;
+    int                             lastLocalChannel = -1;
 
-    for (i = 0; i < channelFrames->nFramesInChannel; i++) {
-        if (foundFrame->nFrameNum >= desiredFrameNum) {
-            break;
+    for (int i = 0; i < numFrames; i++) {
+        const skanBlendInfo *pFrame         = &frames[i];
+        const float          incomingWeight = pFrame->weight;
+        if (incomingWeight == 0.0f) {
+            continue;
         }
 
-        foundFrame = (skanGameFrame *)((byte *)foundFrame + frameSize);
+        const skelAnimDataGameHeader_t *pAnimData = pFrame->pAnimationData;
+        if (pAnimData != lastAnimData) {
+            lastAnimData     = pAnimData;
+            lastLocalChannel = pAnimData ? pAnimData->channelList.GetLocalFromGlobal(globalChannelNum) : -1;
+        }
+        if (lastLocalChannel < 0) {
+            continue;
+        }
+
+        const SkelQuat *pIncomingQuat = reinterpret_cast<const SkelQuat *>(
+            DecodeRLERotValueInline(&pAnimData->ary_channels[lastLocalChannel], pFrame->frame)
+        );
+
+        if (nTotal == 0) {
+            firstQuat   = pIncomingQuat;
+            firstWeight = incomingWeight;
+            nTotal      = 1;
+        } else {
+            if (nTotal == 1) {
+                outQuat.x = firstQuat->x * firstWeight;
+                outQuat.y = firstQuat->y * firstWeight;
+                outQuat.z = firstQuat->z * firstWeight;
+                outQuat.w = firstQuat->w * firstWeight;
+            }
+            nTotal++;
+
+            const float dot = pIncomingQuat->x * outQuat.x + pIncomingQuat->y * outQuat.y
+                            + pIncomingQuat->z * outQuat.z + pIncomingQuat->w * outQuat.w;
+            if (dot >= 0.0f) {
+                outQuat.x += pIncomingQuat->x * incomingWeight;
+                outQuat.y += pIncomingQuat->y * incomingWeight;
+                outQuat.z += pIncomingQuat->z * incomingWeight;
+                outQuat.w += pIncomingQuat->w * incomingWeight;
+            } else {
+                outQuat.x -= pIncomingQuat->x * incomingWeight;
+                outQuat.y -= pIncomingQuat->y * incomingWeight;
+                outQuat.z -= pIncomingQuat->z * incomingWeight;
+                outQuat.w -= pIncomingQuat->w * incomingWeight;
+            }
+        }
     }
 
-    if (foundFrame->nFrameNum > desiredFrameNum) {
-        foundFrame = (skanGameFrame *)((byte *)channelFrames->ary_frames + foundFrame->nPrevFrameIndex * frameSize);
+    if (nTotal == 1) {
+        outQuat = *firstQuat;
+    } else if (nTotal > 1) {
+        const float invLen = 1.0f / sqrtf(outQuat.LengthSquared());
+        outQuat.x *= invLen;
+        outQuat.y *= invLen;
+        outQuat.z *= invLen;
+        outQuat.w *= invLen;
     }
 
-    return foundFrame->pChannelData;
-#endif
+    return nTotal;
 }
 
 SkelQuat skelAnimStoreFrameList_c::GetSlerpValue(int globalChannelNum) const
 {
-    SkelQuat  actionQuat, movementQuat;
-    SkelQuat  outQuat;
-    float     totalWeight;
-    SkelQuat *pIncomingQuat;
-    float     incomingWeight;
-    int       localChannelNum;
-    float     channelActionWeight;
-    //float movementWeight;
-    int                  nTotal;
-    int                  i;
-    const skanBlendInfo *pFrame;
-    float                t;
+    SkelQuat actionQuat;
+    float    channelActionWeight = 0.0f;
 
-    actionQuat.Set(0, 0, 0, 0);
-    movementQuat.Set(0, 0, 0, 0);
-
-    nTotal      = 0;
-    totalWeight = 0.0;
-
-    if (actionWeight > 0.001) {
-        for (i = 0; i < numActionFrames; i++) {
-            pFrame = &m_blendInfo[i + MAX_SKEL_BLEND_MOVEMENT_FRAMES];
-
-            localChannelNum = pFrame->pAnimationData->channelList.GetLocalFromGlobal(globalChannelNum);
-            if (localChannelNum >= 0) {
-                incomingWeight = pFrame->weight;
-                if (incomingWeight == 0.0) {
-                    continue;
-                }
-                pIncomingQuat = (SkelQuat *)DecodeRLERotValue(
-                    &pFrame->pAnimationData->ary_channels[localChannelNum], pFrame->frame
-                );
-                totalWeight += incomingWeight;
-                nTotal++;
-
-                if (DotProduct4(*pIncomingQuat, actionQuat) >= 0.0) {
-                    actionQuat.x += pIncomingQuat->x * incomingWeight;
-                    actionQuat.y += pIncomingQuat->y * incomingWeight;
-                    actionQuat.z += pIncomingQuat->z * incomingWeight;
-                    actionQuat.w += pIncomingQuat->w * incomingWeight;
-                } else {
-                    actionQuat.x -= pIncomingQuat->x * incomingWeight;
-                    actionQuat.y -= pIncomingQuat->y * incomingWeight;
-                    actionQuat.z -= pIncomingQuat->z * incomingWeight;
-                    actionQuat.w -= pIncomingQuat->w * incomingWeight;
-                }
+    if (actionWeight >= 0.001f && numActionFrames > 0) {
+        if (BlendQuatRange(&m_blendInfo[MAX_SKEL_BLEND_MOVEMENT_FRAMES], numActionFrames, globalChannelNum, actionQuat)) {
+            channelActionWeight = actionWeight;
+            if (channelActionWeight >= 0.999f) {
+                return actionQuat;
             }
         }
     }
 
-    if (nTotal) {
-        channelActionWeight = actionWeight;
-        if (nTotal > 1) {
-            t = 1.0 / actionQuat.Length();
-        } else {
-            t = 1.0 / totalWeight;
-        }
-
-        actionQuat.x = actionQuat.x * t;
-        actionQuat.y = actionQuat.y * t;
-        actionQuat.z = actionQuat.z * t;
-        actionQuat.w = actionQuat.w * t;
-    } else {
-        channelActionWeight = 0.0;
+    SkelQuat movementQuat;
+    if (numMovementFrames > 0) {
+        BlendQuatRange(&m_blendInfo[0], numMovementFrames, globalChannelNum, movementQuat);
     }
 
-    nTotal      = 0;
-    totalWeight = 0.0;
-
-    if (channelActionWeight < 0.999) {
-        for (i = 0; i < numMovementFrames; i++) {
-            pFrame = &m_blendInfo[i];
-
-            localChannelNum = pFrame->pAnimationData->channelList.GetLocalFromGlobal(globalChannelNum);
-            if (localChannelNum >= 0) {
-                incomingWeight = pFrame->weight;
-                if (incomingWeight == 0.0) {
-                    continue;
-                }
-                pIncomingQuat = (SkelQuat *)DecodeRLERotValue(
-                    &pFrame->pAnimationData->ary_channels[localChannelNum], pFrame->frame
-                );
-                totalWeight += incomingWeight;
-                nTotal++;
-
-                if (DotProduct4(*pIncomingQuat, movementQuat) >= 0.0) {
-                    movementQuat.x += pIncomingQuat->x * incomingWeight;
-                    movementQuat.y += pIncomingQuat->y * incomingWeight;
-                    movementQuat.z += pIncomingQuat->z * incomingWeight;
-                    movementQuat.w += pIncomingQuat->w * incomingWeight;
-                } else {
-                    movementQuat.x -= pIncomingQuat->x * incomingWeight;
-                    movementQuat.y -= pIncomingQuat->y * incomingWeight;
-                    movementQuat.z -= pIncomingQuat->z * incomingWeight;
-                    movementQuat.w -= pIncomingQuat->w * incomingWeight;
-                }
-            }
-        }
+    if (channelActionWeight < 0.001f) {
+        return movementQuat;
     }
 
-    if (nTotal) {
-        if (nTotal > 1) {
-            t = 1.0 / movementQuat.Length();
-        } else {
-            t = 1.0 / totalWeight;
-        }
+    const float t = 1.0f - channelActionWeight;
+    SkelQuat    outQuat;
 
-        movementQuat.x = movementQuat.x * t;
-        movementQuat.y = movementQuat.y * t;
-        movementQuat.z = movementQuat.z * t;
-        movementQuat.w = movementQuat.w * t;
-    } else {
-        movementQuat.w = 1.0;
-    }
-
-    if (channelActionWeight < 0.001) {
-        outQuat.x = movementQuat.x;
-        outQuat.y = movementQuat.y;
-        outQuat.z = movementQuat.z;
-        outQuat.w = movementQuat.w;
-        return outQuat;
-    } else if (channelActionWeight >= 0.999) {
-        outQuat.x = actionQuat.x;
-        outQuat.y = actionQuat.y;
-        outQuat.z = actionQuat.z;
-        outQuat.w = actionQuat.w;
-        return outQuat;
-    }
-
-    t = 1.0 - channelActionWeight;
-
-    if (DotProduct4(actionQuat, movementQuat) >= 0.0) {
+    const float dot = actionQuat.x * movementQuat.x + actionQuat.y * movementQuat.y
+                    + actionQuat.z * movementQuat.z + actionQuat.w * movementQuat.w;
+    if (dot >= 0.0f) {
         outQuat.x = movementQuat.x * t + actionQuat.x * channelActionWeight;
         outQuat.y = movementQuat.y * t + actionQuat.y * channelActionWeight;
         outQuat.z = movementQuat.z * t + actionQuat.z * channelActionWeight;
@@ -372,82 +362,116 @@ SkelQuat skelAnimStoreFrameList_c::GetSlerpValue(int globalChannelNum) const
         outQuat.w = movementQuat.w * t - actionQuat.w * channelActionWeight;
     }
 
-    t         = 1.0 / outQuat.Length();
-    outQuat.x = outQuat.x * t;
-    outQuat.y = outQuat.y * t;
-    outQuat.z = outQuat.z * t;
-    outQuat.w = outQuat.w * t;
+    const float invLen = 1.0f / sqrtf(outQuat.LengthSquared());
+    outQuat.x *= invLen;
+    outQuat.y *= invLen;
+    outQuat.z *= invLen;
+    outQuat.w *= invLen;
 
     return outQuat;
 }
 
+static inline bool BlendPosRange(
+    const skanBlendInfo *frames, int numFrames, int globalChannelNum, SkelVec3& outVec
+)
+{
+    int                             nTotal           = 0;
+    const float                    *firstVec         = NULL;
+    float                           firstWeight      = 0.0f;
+    float                           totalWeight      = 0.0f;
+    float                           resX             = 0.0f;
+    float                           resY             = 0.0f;
+    float                           resZ             = 0.0f;
+    const skelAnimDataGameHeader_t *lastAnimData     = NULL;
+    int                             lastLocalChannel = -1;
+
+    for (int i = 0; i < numFrames; i++) {
+        const skanBlendInfo *pFrame         = &frames[i];
+        const float          incomingWeight = pFrame->weight;
+        if (incomingWeight == 0.0f) {
+            continue;
+        }
+
+        const skelAnimDataGameHeader_t *pAnimData = pFrame->pAnimationData;
+        if (pAnimData != lastAnimData) {
+            lastAnimData     = pAnimData;
+            lastLocalChannel = pAnimData ? pAnimData->channelList.GetLocalFromGlobal(globalChannelNum) : -1;
+        }
+        if (lastLocalChannel < 0) {
+            continue;
+        }
+
+        const float *incomingVec =
+            DecodeRLEPosValueInline(&pAnimData->ary_channels[lastLocalChannel], pFrame->frame);
+
+        if (nTotal == 0) {
+            firstVec    = incomingVec;
+            firstWeight = incomingWeight;
+            totalWeight = incomingWeight;
+            nTotal      = 1;
+        } else {
+            if (nTotal == 1) {
+                resX = firstVec[0] * firstWeight;
+                resY = firstVec[1] * firstWeight;
+                resZ = firstVec[2] * firstWeight;
+            }
+            nTotal++;
+            totalWeight += incomingWeight;
+            resX += incomingVec[0] * incomingWeight;
+            resY += incomingVec[1] * incomingWeight;
+            resZ += incomingVec[2] * incomingWeight;
+        }
+    }
+
+    if (nTotal == 1) {
+        outVec.x = firstVec[0];
+        outVec.y = firstVec[1];
+        outVec.z = firstVec[2];
+        return true;
+    }
+
+    if (totalWeight != 0.0f) {
+        const float invWeight = 1.0f / totalWeight;
+        outVec.x              = resX * invWeight;
+        outVec.y              = resY * invWeight;
+        outVec.z              = resZ * invWeight;
+        return true;
+    }
+
+    return false;
+}
+
 void skelAnimStoreFrameList_c::GetLerpValue3(int globalChannelNum, SkelVec3 *outVec) const
 {
-    float                totalWeight;
-    SkelVec3             incomingVec;
-    float                incomingWeight;
-    int                  localChannelNum;
-    vec3_t               result;
-    float                t;
-    float                channelActionWeight;
-    int                  i;
-    const skanBlendInfo *pFrame;
+    float channelActionWeight = 0.0f;
 
-    totalWeight = 0.0;
-
-    if (actionWeight > 0.001) {
-        VectorClear(result);
-
-        for (i = 0; i < numActionFrames; i++) {
-            pFrame = &m_blendInfo[i + MAX_SKEL_BLEND_MOVEMENT_FRAMES];
-
-            localChannelNum = pFrame->pAnimationData->channelList.GetLocalFromGlobal(globalChannelNum);
-            if (localChannelNum >= 0) {
-                incomingWeight = pFrame->weight;
-                incomingVec = DecodeRLEPosValue(&pFrame->pAnimationData->ary_channels[localChannelNum], pFrame->frame);
-                totalWeight += incomingWeight;
-                result[0] += incomingVec[0] * incomingWeight;
-                result[1] += incomingVec[1] * incomingWeight;
-                result[2] += incomingVec[2] * incomingWeight;
+    if (actionWeight >= 0.001f && numActionFrames > 0) {
+        if (BlendPosRange(&m_blendInfo[MAX_SKEL_BLEND_MOVEMENT_FRAMES], numActionFrames, globalChannelNum, *outVec)) {
+            channelActionWeight = actionWeight;
+            if (channelActionWeight >= 0.999f || !numMovementFrames) {
+                return;
             }
         }
     }
 
-    if (totalWeight != 0.0) {
-        t = 1.0 / totalWeight;
-        VectorScale(result, t, *outVec);
-        channelActionWeight = actionWeight;
-    } else {
-        VectorClear(*outVec);
-        channelActionWeight = 0.0;
-    }
-
-    if (channelActionWeight >= 0.999 || !numMovementFrames) {
+    if (!numMovementFrames) {
+        outVec->SetZero();
         return;
     }
 
-    totalWeight = 0.0;
-    VectorClear(result);
-
-    for (i = 0; i < numMovementFrames; i++) {
-        pFrame = &m_blendInfo[i];
-
-        localChannelNum = pFrame->pAnimationData->channelList.GetLocalFromGlobal(globalChannelNum);
-        if (localChannelNum >= 0) {
-            incomingWeight = pFrame->weight;
-            incomingVec    = DecodeRLEPosValue(&pFrame->pAnimationData->ary_channels[localChannelNum], pFrame->frame);
-            totalWeight += incomingWeight;
-            result[0] += incomingVec[0] * incomingWeight;
-            result[1] += incomingVec[1] * incomingWeight;
-            result[2] += incomingVec[2] * incomingWeight;
+    if (channelActionWeight == 0.0f) {
+        if (!BlendPosRange(&m_blendInfo[0], numMovementFrames, globalChannelNum, *outVec)) {
+            outVec->SetZero();
         }
+        return;
     }
 
-    if (totalWeight != 0.0) {
-        t         = 1.0 / totalWeight * (1.0 - channelActionWeight);
-        outVec->x = outVec->x * channelActionWeight + result[0] * t;
-        outVec->y = outVec->y * channelActionWeight + result[1] * t;
-        outVec->z = outVec->z * channelActionWeight + result[2] * t;
+    SkelVec3 movementVec;
+    if (BlendPosRange(&m_blendInfo[0], numMovementFrames, globalChannelNum, movementVec)) {
+        const float movWeight = 1.0f - channelActionWeight;
+        outVec->x             = outVec->x * channelActionWeight + movementVec.x * movWeight;
+        outVec->y             = outVec->y * channelActionWeight + movementVec.y * movWeight;
+        outVec->z             = outVec->z * channelActionWeight + movementVec.z * movWeight;
     }
 }
 

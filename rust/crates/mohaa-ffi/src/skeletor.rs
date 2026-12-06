@@ -182,22 +182,43 @@ unsafe fn skin_cached(
             morphs: unsafe { optional(morphs, morph_count)? },
             scale,
         };
-        let emit = |i: usize, p: [f32; 3], n: [f32; 3], tex: [f32; 2]| unsafe {
-            // Preserve the unused lanes of the caller's strided arrays.
-            ptr::copy_nonoverlapping(p.as_ptr(), xyz.add(4 * i), 3);
-            if gl2 == 1 {
+        // Hoist `gl2` outside the per-vertex emit loop and preserve unused strided lanes.
+        if gl2 == 1 {
+            let emit_gl2 = |i: usize, p: [f32; 3], n: [f32; 3], tex: [f32; 2]| unsafe {
+                ptr::copy_nonoverlapping(p.as_ptr(), xyz.add(4 * i), 3);
                 normal.cast::<[i16; 4]>().add(i).write(pack_normal(n));
                 uv.cast::<[f32; 2]>().add(i).write(tex);
-            } else {
+            };
+            match revision {
+                Some((owner, generation)) => CACHES.skin_revision(
+                    bytes,
+                    render_count,
+                    map,
+                    pose,
+                    owner,
+                    generation,
+                    emit_gl2,
+                ),
+                None => CACHES.skin(bytes, render_count, map, pose, emit_gl2),
+            }
+        } else {
+            let emit_gl1 = |i: usize, p: [f32; 3], n: [f32; 3], tex: [f32; 2]| unsafe {
+                ptr::copy_nonoverlapping(p.as_ptr(), xyz.add(4 * i), 3);
                 ptr::copy_nonoverlapping(n.as_ptr(), normal.cast::<f32>().add(4 * i), 3);
                 ptr::copy_nonoverlapping(tex.as_ptr(), uv.add(4 * i), 2);
+            };
+            match revision {
+                Some((owner, generation)) => CACHES.skin_revision(
+                    bytes,
+                    render_count,
+                    map,
+                    pose,
+                    owner,
+                    generation,
+                    emit_gl1,
+                ),
+                None => CACHES.skin(bytes, render_count, map, pose, emit_gl1),
             }
-        };
-        match revision {
-            Some((owner, generation)) => {
-                CACHES.skin_revision(bytes, render_count, map, pose, owner, generation, emit)
-            }
-            None => CACHES.skin(bytes, render_count, map, pose, emit),
         }
         .map_err(|_| Status::InvalidData)?;
         Ok(())

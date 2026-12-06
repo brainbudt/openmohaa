@@ -16,6 +16,13 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
+import time
+
+try:
+    import Quartz
+except ImportError:
+    Quartz = None
 
 ROOT = Path(__file__).resolve().parents[2]
 HEADER = re.compile(r"# (\d+) frames [\d.]+ seconds ([\d.]+) fps .+ ms")
@@ -23,20 +30,42 @@ EXE_EXT = ".exe" if os.name == "nt" else ""
 HEADLESS_ENV = {
     "MOHAA_HEADLESS": "1",
     "SDL_MAC_BACKGROUND_APP": "1",
+    "SDL_WINDOW_NO_ACTIVATION_WHEN_SHOWN": "1",
     "SDL_AUDIODRIVER": "dummy",
     "ALSOFT_DRIVERS": "null",
 }
+
+SWIFT_WINDOW_QUERY = """
+import CoreGraphics
+import Foundation
+let pid = Int(CommandLine.arguments[1]) ?? -1
+let windows = (CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                          kCGNullWindowID) as? [[String: Any]]) ?? []
+for w in windows where w[kCGWindowOwnerPID as String] as? Int == pid {
+    let alpha = (w[kCGWindowAlpha as String] as? Double) ?? 1.0
+    let bounds = (w[kCGWindowBounds as String] as? [String: Double]) ?? [:]
+    let width = bounds["Width"] ?? 0.0
+    let height = bounds["Height"] ?? 0.0
+    if alpha <= 0.0 || width <= 0.0 || height <= 0.0 {
+        continue
+    }
+    let wid = (w[kCGWindowNumber as String] as? Int) ?? -1
+    let layer = (w[kCGWindowLayer as String] as? Int) ?? 0
+    let name = (w[kCGWindowName as String] as? String) ?? ""
+    print("\\(wid)\\t\\(layer)\\t\\(Int(width))x\\(Int(height))\\t\\(alpha)\\t\\(name)")
+}
+"""
 
 
 def default_build_dir():
     env_dir = os.environ.get("MOHAA_BUILD_DIR")
     if env_dir:
         return Path(env_dir)
-    for name in ("build", "build-rust"):
+    for name in ("build-fast", "build", "build-rust"):
         candidate = ROOT / name
         if (candidate / "CMakeCache.txt").is_file():
             return candidate
-    for name in ("build", "build-rust"):
+    for name in ("build-fast", "build", "build-rust"):
         candidate = ROOT / name
         if candidate.is_dir():
             return candidate
@@ -84,6 +113,109 @@ def metrics(samples):
             "spread_ms": ordered[-1] - ordered[0]}
 
 
+def _query_visible_windows_quartz(pid):
+    opts = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
+    windows = Quartz.CGWindowListCopyWindowInfo(opts, Quartz.kCGNullWindowID) or []
+    found = []
+    for win in windows:
+        owner_pid = win.get(Quartz.kCGWindowOwnerPID)
+        if owner_pid is None or int(owner_pid) != pid:
+            continue
+        alpha = float(win.get(Quartz.kCGWindowAlpha, 1.0))
+        bounds = win.get(Quartz.kCGWindowBounds) or {}
+        width = float(bounds.get("Width", 0.0))
+        height = float(bounds.get("Height", 0.0))
+        if alpha <= 0.0 or width <= 0.0 or height <= 0.0:
+            continue
+        found.append({
+            "window_id": int(win.get(Quartz.kCGWindowNumber, -1)),
+            "layer": int(win.get(Quartz.kCGWindowLayer, 0)),
+            "width": width,
+            "height": height,
+            "alpha": alpha,
+            "name": str(win.get(Quartz.kCGWindowName) or ""),
+        })
+    return found
+
+
+def _query_visible_windows_swift(pid):
+    out = subprocess.check_output(
+        ["swift", "-e", SWIFT_WINDOW_QUERY, str(pid)],
+        text=True,
+        stderr=subprocess.DEVNULL,
+        timeout=15,
+    )
+    found = []
+    for line in out.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        dims = parts[2].split("x") if len(parts) > 2 and "x" in parts[2] else ["0", "0"]
+        found.append({
+            "window_id": int(parts[0]) if parts and parts[0].lstrip("-").isdigit() else -1,
+            "layer": int(parts[1]) if len(parts) > 1 and parts[1].lstrip("-").isdigit() else 0,
+            "width": float(dims[0]),
+            "height": float(dims[1]),
+            "alpha": float(parts[3]) if len(parts) > 3 else 1.0,
+            "name": parts[4] if len(parts) > 4 else "",
+        })
+    return found
+
+
+class NoWindowMonitor:
+    """Poll macOS CGWindowListCopyWindowInfo while a child PID runs."""
+
+    def __init__(self, process, start_ns):
+        self.process = process
+        self.start_ns = start_ns
+        self.stop_event = threading.Event()
+        self.backend = "quartz" if Quartz is not None else "swift"
+        self.poll_interval = 0.05 if Quartz is not None else 0.25
+        self.samples = 0
+        self.detections = []
+        self.error = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+
+    def start(self):
+        self.thread.start()
+
+    def _run(self):
+        pid = self.process.pid
+        query = _query_visible_windows_quartz if Quartz is not None else _query_visible_windows_swift
+        while not self.stop_event.is_set() and self.process.poll() is None:
+            try:
+                visible = query(pid)
+                self.samples += 1
+                if visible:
+                    self.detections.append({
+                        "t_ms": round((time.perf_counter_ns() - self.start_ns) / 1e6, 2),
+                        "windows": visible,
+                    })
+            except Exception as exc:
+                self.error = str(exc)
+                break
+            self.stop_event.wait(self.poll_interval)
+
+    def finish(self):
+        self.stop_event.set()
+        self.thread.join(timeout=10)
+        ok = self.error is None and len(self.detections) == 0
+        result = {
+            "ok": ok,
+            "backend": self.backend,
+            "samples": self.samples,
+            "visible_window_detections": len(self.detections),
+            "detections": self.detections[:5],
+            "error": self.error,
+        }
+        if not ok and self.error is None:
+            result["error"] = (
+                f"child PID {self.process.pid} owned visible window(s) during headless run "
+                f"({len(self.detections)} detection(s))"
+            )
+        return result
+
+
 def run(binary, label, serial, args, output):
     stem = f"{label}-{serial}"
     console = output / f"{stem}.console.log"
@@ -92,7 +224,16 @@ def run(binary, label, serial, args, output):
                "+set", "com_target_game", str(args.game), "+set", "net_enabled", "0",
                "+set", "r_swapInterval", "0", "+set", "com_maxfps", "0"]
         if args.headless:
-            cmd.extend(["+set", "r_headless", "1"])
+            cmd.extend([
+                "+set", "r_headless", "1",
+                "+set", "s_volume", "0",
+                "+set", "s_musicvolume", "0",
+                "+set", "s_ambientvolume", "0",
+                "+set", "in_mouse", "0",
+                "+set", "in_nograb", "1",
+                "+set", "r_fullscreen", "0",
+                "+set", "cl_playintro", "0",
+            ])
         for key, value in args.set:
             cmd.extend(["+set", key, value])
         cmd.extend(["+set", "timedemo", "1", "+set", "cl_timedemoLog", "frame-times.log",
@@ -102,19 +243,47 @@ def run(binary, label, serial, args, output):
             env.update(HEADLESS_ENV)
         else:
             env.pop("MOHAA_HEADLESS", None)
+        window_check = None
+        timed_out = False
         with console.open("wb") as stream:
+            start_ns = time.perf_counter_ns()
+            proc = subprocess.Popen(
+                cmd,
+                cwd=binary.parent,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+            )
+            monitor = NoWindowMonitor(proc, start_ns) if args.check_no_windows else None
+            if monitor is not None:
+                monitor.start()
             try:
-                result = subprocess.run(cmd, cwd=binary.parent, env=env, stdin=subprocess.DEVNULL, stdout=stream,
-                                        stderr=subprocess.STDOUT, timeout=args.timeout)
+                returncode = proc.wait(timeout=args.timeout)
             except subprocess.TimeoutExpired:
-                raise SystemExit(f"{stem} timed out. See {console}") from None
+                timed_out = True
+                proc.kill()
+                returncode = proc.wait()
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                if monitor is not None:
+                    window_check = monitor.finish()
+        if timed_out:
+            raise SystemExit(f"{stem} timed out. See {console}")
+        if window_check is not None and not window_check["ok"]:
+            raise SystemExit(f"{stem}: window check failed: {window_check['error']}. See {console}")
         logs = list(Path(home).rglob("frame-times.log"))
-        if result.returncode or len(logs) != 1 or b"Demo file was truncated." in console.read_bytes():
-            raise SystemExit(f"{stem}: incomplete timedemo (exit {result.returncode}). See {console}")
+        if returncode or len(logs) != 1 or b"Demo file was truncated." in console.read_bytes():
+            raise SystemExit(f"{stem}: incomplete timedemo (exit {returncode}). See {console}")
         log = output / f"{stem}.frames.log"
         shutil.copyfile(logs[0], log)
     frames, fps, durations = read_frames(log)
-    return {"variant": label, "run": serial, "frames": frames, "fps": fps, **metrics(durations)}, durations
+    record = {"variant": label, "run": serial, "frames": frames, "fps": fps, **metrics(durations)}
+    if window_check is not None:
+        record["window_check"] = window_check
+    return record, durations
 
 
 def main():
@@ -144,7 +313,26 @@ def main():
         action="store_false",
         help="run client with a visible window instead of headless mode",
     )
+    cli.add_argument(
+        "--check-no-windows",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="macOS: verify via CGWindowListCopyWindowInfo that child PID owns 0 visible windows (default: enabled in headless mode on macOS)",
+    )
     args = cli.parse_args()
+    if args.check_no_windows is True:
+        if not args.headless:
+            cli.error("--check-no-windows is incompatible with --visible")
+        if sys.platform != "darwin":
+            cli.error("--check-no-windows is only supported on macOS")
+        if Quartz is None and shutil.which("swift") is None:
+            cli.error("--check-no-windows requires PyObjC Quartz or swift")
+    elif args.check_no_windows is None:
+        args.check_no_windows = (
+            sys.platform == "darwin"
+            and bool(args.headless)
+            and (Quartz is not None or shutil.which("swift") is not None)
+        )
     if args.baseline is None:
         args.baseline = client(ROOT / "build-baseline")
     if args.rust is None:
@@ -171,7 +359,8 @@ def main():
             if n:
                 samples[label].extend(durations)
     summary = {label: metrics(times) for label, times in samples.items()}
-    report = {"demo": args.demo, "game": args.game, "headless": args.headless, "settings": args.set, "pairs": args.pairs,
+    report = {"demo": args.demo, "game": args.game, "headless": args.headless,
+              "check_no_windows": args.check_no_windows, "settings": args.set, "pairs": args.pairs,
               "clients": {label: str(binary) for label, binary in variants},
               "runs": records, "pooled_frame_times": summary}
     (output / "results.json").write_text(json.dumps(report, indent=2) + "\n")

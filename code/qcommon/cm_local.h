@@ -38,6 +38,7 @@ extern "C" {
 typedef struct {
 	cplane_t	*plane;
 	int			children[2];		// negative numbers are leafs
+	float		clearance[2];		// max opposite-child protrusion across non-axial split plane
 } cNode_t;
 
 typedef struct {
@@ -196,6 +197,7 @@ typedef struct {
 
 	int				floodvalid;
 	int				checkcount;					// incremented on each trace
+	qboolean		hasObfuscationBrushes;		// true if any brush has CONTENTS_DONOTENTER
 } clipMap_t;
 
 

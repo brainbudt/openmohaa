@@ -153,6 +153,10 @@ static RB_RustSkinResult RB_RustSkin(const skelSurfaceGame_t *surface, unsigned 
         morphs = frameMorphs.at(start);
     }
 
+    // Keep content-verified caching: tr.frame_skel_index tracks com_frameNumber
+    // (bumping every frame, which would defeat cross-frame cache hits on idle poses)
+    // and can still see in-frame pose mutations via RE_ForceUpdatePose / TIKI_SetEyeTargetPos
+    // or shared ENTITYNUM_NONE draws.
     return mohaa_skeletor_skin_cached(surface->pVerts, surface->vertexBytes, count,
                                   frameBones.at(boneStart), boneCount, remapCount ? remap : nullptr, remapCount,
                                   morphs, morphCount, scale, tess.xyz[baseVertex], tess.normal[baseVertex],

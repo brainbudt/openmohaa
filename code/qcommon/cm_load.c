@@ -344,6 +344,7 @@ void CMod_LoadBrushes( gamelump_t *l ) {
 	cm.numBrushes = count;
 
 	out = cm.brushes;
+	cm.hasObfuscationBrushes = qfalse;
 
 	for ( i=0 ; i<count ; i++, out++, in++ ) {
 		out->numsides = LittleLong(in->numSides);
@@ -358,6 +359,9 @@ void CMod_LoadBrushes( gamelump_t *l ) {
 			Com_Error( ERR_DROP, "CMod_LoadBrushes: bad shaderNum: %i", out->shaderNum );
 		}
 		out->contents = cm.shaders[out->shaderNum].contentFlags;
+		if ( out->contents & CONTENTS_DONOTENTER ) {
+			cm.hasObfuscationBrushes = qtrue;
+		}
 
 		CM_BoundBrush( out );
 	}
@@ -987,6 +991,152 @@ void CM_FreeLump( gamelump_t *lump )
 	}
 }
 
+typedef struct {
+	vec3_t	bounds[2];
+} cmBounds_t;
+
+static void CM_UnionBounds( cmBounds_t *out, const cmBounds_t *a, const cmBounds_t *b ) {
+	int i;
+	for ( i = 0; i < 3; i++ ) {
+		out->bounds[0][i] = a->bounds[0][i] < b->bounds[0][i] ? a->bounds[0][i] : b->bounds[0][i];
+		out->bounds[1][i] = a->bounds[1][i] > b->bounds[1][i] ? a->bounds[1][i] : b->bounds[1][i];
+	}
+}
+
+static float CM_Protrusion( const cmBounds_t *bounds, const cplane_t *plane, float sign ) {
+	double distance;
+	int i;
+
+	if ( bounds->bounds[0][0] > bounds->bounds[1][0] ) {
+		return 0.0f;
+	}
+	distance = -(double)( sign * plane->dist );
+	for ( i = 0; i < 3; i++ ) {
+		float n = sign * plane->normal[i];
+		if ( n != 0.0f ) {
+			distance += (double)n * (double)bounds->bounds[n > 0.0f ? 1 : 0][i];
+		}
+	}
+	if ( distance < 0.0 ) {
+		distance = 0.0;
+	}
+	return nextafterf( (float)distance, INFINITY );
+}
+
+static void CM_ComputeNodeClearances( void ) {
+	int i, k, root;
+	cmBounds_t *leafBounds;
+	cmBounds_t *envelopes;
+	byte *state;
+	int *pending;
+	int pendingCap, pendingTop;
+	int brushBudget;
+
+	if ( cm.numNodes <= 0 || cm.numLeafs <= 0 ) {
+		return;
+	}
+
+	for ( i = 0; i < cm.numNodes; i++ ) {
+		cm.nodes[i].clearance[0] = INFINITY;
+		cm.nodes[i].clearance[1] = INFINITY;
+	}
+
+	pendingCap = cm.numNodes * 2 + 16;
+	leafBounds = Hunk_AllocateTempMemory( (size_t)cm.numLeafs * sizeof( *leafBounds ) );
+	envelopes  = Hunk_AllocateTempMemory( (size_t)cm.numNodes * sizeof( *envelopes ) );
+	state      = Hunk_AllocateTempMemory( (size_t)cm.numNodes * sizeof( *state ) );
+	pending    = Hunk_AllocateTempMemory( (size_t)pendingCap * sizeof( *pending ) );
+
+	Com_Memset( state, 0, (size_t)cm.numNodes * sizeof( *state ) );
+	for ( i = 0; i < cm.numNodes; i++ ) {
+		envelopes[i].bounds[0][0] = envelopes[i].bounds[0][1] = envelopes[i].bounds[0][2] = INFINITY;
+		envelopes[i].bounds[1][0] = envelopes[i].bounds[1][1] = envelopes[i].bounds[1][2] = -INFINITY;
+	}
+
+	brushBudget = cm.numLeafBrushes > 0 ? cm.numLeafBrushes : 0;
+	if ( brushBudget < 1000000 ) {
+		brushBudget = 1000000;
+	}
+	for ( i = 0; i < cm.numLeafs; i++ ) {
+		const cLeaf_t *leaf = &cm.leafs[i];
+		qboolean hasPatch = qfalse;
+		cmBounds_t env;
+
+		for ( k = 0; k < leaf->numLeafSurfaces; k++ ) {
+			if ( cm.surfaces[cm.leafsurfaces[leaf->firstLeafSurface + k]] ) {
+				hasPatch = qtrue;
+				break;
+			}
+		}
+
+		if ( hasPatch || leaf->numLeafTerrains > 0 || leaf->numLeafBrushes > brushBudget ) {
+			env.bounds[0][0] = env.bounds[0][1] = env.bounds[0][2] = -INFINITY;
+			env.bounds[1][0] = env.bounds[1][1] = env.bounds[1][2] = INFINITY;
+		} else {
+			env.bounds[0][0] = env.bounds[0][1] = env.bounds[0][2] = INFINITY;
+			env.bounds[1][0] = env.bounds[1][1] = env.bounds[1][2] = -INFINITY;
+			brushBudget -= leaf->numLeafBrushes;
+			for ( k = 0; k < leaf->numLeafBrushes; k++ ) {
+				const cbrush_t *b = &cm.brushes[cm.leafbrushes[leaf->firstLeafBrush + k]];
+				int a;
+				for ( a = 0; a < 3; a++ ) {
+					if ( b->bounds[0][a] < env.bounds[0][a] ) env.bounds[0][a] = b->bounds[0][a];
+					if ( b->bounds[1][a] > env.bounds[1][a] ) env.bounds[1][a] = b->bounds[1][a];
+				}
+			}
+		}
+		leafBounds[i] = env;
+	}
+
+	for ( root = 0; root < cm.numNodes; root++ ) {
+		if ( state[root] != 0 ) {
+			continue;
+		}
+		pendingTop = 0;
+		pending[pendingTop++] = root;
+		while ( pendingTop > 0 ) {
+			int index = pending[--pendingTop];
+			if ( index < 0 ) {
+				int ni = ~index;
+				cNode_t *node = &cm.nodes[ni];
+				const cmBounds_t *front = node->children[0] < 0 ? &leafBounds[~node->children[0]] : &envelopes[node->children[0]];
+				const cmBounds_t *back  = node->children[1] < 0 ? &leafBounds[~node->children[1]] : &envelopes[node->children[1]];
+				if ( node->plane->type >= 3 ) {
+					node->clearance[0] = CM_Protrusion( back, node->plane, 1.0f );
+					node->clearance[1] = CM_Protrusion( front, node->plane, -1.0f );
+				}
+				CM_UnionBounds( &envelopes[ni], front, back );
+				state[ni] = 2;
+				continue;
+			}
+			if ( state[index] == 2 ) {
+				continue;
+			}
+			if ( state[index] == 1 ) {
+				root = cm.numNodes;
+				break;
+			}
+			state[index] = 1;
+			if ( pendingTop + 3 > pendingCap ) {
+				root = cm.numNodes;
+				break;
+			}
+			pending[pendingTop++] = ~index;
+			if ( cm.nodes[index].children[0] >= 0 ) {
+				pending[pendingTop++] = cm.nodes[index].children[0];
+			}
+			if ( cm.nodes[index].children[1] >= 0 ) {
+				pending[pendingTop++] = cm.nodes[index].children[1];
+			}
+		}
+	}
+
+	Hunk_FreeTempMemory( pending );
+	Hunk_FreeTempMemory( state );
+	Hunk_FreeTempMemory( envelopes );
+	Hunk_FreeTempMemory( leafBounds );
+}
+
 #define _R( id ) UI_LoadResource( "*" #id )
 
 /*
@@ -1212,6 +1362,7 @@ void CM_LoadMap( const char *name, qboolean clientload, int *checksum ) {
 		CM_CheckRange(leaf->firstLeafSurface, leaf->numLeafSurfaces, cm.numLeafSurfaces, "leaf surfaces");
 		CM_CheckRange(leaf->firstLeafTerrain, leaf->numLeafTerrains, cm.numLeafTerrains, "leaf terrain");
 	}
+	CM_ComputeNodeClearances();
 	_R( 47 );
 #ifdef USE_RUST_CORE
 	// Unsupported BSP variants retain the engine's original collision queries.

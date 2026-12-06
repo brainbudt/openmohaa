@@ -68,11 +68,45 @@ impl FenceMask {
 
 #[derive(Debug)]
 pub struct Node {
-    pub plane: usize,
+    pub normal: Vec3,
+    pub dist: f32,
     /// Negative children encode leaf indices as `-1 - index`.
     pub children: [i32; 2],
     // Clearance needed on each side to exclude every brush in the other child.
     clearance: [f32; 2],
+    pub plane_type: u8,
+    pub signbits: u8,
+}
+
+impl Node {
+    #[inline(always)]
+    pub(crate) fn plane(&self) -> Plane {
+        Plane {
+            normal: self.normal,
+            dist: self.dist,
+            plane_type: self.plane_type,
+            signbits: self.signbits,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn traversal_offset_with_outer(
+        &self,
+        outer: Vec3,
+        start: Vec3,
+        end: Vec3,
+    ) -> f32 {
+        let shape = dot(self.normal.map(f32::abs), outer).next_up();
+        let a = dot(self.normal, start) - self.dist;
+        let b = dot(self.normal, end) - self.dist;
+        if a.min(b) > shape + self.clearance[0] + 1.0
+            || -a.max(b) > shape + self.clearance[1] + 1.0
+        {
+            shape
+        } else {
+            shape.max(2048.0)
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -84,13 +118,93 @@ pub struct Leaf {
     terrain: Range<usize>,
 }
 
-#[derive(Debug)]
+const FENCE_TRANSPARENT_BIT: u32 = 1 << 31;
+const EQUATION_MASK: u32 = !FENCE_TRANSPARENT_BIT;
+
+#[derive(Debug, Clone, Copy)]
 pub struct BrushSide {
-    pub plane: usize,
-    pub shader: usize,
+    pub plane: u32,
+    pub shader: u32,
     pub surface_flags: i32,
-    pub equation: i32,
-    fence_transparent: bool,
+    equation_flags: u32,
+}
+
+const _: () = assert!(size_of::<BrushSide>() == 16);
+
+impl BrushSide {
+    #[inline(always)]
+    pub(crate) fn new(
+        plane: u32,
+        shader: u32,
+        surface_flags: i32,
+        equation: u32,
+        fence_transparent: bool,
+    ) -> Self {
+        debug_assert!(equation <= EQUATION_MASK);
+        let flag = if fence_transparent {
+            FENCE_TRANSPARENT_BIT
+        } else {
+            0
+        };
+        Self {
+            plane,
+            shader,
+            surface_flags,
+            equation_flags: (equation & EQUATION_MASK) | flag,
+        }
+    }
+
+    #[inline(always)]
+    pub fn equation(&self) -> i32 {
+        (self.equation_flags & EQUATION_MASK) as i32
+    }
+
+    #[inline(always)]
+    pub(crate) fn fence_transparent(&self) -> bool {
+        self.equation_flags & FENCE_TRANSPARENT_BIT != 0
+    }
+}
+
+const AXIAL_PREFIX_BIT: u32 = 1 << 31;
+const SIDE_COUNT_MASK: u32 = !AXIAL_PREFIX_BIT;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BrushMeta {
+    pub contents: i32,
+    pub side_start: u32,
+    side_count_flags: u32,
+}
+
+const _: () = assert!(size_of::<BrushMeta>() == 12);
+
+impl BrushMeta {
+    #[inline(always)]
+    pub(crate) fn new(
+        contents: i32,
+        side_start: u32,
+        side_count: u32,
+        axial_prefix: bool,
+    ) -> Self {
+        debug_assert!(side_count <= SIDE_COUNT_MASK);
+        let flag = if axial_prefix { AXIAL_PREFIX_BIT } else { 0 };
+        Self {
+            contents,
+            side_start,
+            side_count_flags: (side_count & SIDE_COUNT_MASK) | flag,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn side_range(self) -> Range<usize> {
+        let start = self.side_start as usize;
+        let count = (self.side_count_flags & SIDE_COUNT_MASK) as usize;
+        start..start + count
+    }
+
+    #[inline(always)]
+    pub(crate) fn axial_prefix(self) -> bool {
+        self.side_count_flags & AXIAL_PREFIX_BIT != 0
+    }
 }
 
 #[derive(Debug)]
@@ -98,7 +212,6 @@ pub struct Brush {
     pub sides: Range<usize>,
     pub shader: usize,
     pub contents: i32,
-    axial_prefix: bool,
 }
 
 #[derive(Debug)]
@@ -115,6 +228,12 @@ struct BrushBounds {
     max: [Vec<f32>; 3],
 }
 
+struct LeafBrushTable {
+    ids: Vec<u32>,
+    contents: Vec<i32>,
+    bounds: BrushBounds,
+}
+
 struct Visibility {
     data: Vec<u8>,
     clusters: usize,
@@ -129,11 +248,14 @@ pub struct CollisionMap {
     nodes: Vec<Node>,
     leaves: Vec<Leaf>,
     leaf_brushes: Vec<usize>,
+    leaf_brush_table: LeafBrushTable,
     patches: Vec<Option<(usize, patch::PatchCollide)>>,
     leaf_surfaces: Vec<usize>,
     terrain: Vec<terrain::Terrain>,
     leaf_terrain: Vec<usize>,
     brushes: Vec<Brush>,
+    brush_meta: Vec<BrushMeta>,
+    brush_contents: Vec<i32>,
     brush_sides: Vec<BrushSide>,
     equations: Vec<[[f32; 4]; 2]>,
     bounds: BrushBounds,
@@ -270,16 +392,9 @@ impl CollisionMap {
         start: Vec3,
         end: Vec3,
     ) -> f32 {
-        let node = &self.nodes[node];
-        let plane = self.planes[node.plane];
-        let shape = plane_offset(plane.normal, extents, capsule);
-        let a = dot(plane.normal, start) - plane.dist;
-        let b = dot(plane.normal, end) - plane.dist;
-        if a.min(b) > shape + node.clearance[0] + 1.0 || -a.max(b) > shape + node.clearance[1] + 1.0
-        {
-            shape
-        } else {
-            shape.max(2048.0)
-        }
+        let outer = capsule.map_or(extents, |(radius, axis)| {
+            std::array::from_fn(|i| extents[i].max(radius + axis[i].abs()))
+        });
+        self.nodes[node].traversal_offset_with_outer(outer, start, end)
     }
 }

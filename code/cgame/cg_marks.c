@@ -275,6 +275,11 @@ qboolean CG_UpdateMarkPosition(markObj_t *pMark)
         return qfalse;
     }
 
+    if (pMark->cachedBModelPosValid && VectorCompare(pMark->cachedBModelOrigin, cg_vEntOrigin)
+        && VectorCompare(pMark->cachedBModelAngles, cg_vEntAngles)) {
+        return qtrue;
+    }
+
     VectorCopy(pMark->markPolys->verts[0].xyz, v);
 
     if (cg_bEntAnglesSet) {
@@ -287,6 +292,9 @@ qboolean CG_UpdateMarkPosition(markObj_t *pMark)
     }
 
     pMark->leafnum = cgi.CM_PointLeafnum(pt);
+    VectorCopy(cg_vEntOrigin, pMark->cachedBModelOrigin);
+    VectorCopy(cg_vEntAngles, pMark->cachedBModelAngles);
+    pMark->cachedBModelPosValid = qtrue;
 
     return qtrue;
 }

@@ -25,13 +25,13 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "q_shared.h"
 #include "qcommon.h"
 #include "skeletor.h"
-
-#ifdef USE_RUST_CORE
-#include "mohaa_rust_skeletor.h"
-static_assert(offsetof(skanGameFrame, nFrameNum) == 0 && offsetof(skanGameFrame, nPrevFrameIndex) == 2 &&
-              offsetof(skanGameFrame, pChannelData) == 4 && sizeof(skanGameFrame) == 8);
-#endif
 #include "../corepp/tiki.h"
+
+static_assert(
+    offsetof(skanGameFrame, nFrameNum) == 0 && offsetof(skanGameFrame, nPrevFrameIndex) == 2
+        && offsetof(skanGameFrame, pChannelData) == 4 && sizeof(skanGameFrame) == 8,
+    "Unexpected skanGameFrame layout"
+);
 
 #define EPSILON 0.000000000001f
 
@@ -614,6 +614,24 @@ void BoneGetFrames(
     }
 }
 
+static inline void CopySkelMat4ToBoneCache(const SkelMat4& src, skelBoneCache_t& dst)
+{
+    VectorCopy(src[3], dst.offset);
+    dst.offset[3]    = 0.0f;
+    dst.matrix[0][0] = src[0][0];
+    dst.matrix[0][1] = src[0][1];
+    dst.matrix[0][2] = src[0][2];
+    dst.matrix[0][3] = 0.0f;
+    dst.matrix[1][0] = src[1][0];
+    dst.matrix[1][1] = src[1][1];
+    dst.matrix[1][2] = src[1][2];
+    dst.matrix[1][3] = 0.0f;
+    dst.matrix[2][0] = src[2][0];
+    dst.matrix[2][1] = src[2][1];
+    dst.matrix[2][2] = src[2][2];
+    dst.matrix[2][3] = 0.0f;
+}
+
 void SkeletorGetAnimFrame2(
     skelHeaderGame_t         *skelmodel,
     skelChannelList_c        *boneList,
@@ -624,15 +642,21 @@ void SkeletorGetAnimFrame2(
     vec3_t                   *maxes
 )
 {
-    int              numBones;
-    skelBone_Base  **bone;
-    int              i;
-    skelAnimFrame_t *newFrame;
+    int             numBones;
+    skelBone_Base  *boneStack[MAX_GLOBAL_FROM_LOCAL];
+    skelBone_Base **bone;
+    int             i;
 
     numBones = skelmodel->numBones;
 
-    bone = (skelBone_Base **)Skel_Alloc(sizeof(skelBone_Base *) * numBones);
-    memset(bone, 0, sizeof(skelBone_Base *) * numBones);
+    if (numBones > MAX_GLOBAL_FROM_LOCAL) {
+        bone = (skelBone_Base **)Skel_Alloc(sizeof(skelBone_Base *) * numBones);
+    } else {
+        bone = boneStack;
+    }
+    if (numBones > 0) {
+        memset(bone, 0, sizeof(skelBone_Base *) * numBones);
+    }
 
     SkeletorLoadBonesFromBuffer(boneList, skelmodel, bone);
 
@@ -641,57 +665,32 @@ void SkeletorGetAnimFrame2(
         bone[i]->m_isDirty    = true;
     }
 
-    newFrame            = (skelAnimFrame_t *)Skel_Alloc(sizeof(skelAnimFrame_t) + sizeof(SkelMat4) * numBones);
-    newFrame->radius    = 0;
-    newFrame->bounds[0] = SkelVec3();
-    newFrame->bounds[1] = SkelVec3();
-
     for (i = 0; i < numBones; i++) {
-        //skelBone_Base *Parent = bone[ i ]->Parent();
-        //bone[ i ]->SetParent( &skeletor_c::m_worldBone );
-        newFrame->bones[i] = bone[i]->GetTransform(frameList);
-        //bone[ i ]->SetParent( Parent );
-    }
-
-    for (i = 0; i < numBones; i++) {
-        VectorCopy(newFrame->bones[i][3], bones[i].offset);
-        bones[i].offset[3] = 0.0f;
-        bones[i].matrix[0][0] = newFrame->bones[i][0][0];
-        bones[i].matrix[0][1] = newFrame->bones[i][0][1];
-        bones[i].matrix[0][2] = newFrame->bones[i][0][2];
-        bones[i].matrix[0][3] = 0;
-        bones[i].matrix[1][0] = newFrame->bones[i][1][0];
-        bones[i].matrix[1][1] = newFrame->bones[i][1][1];
-        bones[i].matrix[1][2] = newFrame->bones[i][1][2];
-        bones[i].matrix[1][3] = 0;
-        bones[i].matrix[2][0] = newFrame->bones[i][2][0];
-        bones[i].matrix[2][1] = newFrame->bones[i][2][1];
-        bones[i].matrix[2][2] = newFrame->bones[i][2][2];
-        bones[i].matrix[2][3] = 0;
+        CopySkelMat4ToBoneCache(bone[i]->GetTransform(frameList), bones[i]);
     }
 
     for (i = 0; i < numBones; i++) {
         delete bone[i];
     }
 
-    Skel_Free(bone);
+    if (bone != boneStack) {
+        Skel_Free(bone);
+    }
 
     if (radius) {
-        *radius = newFrame->radius;
+        *radius = 0.0f;
     }
 
     if (mins || maxes) {
         for (i = 0; i < 3; i++) {
             if (mins) {
-                (*mins)[i] = newFrame->bounds[0][i];
+                (*mins)[i] = 0.0f;
             }
             if (maxes) {
-                (*maxes)[i] = newFrame->bounds[1][i];
+                (*maxes)[i] = 0.0f;
             }
         }
     }
-
-    Skel_Free(newFrame);
 }
 
 void SkeletorGetAnimFrame(
@@ -706,33 +705,61 @@ void SkeletorGetAnimFrame(
 )
 {
     int                      numBones;
+    skelBone_Base           *boneStack[MAX_GLOBAL_FROM_LOCAL];
     skelBone_Base          **bone;
     int                      i;
     skelAnimStoreFrameList_c frameList;
-    skelAnimFrame_t         *newFrame;
 
-    frameList.actionWeight = animData ? 1.0 : 0;
-
-    if (animData) {
-        if (!animData->bHasDelta) {
-            frameList.numMovementFrames = 0;
-            frameList.numActionFrames   = 1;
-
-            frameList.m_blendInfo[MAX_SKEL_BLEND_MOVEMENT_FRAMES].weight         = 1.0;
-            frameList.m_blendInfo[MAX_SKEL_BLEND_MOVEMENT_FRAMES].pAnimationData = animData;
-            frameList.m_blendInfo[MAX_SKEL_BLEND_MOVEMENT_FRAMES].frame          = frame;
-        } else {
-            frameList.numMovementFrames             = 1;
-            frameList.numActionFrames               = 0;
-            frameList.m_blendInfo[0].weight         = 1.0;
-            frameList.m_blendInfo[0].pAnimationData = animData;
-            frameList.m_blendInfo[0].frame          = frame;
-        }
-    }
     numBones = skelmodel->numBones;
 
-    bone = (skelBone_Base **)Skel_Alloc(sizeof(skelBone_Base *) * numBones);
-    memset(bone, 0, sizeof(skelBone_Base *) * numBones);
+    if (!animData) {
+        const SkelMat4 identity;
+        for (i = 0; i < numBones; i++) {
+            CopySkelMat4ToBoneCache(identity, bones[i]);
+        }
+
+        if (radius) {
+            *radius = 0.0f;
+        }
+
+        if (mins || maxes) {
+            for (i = 0; i < 3; i++) {
+                if (mins) {
+                    (*mins)[i] = 0.0f;
+                }
+                if (maxes) {
+                    (*maxes)[i] = 0.0f;
+                }
+            }
+        }
+        return;
+    }
+
+    frameList.actionWeight = 1.0f;
+
+    if (!animData->bHasDelta) {
+        frameList.numMovementFrames = 0;
+        frameList.numActionFrames   = 1;
+
+        frameList.m_blendInfo[MAX_SKEL_BLEND_MOVEMENT_FRAMES].weight         = 1.0f;
+        frameList.m_blendInfo[MAX_SKEL_BLEND_MOVEMENT_FRAMES].pAnimationData = animData;
+        frameList.m_blendInfo[MAX_SKEL_BLEND_MOVEMENT_FRAMES].frame          = frame;
+    } else {
+        frameList.numMovementFrames             = 1;
+        frameList.numActionFrames               = 0;
+        frameList.m_blendInfo[0].weight         = 1.0f;
+        frameList.m_blendInfo[0].pAnimationData = animData;
+        frameList.m_blendInfo[0].frame          = frame;
+    }
+
+    if (numBones > MAX_GLOBAL_FROM_LOCAL) {
+        bone = (skelBone_Base **)Skel_Alloc(sizeof(skelBone_Base *) * numBones);
+    } else {
+        bone = boneStack;
+    }
+    if (numBones > 0) {
+        memset(bone, 0, sizeof(skelBone_Base *) * numBones);
+    }
 
     SkeletorLoadBonesFromBuffer(boneList, skelmodel, bone);
 
@@ -741,75 +768,32 @@ void SkeletorGetAnimFrame(
         bone[i]->m_isDirty    = true;
     }
 
-    newFrame = (skelAnimFrame_t *)Skel_Alloc(sizeof(skelAnimFrame_t) + sizeof(SkelMat4) * numBones);
-
-    if (animData) {
-        if (animData->m_frame) {
-            newFrame->radius = animData->m_frame->radius;
-        } else {
-            newFrame->radius = 0;
-        }
-
-        newFrame->bounds[0] = animData->bounds[0];
-        newFrame->bounds[1] = animData->bounds[1];
-    } else {
-        newFrame->radius    = 0;
-        newFrame->bounds[0] = SkelVec3();
-        newFrame->bounds[1] = SkelVec3();
-    }
-
-    if (animData) {
-        for (i = 0; i < numBones; i++) {
-            //skelBone_Base *Parent = bone[ i ]->Parent();
-            //bone[ i ]->SetParent( &skeletor_c::m_worldBone );
-            newFrame->bones[i] = bone[i]->GetTransform(&frameList);
-            //bone[ i ]->SetParent( Parent );
-        }
-    } else {
-        for (i = 0; i < numBones; i++) {
-            newFrame->bones[i] = SkelMat4();
-        }
-    }
-
     for (i = 0; i < numBones; i++) {
-        VectorCopy(newFrame->bones[i][3], bones[i].offset);
-        bones[i].offset[3] = 0.0f;
-        bones[i].matrix[0][0] = newFrame->bones[i][0][0];
-        bones[i].matrix[0][1] = newFrame->bones[i][0][1];
-        bones[i].matrix[0][2] = newFrame->bones[i][0][2];
-        bones[i].matrix[0][3] = 0;
-        bones[i].matrix[1][0] = newFrame->bones[i][1][0];
-        bones[i].matrix[1][1] = newFrame->bones[i][1][1];
-        bones[i].matrix[1][2] = newFrame->bones[i][1][2];
-        bones[i].matrix[1][3] = 0;
-        bones[i].matrix[2][0] = newFrame->bones[i][2][0];
-        bones[i].matrix[2][1] = newFrame->bones[i][2][1];
-        bones[i].matrix[2][2] = newFrame->bones[i][2][2];
-        bones[i].matrix[2][3] = 0;
+        CopySkelMat4ToBoneCache(bone[i]->GetTransform(&frameList), bones[i]);
     }
 
     for (i = 0; i < numBones; i++) {
         delete bone[i];
     }
 
-    Skel_Free(bone);
+    if (bone != boneStack) {
+        Skel_Free(bone);
+    }
 
     if (radius) {
-        *radius = newFrame->radius;
+        *radius = animData->m_frame ? animData->m_frame->radius : 0.0f;
     }
 
     if (mins || maxes) {
         for (i = 0; i < 3; i++) {
             if (mins) {
-                (*mins)[i] = newFrame->bounds[0][i];
+                (*mins)[i] = animData->bounds[0][i];
             }
             if (maxes) {
-                (*maxes)[i] = newFrame->bounds[1][i];
+                (*maxes)[i] = animData->bounds[1][i];
             }
         }
     }
-
-    Skel_Free(newFrame);
 }
 
 void TIKI_GetSkelAnimFrameInternal2(
@@ -821,19 +805,22 @@ void TIKI_GetSkelAnimFrameInternal2(
     vec3_t                   *maxes
 )
 {
-    //int boneNum;
-    int              numBones;
-    skelBone_Base  **bone;
-    int              i;
-    skelAnimFrame_t *newFrame;
-    //int realAnimIndex;
-    //skanBlendInfo *frame;
+    int               numBones;
+    skelBone_Base    *boneStack[MAX_GLOBAL_FROM_LOCAL];
+    skelBone_Base   **bone;
+    int               i;
     skelHeaderGame_t *skelmodel;
 
     numBones = tiki->m_boneList.NumChannels();
 
-    bone = (skelBone_Base **)Skel_Alloc(sizeof(skelBone_Base *) * numBones);
-    memset(bone, 0, sizeof(skelBone_Base *) * numBones);
+    if (numBones > MAX_GLOBAL_FROM_LOCAL) {
+        bone = (skelBone_Base **)Skel_Alloc(sizeof(skelBone_Base *) * numBones);
+    } else {
+        bone = boneStack;
+    }
+    if (numBones > 0) {
+        memset(bone, 0, sizeof(skelBone_Base *) * numBones);
+    }
 
     for (i = 0; i < tiki->numMeshes; i++) {
         skelmodel = TIKI_GetSkel(tiki->mesh[i]);
@@ -845,70 +832,28 @@ void TIKI_GetSkelAnimFrameInternal2(
         bone[i]->m_isDirty    = true;
     }
 
-    newFrame = (skelAnimFrame_t *)Skel_Alloc(sizeof(skelAnimFrame_t) + sizeof(SkelMat4) * numBones);
-
-    /*
-	if (animData)
-	{
-		if (animData->m_frame)
-		{
-			newFrame->radius = animData->m_frame->radius;
-		}
-		else
-		{
-			newFrame->radius = 0;
-		}
-
-		newFrame->bounds[0] = animData->bounds[0];
-		newFrame->bounds[1] = animData->bounds[1];
-	}
-	else
-	*/
-    {
-        newFrame->radius    = 0;
-        newFrame->bounds[0] = SkelVec3();
-        newFrame->bounds[1] = SkelVec3();
-    }
-
     for (i = 0; i < numBones; i++) {
-        newFrame->bones[i] = bone[i]->GetTransform(frameList);
+        CopySkelMat4ToBoneCache(bone[i]->GetTransform(frameList), bones[i]);
     }
 
     for (i = 0; i < numBones; i++) {
         delete bone[i];
     }
 
-    Skel_Free(bone);
-
-    for (i = 0; i < numBones; i++) {
-        VectorCopy(newFrame->bones[i][3], bones[i].offset);
-        bones[i].offset[3] = 0.0f;
-        bones[i].matrix[0][0] = newFrame->bones[i][0][0];
-        bones[i].matrix[0][1] = newFrame->bones[i][0][1];
-        bones[i].matrix[0][2] = newFrame->bones[i][0][2];
-        bones[i].matrix[0][3] = 0;
-        bones[i].matrix[1][0] = newFrame->bones[i][1][0];
-        bones[i].matrix[1][1] = newFrame->bones[i][1][1];
-        bones[i].matrix[1][2] = newFrame->bones[i][1][2];
-        bones[i].matrix[1][3] = 0;
-        bones[i].matrix[2][0] = newFrame->bones[i][2][0];
-        bones[i].matrix[2][1] = newFrame->bones[i][2][1];
-        bones[i].matrix[2][2] = newFrame->bones[i][2][2];
-        bones[i].matrix[2][3] = 0;
+    if (bone != boneStack) {
+        Skel_Free(bone);
     }
 
     if (radius) {
-        *radius = newFrame->radius;
+        *radius = 0.0f;
     }
 
     if (mins && maxes) {
         for (i = 0; i < 3; i++) {
-            (*mins)[i]  = newFrame->bounds[0][i];
-            (*maxes)[i] = newFrame->bounds[1][i];
+            (*mins)[i]  = 0.0f;
+            (*maxes)[i] = 0.0f;
         }
     }
-
-    Skel_Free(newFrame);
 }
 
 void TIKI_GetSkelAnimFrameInternal(
@@ -921,35 +866,38 @@ void TIKI_GetSkelAnimFrameInternal(
     vec3_t                   *maxes
 )
 {
-    //int boneNum;
     int                      numBones;
+    skelBone_Base           *boneStack[MAX_GLOBAL_FROM_LOCAL];
     skelBone_Base          **bone;
     int                      i;
     skelAnimStoreFrameList_c frameList;
-    skelAnimFrame_t         *newFrame;
-    //int realAnimIndex;
-    //skanBlendInfo *frame;
-    skelHeaderGame_t *skelmodel;
+    skelHeaderGame_t        *skelmodel;
 
-    frameList.actionWeight = animData ? 1.0 : 0;
+    frameList.actionWeight = animData ? 1.0f : 0.0f;
     if (!animData || !animData->bHasDelta) {
         frameList.numMovementFrames = 0;
         frameList.numActionFrames   = 1;
 
-        frameList.m_blendInfo[MAX_SKEL_BLEND_MOVEMENT_FRAMES].weight         = 1.0;
+        frameList.m_blendInfo[MAX_SKEL_BLEND_MOVEMENT_FRAMES].weight         = 1.0f;
         frameList.m_blendInfo[MAX_SKEL_BLEND_MOVEMENT_FRAMES].pAnimationData = animData;
         frameList.m_blendInfo[MAX_SKEL_BLEND_MOVEMENT_FRAMES].frame          = frame;
     } else {
         frameList.numMovementFrames             = 1;
         frameList.numActionFrames               = 0;
-        frameList.m_blendInfo[0].weight         = 1.0;
+        frameList.m_blendInfo[0].weight         = 1.0f;
         frameList.m_blendInfo[0].pAnimationData = animData;
         frameList.m_blendInfo[0].frame          = frame;
     }
     numBones = tiki->m_boneList.NumChannels();
 
-    bone = (skelBone_Base **)Skel_Alloc(sizeof(skelBone_Base *) * numBones);
-    memset(bone, 0, sizeof(skelBone_Base *) * numBones);
+    if (numBones > MAX_GLOBAL_FROM_LOCAL) {
+        bone = (skelBone_Base **)Skel_Alloc(sizeof(skelBone_Base *) * numBones);
+    } else {
+        bone = boneStack;
+    }
+    if (numBones > 0) {
+        memset(bone, 0, sizeof(skelBone_Base *) * numBones);
+    }
 
     for (i = 0; i < tiki->numMeshes; i++) {
         skelmodel = TIKI_GetSkel(tiki->mesh[i]);
@@ -961,62 +909,41 @@ void TIKI_GetSkelAnimFrameInternal(
         bone[i]->m_isDirty    = true;
     }
 
-    newFrame = (skelAnimFrame_t *)Skel_Alloc(sizeof(skelAnimFrame_t) + sizeof(SkelMat4) * numBones);
-
-    if (animData) {
-        if (animData->m_frame) {
-            newFrame->radius = animData->m_frame->radius;
-        } else {
-            newFrame->radius = 0;
-        }
-
-        newFrame->bounds[0] = animData->bounds[0];
-        newFrame->bounds[1] = animData->bounds[1];
-    } else {
-        newFrame->radius    = 0;
-        newFrame->bounds[0] = SkelVec3();
-        newFrame->bounds[1] = SkelVec3();
-    }
-
     for (i = 0; i < numBones; i++) {
-        newFrame->bones[i] = bone[i]->GetTransform(&frameList);
+        CopySkelMat4ToBoneCache(bone[i]->GetTransform(&frameList), bones[i]);
     }
 
     for (i = 0; i < numBones; i++) {
         delete bone[i];
     }
 
-    Skel_Free(bone);
-
-    for (i = 0; i < numBones; i++) {
-        VectorCopy(newFrame->bones[i][3], bones[i].offset);
-        bones[i].offset[3] = 0.0f;
-        bones[i].matrix[0][0] = newFrame->bones[i][0][0];
-        bones[i].matrix[0][1] = newFrame->bones[i][0][1];
-        bones[i].matrix[0][2] = newFrame->bones[i][0][2];
-        bones[i].matrix[0][3] = 0;
-        bones[i].matrix[1][0] = newFrame->bones[i][1][0];
-        bones[i].matrix[1][1] = newFrame->bones[i][1][1];
-        bones[i].matrix[1][2] = newFrame->bones[i][1][2];
-        bones[i].matrix[1][3] = 0;
-        bones[i].matrix[2][0] = newFrame->bones[i][2][0];
-        bones[i].matrix[2][1] = newFrame->bones[i][2][1];
-        bones[i].matrix[2][2] = newFrame->bones[i][2][2];
-        bones[i].matrix[2][3] = 0;
+    if (bone != boneStack) {
+        Skel_Free(bone);
     }
 
-    if (radius) {
-        *radius = newFrame->radius;
-    }
+    if (animData) {
+        if (radius) {
+            *radius = animData->m_frame ? animData->m_frame->radius : 0.0f;
+        }
 
-    if (mins && maxes) {
-        for (i = 0; i < 3; i++) {
-            (*mins)[i]  = newFrame->bounds[0][i];
-            (*maxes)[i] = newFrame->bounds[1][i];
+        if (mins && maxes) {
+            for (i = 0; i < 3; i++) {
+                (*mins)[i]  = animData->bounds[0][i];
+                (*maxes)[i] = animData->bounds[1][i];
+            }
+        }
+    } else {
+        if (radius) {
+            *radius = 0.0f;
+        }
+
+        if (mins && maxes) {
+            for (i = 0; i < 3; i++) {
+                (*mins)[i]  = 0.0f;
+                (*maxes)[i] = 0.0f;
+            }
         }
     }
-
-    Skel_Free(newFrame);
 }
 
 void TIKI_GetSkelAnimFrame2(
@@ -1088,34 +1015,58 @@ int skeletor_c::GetMorphWeightFrame(int index, float time, int *data)
     return GetMorphWeightFrame(data);
 }
 
+static inline float DecodeFrameValueInline(const skanChannelHdr *channelFrames, int desiredFrameNum)
+{
+    if (!channelFrames || !channelFrames->ary_frames || channelFrames->nFramesInChannel <= 0) {
+        return 0.0f;
+    }
+
+    const int        nFrames   = channelFrames->nFramesInChannel;
+    constexpr size_t frameSize = sizeof(skanGameFrame) - sizeof(skanGameFrame::pChannelData) + sizeof(float);
+    const byte      *base      = reinterpret_cast<const byte *>(channelFrames->ary_frames);
+
+    int i;
+    if (nFrames <= 8) {
+        const byte *ptr = base;
+        for (i = 0; i < nFrames; i++, ptr += frameSize) {
+            if (static_cast<int>(reinterpret_cast<const skanGameFrame *>(ptr)->nFrameNum) >= desiredFrameNum) {
+                break;
+            }
+        }
+    } else {
+        int lo = 0;
+        int hi = nFrames;
+        while (lo < hi) {
+            const int            mid = lo + ((hi - lo) >> 1);
+            const skanGameFrame *f =
+                reinterpret_cast<const skanGameFrame *>(base + static_cast<size_t>(mid) * frameSize);
+            const bool lt = static_cast<int>(f->nFrameNum) < desiredFrameNum;
+            lo            = lt ? (mid + 1) : lo;
+            hi            = lt ? hi : mid;
+        }
+        i = lo;
+    }
+
+    const skanGameFrame *found;
+    if (i == nFrames) {
+        found = reinterpret_cast<const skanGameFrame *>(base + static_cast<size_t>(nFrames - 1) * frameSize);
+    } else {
+        found = reinterpret_cast<const skanGameFrame *>(base + static_cast<size_t>(i) * frameSize);
+        if (static_cast<int>(found->nFrameNum) > desiredFrameNum) {
+            const int prev = static_cast<int>(found->nPrevFrameIndex);
+            if (prev < 0 || prev >= nFrames) {
+                return 0.0f;
+            }
+            found = reinterpret_cast<const skanGameFrame *>(base + static_cast<size_t>(prev) * frameSize);
+        }
+    }
+
+    return found->pChannelData[0];
+}
+
 float DecodeFrameValue(skanChannelHdr *channelFrames, int desiredFrameNum)
 {
-#ifdef USE_RUST_CORE
-    float *sample = mohaa_skeletor_decode_frame(channelFrames->ary_frames, channelFrames->nFramesInChannel, 1, desiredFrameNum);
-    return sample ? sample[0] : 0.0f;
-#else
-    skanGameFrame *foundFrame;
-    size_t         frameSize;
-    int            i;
-
-    frameSize = (sizeof(skanGameFrame) - sizeof(skanGameFrame::pChannelData) + sizeof(float));
-
-    foundFrame = channelFrames->ary_frames;
-
-    for (i = 0; i < channelFrames->nFramesInChannel; i++) {
-        if (foundFrame->nFrameNum >= desiredFrameNum) {
-            break;
-        }
-
-        foundFrame = (skanGameFrame *)((byte *)foundFrame + frameSize);
-    }
-
-    if (foundFrame->nFrameNum > desiredFrameNum) {
-        foundFrame = (skanGameFrame *)((byte *)channelFrames->ary_frames + foundFrame->nPrevFrameIndex * frameSize);
-    }
-
-    return foundFrame->pChannelData[0];
-#endif
+    return DecodeFrameValueInline(channelFrames, desiredFrameNum);
 }
 
 int skeletor_c::GetMorphWeightFrame(int *data)
@@ -1140,14 +1091,14 @@ int skeletor_c::GetMorphWeightFrame(int *data)
         const skanBlendInfo& blendInfo = m_frameList.m_blendInfo[blendNum];
         weight                         = blendInfo.weight;
 
-        if (weight > 0.001) {
+        if (weight >= 0.001f) {
             for (modelChannelNum = 0; modelChannelNum < numTargets; modelChannelNum++) {
                 animChannelNum = m_morphChannels[modelChannelNum];
                 animChannelNum = blendInfo.pAnimationData->channelList.LocalChannel(animChannelNum);
 
                 if (animChannelNum >= 0) {
                     channelData =
-                        DecodeFrameValue(&blendInfo.pAnimationData->ary_channels[animChannelNum], blendInfo.frame);
+                        DecodeFrameValueInline(&blendInfo.pAnimationData->ary_channels[animChannelNum], blendInfo.frame);
                     data[modelChannelNum] += (int)(channelData * weight);
                 }
             }
@@ -1158,14 +1109,14 @@ int skeletor_c::GetMorphWeightFrame(int *data)
         const skanBlendInfo& blendInfo = m_frameList.m_blendInfo[blendNum + MAX_SKEL_BLEND_MOVEMENT_FRAMES];
         weight                         = blendInfo.weight;
 
-        if (weight > 0.001) {
+        if (weight >= 0.001f) {
             for (modelChannelNum = 0; modelChannelNum < numTargets; modelChannelNum++) {
                 animChannelNum = m_morphChannels[modelChannelNum];
                 animChannelNum = blendInfo.pAnimationData->channelList.LocalChannel(animChannelNum);
 
                 if (animChannelNum >= 0) {
                     channelData =
-                        DecodeFrameValue(&blendInfo.pAnimationData->ary_channels[animChannelNum], blendInfo.frame);
+                        DecodeFrameValueInline(&blendInfo.pAnimationData->ary_channels[animChannelNum], blendInfo.frame);
                     data[modelChannelNum] += (int)(channelData * weight);
                 }
             }

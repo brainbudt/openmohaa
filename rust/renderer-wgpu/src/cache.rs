@@ -14,7 +14,7 @@ use crate::{
     lighting::{Directional, MapLights, Point},
     mipgen::CpuMipChain,
     sky::{Cull as SkyCull, SkyParms, SkyShader, SurfaceKind},
-    world::{Bounds, Face, Leaf, LightGrid, MAP_BYTES, Matrix, Node, V3, Vertex, World},
+    world::{Bounds, Face, Leaf, LightGrid, Matrix, Node, V3, Vertex, World},
 };
 use bytemuck::{Pod, Zeroable};
 use memmap2::Mmap;
@@ -41,10 +41,10 @@ pub const SHADER_DB_MAGIC: [u8; 8] = *b"MHSHDB01";
 pub const SHADER_DB_VERSION: u32 = 1;
 
 pub const MCACHE_MAGIC: [u8; 8] = *b"MHMCACHE";
-pub const MCACHE_VERSION: u32 = 1;
+pub const MCACHE_VERSION: u32 = 2;
 
 pub const TCACHE_MAGIC: [u8; 8] = *b"MHTCACHE";
-pub const TCACHE_VERSION: u32 = 1;
+pub const TCACHE_VERSION: u32 = 2;
 
 const ARCH_FLAGS: u32 = (size_of::<usize>() as u32)
     | ((cfg!(target_endian = "little") as u32) << 8)
@@ -1683,7 +1683,6 @@ pub struct CachedTextureMeta {
     pub tex_h: u32,
     pub mip_count: u32,
     pub has_transparency: bool,
-    pub average_rgb: [f32; 3],
     pub mip_offsets: Vec<u32>,
     pub bulk_offset: u64,
     pub bulk_len: u64,
@@ -1779,9 +1778,7 @@ pub struct WorldCacheBuild {
     pub lm_rgba_pages: Vec<u8>,
     pub kinds: Vec<SurfaceKind>,
     pub portals: Vec<bool>,
-    pub rt_materials: Vec<[[f32; 4]; 2]>,
     pub skies: Vec<CachedSky>,
-    pub probe_face_keys: [Option<String>; 6],
     pub static_meshes: Vec<CachedStaticMeshInput>,
     pub static_props: Vec<CachedStaticPropPlacement>,
     pub deformed_props: Vec<CachedDeformedPropInput>,
@@ -1914,7 +1911,6 @@ pub fn serialize_mcache(build: &WorldCacheBuild) -> Option<Vec<u8>> {
             tex_h: t.chain.height,
             mip_count: t.chain.mip_count,
             has_transparency: t.chain.has_transparency,
-            average_rgb: t.chain.average_rgb,
             mip_offsets: t.chain.mip_offsets.clone(),
             bulk_offset: bo,
             bulk_len: bl,
@@ -2034,7 +2030,7 @@ pub fn serialize_mcache(build: &WorldCacheBuild) -> Option<Vec<u8>> {
         None => out.write_u8(0),
     }
 
-    // kinds, portals, rt_materials
+    // kinds, portals
     out.write_u32(build.kinds.len() as u32);
     for &k in &build.kinds {
         out.write_u8(match k {
@@ -2047,16 +2043,8 @@ pub fn serialize_mcache(build: &WorldCacheBuild) -> Option<Vec<u8>> {
     for &p in &build.portals {
         out.write_bool(p);
     }
-    out.write_u32(build.rt_materials.len() as u32);
-    for pair in &build.rt_materials {
-        for arr in pair {
-            for v in arr {
-                out.write_f32(*v);
-            }
-        }
-    }
 
-    // skies & probe_face_keys
+    // skies
     out.write_u32(build.skies.len() as u32);
     for sky in &build.skies {
         out.write_u32(sky.bsp_shader_idx);
@@ -2071,9 +2059,6 @@ pub fn serialize_mcache(build: &WorldCacheBuild) -> Option<Vec<u8>> {
             }
             None => out.write_u8(0),
         }
-    }
-    for pk in &build.probe_face_keys {
-        out.write_opt_str(pk.as_deref());
     }
 
     // static meshes
@@ -2128,7 +2113,6 @@ pub fn serialize_mcache(build: &WorldCacheBuild) -> Option<Vec<u8>> {
         out.write_u32(t.tex_h);
         out.write_u32(t.mip_count);
         out.write_bool(t.has_transparency);
-        out.write_v3(t.average_rgb);
         out.write_u64(t.bulk_offset);
         out.write_u64(t.bulk_len);
         out.write_u32(t.mip_offsets.len() as u32);
@@ -2191,9 +2175,7 @@ pub struct McacheParsedMeta {
     pub grid: Option<LightGrid>,
     pub kinds: Vec<SurfaceKind>,
     pub portals: Vec<bool>,
-    pub rt_materials: Vec<[[f32; 4]; 2]>,
     pub skies: Vec<CachedSky>,
-    pub probe_face_keys: [Option<String>; 6],
     pub static_meshes: Vec<CachedStaticMeshMeta>,
     pub static_props: Vec<CachedStaticPropPlacement>,
     pub deformed_props: Vec<CachedDeformedPropMeta>,
@@ -2421,7 +2403,7 @@ pub fn parse_mcache_bytes(
         _ => return None,
     };
 
-    // kinds, portals, rt_materials
+    // kinds, portals
     let kind_count = r.read_u32()? as usize;
     if kind_count != shader_count {
         return None;
@@ -2443,18 +2425,8 @@ pub fn parse_mcache_bytes(
     for _ in 0..portal_count {
         portals.push(r.read_bool()?);
     }
-    let rt_mat_count = r.read_u32()? as usize;
-    if rt_mat_count != shader_count {
-        return None;
-    }
-    let mut rt_materials = Vec::with_capacity(rt_mat_count);
-    for _ in 0..rt_mat_count {
-        let a = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
-        let b = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
-        rt_materials.push([a, b]);
-    }
 
-    // skies & probe_face_keys
+    // skies
     let sky_count = r.read_u32()? as usize;
     if sky_count > 10_000 {
         return None;
@@ -2476,10 +2448,6 @@ pub fn parse_mcache_bytes(
             farbox_paths,
             clouds,
         });
-    }
-    let mut probe_face_keys: [Option<String>; 6] = Default::default();
-    for pk in &mut probe_face_keys {
-        *pk = r.read_opt_str()?;
     }
 
     // static meshes
@@ -2581,7 +2549,6 @@ pub fn parse_mcache_bytes(
         let tex_h = r.read_u32()?;
         let mip_count = r.read_u32()?;
         let has_transparency = r.read_bool()?;
-        let average_rgb = r.read_v3()?;
         let tex_bulk_offset = r.read_u64()?;
         let bulk_len = r.read_u64()?;
         let off_count = r.read_u32()? as usize;
@@ -2616,7 +2583,6 @@ pub fn parse_mcache_bytes(
             tex_h,
             mip_count,
             has_transparency,
-            average_rgb,
             mip_offsets,
             bulk_offset: tex_bulk_offset,
             bulk_len,
@@ -2659,9 +2625,7 @@ pub fn parse_mcache_bytes(
         grid,
         kinds,
         portals,
-        rt_materials,
         skies,
-        probe_face_keys,
         static_meshes,
         static_props,
         deformed_props,
@@ -2744,60 +2708,11 @@ impl McacheMmap {
         self.mmap.get(start..end)
     }
 
-    /// Reconstruct RGB lightmaps (for RT BVH) from cached RGBA8 lightmap pages.
-    pub fn extract_lightmaps_rgb(&self) -> Vec<u8> {
-        let count = self.meta.lm_count as usize;
-        let mut rgb = vec![0u8; count * MAP_BYTES];
-        for page in 0..count {
-            if let Some(rgba) = self.lightmap_rgba_page(page) {
-                let dst_page = &mut rgb[page * MAP_BYTES..(page + 1) * MAP_BYTES];
-                for (dst, src) in dst_page
-                    .as_chunks_mut::<3>()
-                    .0
-                    .iter_mut()
-                    .zip(rgba.as_chunks::<4>().0)
-                {
-                    dst.copy_from_slice(&src[..3]);
-                }
-            }
-        }
-        rgb
-    }
-
-    /// Reconstruct skybox `probe_faces` level-0 `RgbaImage`s for RT sky environment.
-    pub fn extract_probe_faces(&self) -> [Option<image::RgbaImage>; 6] {
-        let mut faces: [Option<image::RgbaImage>; 6] = Default::default();
-        for (slot, key_opt) in faces.iter_mut().zip(&self.meta.probe_face_keys) {
-            let Some(key) = key_opt else { continue };
-            let Some(tex) = self
-                .meta
-                .textures
-                .iter()
-                .find(|t| t.key == *key && !t.picmip_applied && t.mipmaps)
-            else {
-                continue;
-            };
-            let Some(bytes) = self.texture_mip_bytes(tex) else {
-                continue;
-            };
-            let l0_end = tex.mip_offsets.get(1).copied().unwrap_or(0) as usize;
-            if let Some(l0) = bytes.get(..l0_end) {
-                *slot = image::RgbaImage::from_raw(tex.tex_w, tex.tex_h, l0.to_vec());
-            }
-        }
-        faces
-    }
-
     /// Assemble a `World` struct directly from the mmap metadata & geometry.
-    /// Leaves `maps` empty unless `include_lightmaps_rgb` is true (lazy RT reload).
-    pub fn build_world(&self, include_lightmaps_rgb: bool) -> Option<World> {
+    /// Lightmap RGBA pages are uploaded directly to the GPU atlas, so `maps` is left empty.
+    pub fn build_world(&self) -> Option<World> {
         let vertices = self.world_vertices()?.into_owned();
         let indices = self.world_indices()?.into_owned();
-        let maps = if include_lightmaps_rgb {
-            self.extract_lightmaps_rgb()
-        } else {
-            Vec::new()
-        };
         Some(World {
             version: self.meta.version,
             shaders: self.meta.shaders.clone(),
@@ -2807,7 +2722,7 @@ impl McacheMmap {
             vertices,
             indices,
             faces: self.meta.faces.clone(),
-            maps,
+            maps: Vec::new(),
             models: self.meta.models.clone(),
             model_bounds: self.meta.model_bounds.clone(),
             planes: self.meta.planes.clone(),
@@ -2820,37 +2735,6 @@ impl McacheMmap {
             grid: self.meta.grid.clone(),
         })
     }
-}
-
-/// Reload CPU-side RT geometry/lightmaps/probe_faces from `.mcache` if `r_wgpu_rt` is
-/// toggled on at runtime after a warm load that skipped CPU copies.
-pub struct RtCacheSupplement {
-    pub lightmaps_rgb: Vec<u8>,
-    pub probe_faces: [Option<image::RgbaImage>; 6],
-    pub prop_color_cpu: Vec<u32>,
-    pub static_mesh_cpu: Vec<(Vec<Vertex>, Vec<u32>)>,
-}
-
-pub fn load_rt_supplement(
-    path: &Path,
-    expected_config_hash: [u8; 32],
-) -> Option<RtCacheSupplement> {
-    let mcache = McacheMmap::open(path, expected_config_hash)?;
-    let lightmaps_rgb = mcache.extract_lightmaps_rgb();
-    let probe_faces = mcache.extract_probe_faces();
-    let prop_color_cpu = mcache.prop_colors()?.into_owned();
-    let mut static_mesh_cpu = Vec::with_capacity(mcache.meta.static_meshes.len());
-    for mesh in &mcache.meta.static_meshes {
-        let vs = mcache.static_mesh_vertices(mesh)?.into_owned();
-        let idxs = mcache.static_mesh_indices(mesh)?.into_owned();
-        static_mesh_cpu.push((vs, idxs));
-    }
-    Some(RtCacheSupplement {
-        lightmaps_rgb,
-        probe_faces,
-        prop_color_cpu,
-        static_mesh_cpu,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2880,7 +2764,6 @@ pub struct CachedEntTextureMeta {
     pub tex_h: u32,
     pub mip_count: u32,
     pub has_transparency: bool,
-    pub average_rgb: [f32; 3],
     pub mip_offsets: Vec<u32>,
     pub bulk_offset: u64,
     pub bulk_len: u64,
@@ -2927,7 +2810,6 @@ pub fn serialize_tcache(build: &TcacheBuild) -> Option<Vec<u8>> {
             tex_h: t.chain.height,
             mip_count: t.chain.mip_count,
             has_transparency: t.chain.has_transparency,
-            average_rgb: t.chain.average_rgb,
             mip_offsets: t.chain.mip_offsets.clone(),
             bulk_offset: bo,
             bulk_len: bl,
@@ -2951,7 +2833,6 @@ pub fn serialize_tcache(build: &TcacheBuild) -> Option<Vec<u8>> {
         out.write_u32(t.tex_h);
         out.write_u32(t.mip_count);
         out.write_bool(t.has_transparency);
-        out.write_v3(t.average_rgb);
         out.write_u64(t.bulk_offset);
         out.write_u64(t.bulk_len);
         out.write_u32(t.mip_offsets.len() as u32);
@@ -3043,7 +2924,6 @@ fn parse_tcache_bytes(
         let tex_h = r.read_u32()?;
         let mip_count = r.read_u32()?;
         let has_transparency = r.read_bool()?;
-        let average_rgb = r.read_v3()?;
         let b_off = r.read_u64()?;
         let b_len = r.read_u64()?;
         let off_count = r.read_u32()? as usize;
@@ -3079,7 +2959,6 @@ fn parse_tcache_bytes(
             tex_h,
             mip_count,
             has_transparency,
-            average_rgb,
             mip_offsets,
             bulk_offset: b_off,
             bulk_len: b_len,
@@ -3446,7 +3325,6 @@ mod tests {
             lm_rgba_pages: lm_rgba_pages.clone(),
             kinds: vec![SurfaceKind::OpaqueCandidate, SurfaceKind::Sky],
             portals: vec![false, true],
-            rt_materials: vec![[[0., 0.04, 0., 0.], [0., 0.04, 0., 1.]], [[0.; 4], [0.; 4]]],
             skies: vec![CachedSky {
                 bsp_shader_idx: 1,
                 farbox_paths: [
@@ -3466,14 +3344,6 @@ mod tests {
                     "skies/omaha".into(),
                 )),
             }],
-            probe_face_keys: [
-                Some("env/omaha_rt.tga".into()),
-                None,
-                None,
-                None,
-                None,
-                None,
-            ],
             static_meshes: vec![CachedStaticMeshInput {
                 model_key: "models/static/crate.tik".into(),
                 vertex_count: 3,
@@ -3562,24 +3432,13 @@ mod tests {
         );
         assert_eq!(mcache.meta.missing_images, vec!["textures/missing.tga"]);
 
-        let world = mcache.build_world(true).unwrap();
+        let world = mcache.build_world().unwrap();
         assert_eq!(world.version, 19);
         assert_eq!(world.shaders, build.shaders);
         assert_eq!(world.faces, build.faces);
         assert_eq!(world.lighting, build.lighting);
         assert_eq!(world.grid, build.grid);
-        assert_eq!(world.maps.len(), 2 * MAP_BYTES);
-        assert_eq!(world.maps[0..3], lm_rgba_pages[0..3]);
-
-        // RT supplement reload works cleanly.
-        let supp = load_rt_supplement(&key.mcache_path, key.config_hash).unwrap();
-        assert_eq!(supp.lightmaps_rgb, world.maps);
-        assert_eq!(
-            supp.probe_faces[0].as_ref().unwrap().as_raw().as_slice(),
-            opaque_chain.level0()
-        );
-        assert_eq!(supp.static_mesh_cpu.len(), 1);
-        assert_eq!(supp.static_mesh_cpu[0].0, world_verts);
+        assert!(world.maps.is_empty());
         drop(mcache);
 
         // 2. Changed picmip or manifest invalidates key & rejects existing file.

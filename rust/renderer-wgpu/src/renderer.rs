@@ -19,7 +19,6 @@ pub struct Texture<T = crate::metal::PictureGroups> {
     pub name: CString,
     pub width: i32,
     pub height: i32,
-    pub albedo: [f32; 3],
     pub bytes: usize,
     pub group: T,
 }
@@ -32,7 +31,6 @@ fn store_texture<T>(
     width: u32,
     height: u32,
     group: T,
-    albedo: [f32; 3],
     bytes: usize,
     slot: Option<i32>,
 ) -> Option<i32> {
@@ -44,7 +42,6 @@ fn store_texture<T>(
                 .saturating_sub(texture.bytes)
                 .saturating_add(bytes);
             (texture.width, texture.height, texture.group) = (width as i32, height as i32, group);
-            texture.albedo = albedo;
             texture.bytes = bytes;
             return Some(handle);
         }
@@ -54,7 +51,6 @@ fn store_texture<T>(
             name: cname,
             width: width as i32,
             height: height as i32,
-            albedo,
             bytes,
             group,
         });
@@ -72,7 +68,6 @@ fn store_texture<T>(
                 name: cname,
                 width: width as i32,
                 height: height as i32,
-                albedo,
                 bytes,
                 group,
             });
@@ -85,7 +80,6 @@ fn store_texture<T>(
         name: cname,
         width: width as i32,
         height: height as i32,
-        albedo,
         bytes,
         group,
     }));
@@ -183,6 +177,15 @@ fn line_loop_quads(
     (verts, uvs, indices)
 }
 
+fn starts_with_norm_prefix(s: &str, prefix: &str) -> bool {
+    if s.len() < prefix.len() {
+        return false;
+    }
+    s.bytes()
+        .zip(prefix.bytes())
+        .all(|(a, b)| (if a == b'\\' { b'/' } else { a.to_ascii_lowercase() }) == b)
+}
+
 pub(crate) fn should_skip_picmip(
     name: &str,
     path: &str,
@@ -193,12 +196,11 @@ pub(crate) fn should_skip_picmip(
         return true;
     }
     let is_ui_or_font = |s: &str| {
-        let norm = s.replace('\\', "/").to_ascii_lowercase();
-        norm.starts_with("textures/menu/")
-            || norm.starts_with("textures/hud/")
-            || norm.starts_with("gfx/2d/")
-            || norm.starts_with("gfx/fonts/")
-            || norm.starts_with("fonts/")
+        starts_with_norm_prefix(s, "textures/menu/")
+            || starts_with_norm_prefix(s, "textures/hud/")
+            || starts_with_norm_prefix(s, "gfx/2d/")
+            || starts_with_norm_prefix(s, "gfx/fonts/")
+            || starts_with_norm_prefix(s, "fonts/")
     };
     is_ui_or_font(name) || is_ui_or_font(path)
 }
@@ -224,9 +226,260 @@ pub(crate) fn apply_picmip(img: image::RgbaImage, picmip: u32) -> image::RgbaIma
     )
 }
 
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShaderMeta {
+    pub cull: assets::CullMode,
+    pub polygon_offset: bool,
+    pub transparent: bool,
+    pub has_any_deform: bool,
+    pub has_cpu_deform: bool,
+    pub is_autosprite: bool,
+    pub has_tcgen_lightmap: bool,
+    pub has_env_tcgen: bool,
+    pub cinematic_slot: Option<i32>,
+    pub deforms: Vec<assets::Deform>,
+}
+
+fn parse_cinematic_slot(handle: i32, name: &str) -> Option<i32> {
+    if handle <= 0 {
+        return None;
+    }
+    name.strip_prefix("*scratch")
+        .or_else(|| name.strip_prefix("scratchImage"))
+        .and_then(|s| s.parse::<i32>().ok())
+}
+
+impl ShaderMeta {
+    pub fn build(
+        handle: i32,
+        tex_name: &str,
+        material: Option<&assets::Material>,
+        stages: Option<&[ResolvedStage]>,
+        is_autosprite: bool,
+    ) -> Self {
+        let cull = material.map_or(assets::CullMode::Back, |m| m.cull);
+        let polygon_offset = material.is_some_and(|m| m.polygon_offset);
+        let transparent = stages
+            .and_then(|st| st.first())
+            .is_some_and(|st| st.definition.blend != Blend::OPAQUE);
+        let mut deforms = material.map(|m| m.deforms.clone()).unwrap_or_default();
+        if is_autosprite
+            && !deforms
+                .iter()
+                .any(|d| matches!(d, assets::Deform::AutoSprite | assets::Deform::AutoSprite2))
+        {
+            deforms.push(assets::Deform::AutoSprite);
+        }
+        let has_any_deform = !deforms.is_empty();
+        let has_cpu_deform = deforms
+            .iter()
+            .any(|d| !matches!(d, assets::Deform::Move { .. }));
+        let has_tcgen_lightmap = stages.is_some_and(|st| {
+            st.iter()
+                .any(|s| s.definition.tc_gen == assets::TcGen::Lightmap)
+        });
+        let has_env_tcgen = stages.is_some_and(|st| {
+            st.iter()
+                .any(|s| s.definition.tc_gen == assets::TcGen::Environment)
+        });
+        let cinematic_slot = parse_cinematic_slot(handle, tex_name);
+        Self {
+            cull,
+            polygon_offset,
+            transparent,
+            has_any_deform,
+            has_cpu_deform,
+            is_autosprite,
+            has_tcgen_lightmap,
+            has_env_tcgen,
+            cinematic_slot,
+            deforms,
+        }
+    }
+
+    pub fn white_default() -> Self {
+        Self::build(0, "*white", None, None, false)
+    }
+}
+
+impl Default for ShaderMeta {
+    fn default() -> Self {
+        Self::white_default()
+    }
+}
+
+fn set_stage_slot(
+    stages: &mut HashMap<i32, Vec<ResolvedStage>>,
+    stages_vec: &mut Vec<Option<Vec<ResolvedStage>>>,
+    handle: i32,
+    resolved: Vec<ResolvedStage>,
+) {
+    if let Ok(idx) = usize::try_from(handle) {
+        if stages_vec.len() <= idx {
+            stages_vec.resize_with(idx + 1, || None);
+        }
+        stages_vec[idx] = Some(resolved.clone());
+    }
+    stages.insert(handle, resolved);
+}
+
+fn remove_stage_slot(
+    stages: &mut HashMap<i32, Vec<ResolvedStage>>,
+    stages_vec: &mut [Option<Vec<ResolvedStage>>],
+    handle: i32,
+) {
+    if let Ok(idx) = usize::try_from(handle)
+        && let Some(slot) = stages_vec.get_mut(idx)
+    {
+        *slot = None;
+    }
+    stages.remove(&handle);
+}
+
+fn set_meta_slot(shader_meta: &mut Vec<ShaderMeta>, handle: i32, meta: ShaderMeta) {
+    if let Ok(idx) = usize::try_from(handle) {
+        if shader_meta.len() <= idx {
+            shader_meta.resize_with(idx + 1, ShaderMeta::white_default);
+        }
+        shader_meta[idx] = meta;
+    }
+}
+
+fn sync_shader_meta_slot<T>(
+    textures: &[Option<Texture<T>>],
+    stages_vec: &[Option<Vec<ResolvedStage>>],
+    autosprites: &HashSet<i32>,
+    shader_remaps: &HashMap<String, String>,
+    materials: &MaterialDb,
+    shader_meta: &mut Vec<ShaderMeta>,
+    handle: i32,
+) {
+    let Ok(idx) = usize::try_from(handle) else {
+        return;
+    };
+    let Some(tex) = textures.get(idx).and_then(Option::as_ref) else {
+        set_meta_slot(shader_meta, handle, ShaderMeta::white_default());
+        return;
+    };
+    let tex_name = tex.name.to_str().unwrap_or_default();
+    let key = assets::shader_key_cow(tex_name);
+    let mat = shader_remaps
+        .get(key.as_ref())
+        .and_then(|target| materials.get(target))
+        .or_else(|| materials.get(key.as_ref()));
+    let stages = stages_vec.get(idx).and_then(Option::as_deref);
+    let is_autosprite = autosprites.contains(&handle);
+    let meta = ShaderMeta::build(handle, tex_name, mat.as_deref(), stages, is_autosprite);
+    set_meta_slot(shader_meta, handle, meta);
+}
+
+enum GlyphPageMode<'a> {
+    Skip,
+    Single {
+        group: &'a wgpu::BindGroup,
+        blend: Blend,
+        alpha_test: u32,
+    },
+    Multi(&'a [ResolvedStage]),
+}
+
+fn resolve_glyph_page<'a>(
+    handle: i32,
+    seconds: f64,
+    textures: &'a [Option<Texture>],
+    stages_vec: &'a [Option<Vec<ResolvedStage>>],
+    fallback: &'a wgpu::BindGroup,
+) -> GlyphPageMode<'a> {
+    let stages = usize::try_from(handle)
+        .ok()
+        .filter(|&i| i > 0)
+        .and_then(|i| stages_vec.get(i))
+        .and_then(Option::as_deref);
+    if let Some(stages) = stages {
+        if stages.len() == 1 {
+            let stage = &stages[0];
+            if stage.handles.is_empty() {
+                return GlyphPageMode::Skip;
+            }
+            let def = &stage.definition;
+            let frame = def.frame(seconds, stage.handles.len());
+            let tex_handle = stage.handles[frame];
+            let group = usize::try_from(tex_handle)
+                .ok()
+                .and_then(|i| textures.get(i))
+                .and_then(Option::as_ref)
+                .map_or(fallback, |t| &t.group.ui);
+            GlyphPageMode::Single {
+                group,
+                blend: def.blend,
+                alpha_test: def.test as u32,
+            }
+        } else {
+            GlyphPageMode::Multi(stages)
+        }
+    } else {
+        let group = usize::try_from(handle)
+            .ok()
+            .and_then(|i| textures.get(i))
+            .and_then(Option::as_ref)
+            .map_or(fallback, |t| &t.group.ui);
+        GlyphPageMode::Single {
+            group,
+            blend: Blend::ALPHA,
+            alpha_test: AlphaTest::None as u32,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn push_ui_quad(
+    vertices: &mut Vec<Vertex>,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    [s, t_uv, u, v]: [f32; 4],
+    color: [f32; 4],
+    alpha_test: u32,
+    foliage: [f32; 2],
+) {
+    let v0 = Vertex {
+        xy: [x0, y0],
+        uv: [s, t_uv],
+        color,
+        alpha_test,
+        foliage,
+    };
+    let v1 = Vertex {
+        xy: [x1, y0],
+        uv: [u, t_uv],
+        color,
+        alpha_test,
+        foliage,
+    };
+    let v2 = Vertex {
+        xy: [x0, y1],
+        uv: [s, v],
+        color,
+        alpha_test,
+        foliage,
+    };
+    let v3 = Vertex {
+        xy: [x1, y1],
+        uv: [u, v],
+        color,
+        alpha_test,
+        foliage,
+    };
+    vertices.extend_from_slice(&[v0, v1, v2, v2, v1, v3]);
+}
+
 #[derive(Clone, Copy)]
 pub enum Picture {
     Shader(i32),
+    #[allow(dead_code)]
     Glyph(i32),
     Cinematic(usize),
     AddBox,
@@ -239,6 +492,9 @@ pub struct Ui {
     free_slots: Vec<i32>,
     texture_bytes: usize,
     pub stages: HashMap<i32, Vec<ResolvedStage>>,
+    pub stages_vec: Vec<Option<Vec<ResolvedStage>>>,
+    pub shader_meta: Vec<ShaderMeta>,
+    default_shader_meta: ShaderMeta,
     clock: std::time::Instant,
     frame_seconds: f64,
     shader_start_time: f64,
@@ -246,6 +502,7 @@ pub struct Ui {
     viewport: [i32; 4],
     bounds: [f32; 4],
     clip: [i32; 4],
+    cached_clip: Option<[u32; 4]>,
     vertices: Vec<Vertex>,
     batches: Vec<Batch>,
     cinematics: CinematicPool<PictureTexture>,
@@ -256,6 +513,7 @@ pub struct Ui {
     pub foliage_thresholds: [f32; 2],
     pub visible: bool,
     pub captures: Vec<crate::capture::Request>,
+    pub video_capture_frames: u8,
     scenes: Vec<(usize, crate::world_gpu::Scene)>,
 }
 impl Ui {
@@ -268,7 +526,6 @@ impl Ui {
             name: CString::from(c"*white"),
             width: 1,
             height: 1,
-            albedo: [1.; 3],
             bytes: white_bytes,
             group: white_pic.groups,
         };
@@ -276,10 +533,10 @@ impl Ui {
             name: CString::from(c"*white"),
             width: 1,
             height: 1,
-            albedo: [1.; 3],
             bytes: 0,
             group: white_slot.group.clone(),
         };
+        let default_shader_meta = ShaderMeta::white_default();
         let mut ui = Self {
             gpu,
             textures: vec![Some(white_slot)],
@@ -287,6 +544,9 @@ impl Ui {
             free_slots: Vec::new(),
             texture_bytes: white_bytes,
             stages: HashMap::new(),
+            stages_vec: vec![None],
+            shader_meta: vec![default_shader_meta.clone()],
+            default_shader_meta,
             clock: std::time::Instant::now(),
             frame_seconds: 0.,
             shader_start_time: 0.,
@@ -294,6 +554,7 @@ impl Ui {
             viewport: [0; 4],
             bounds: [0.; 4],
             clip: [0; 4],
+            cached_clip: None,
             vertices: Vec::new(),
             batches: Vec::new(),
             cinematics: CinematicPool::new(),
@@ -308,10 +569,92 @@ impl Ui {
             foliage_thresholds: [0.75; 2],
             visible: false,
             captures: Vec::new(),
+            video_capture_frames: 0,
             scenes: Vec::new(),
         };
         ui.begin();
         ui
+    }
+    pub(crate) fn store_slot(
+        &mut self,
+        name: &str,
+        width: u32,
+        height: u32,
+        group: PictureGroups,
+        bytes: usize,
+        slot: Option<i32>,
+    ) -> Option<i32> {
+        let was_existing = slot
+            .and_then(|h| usize::try_from(h).ok())
+            .and_then(|i| self.textures.get(i))
+            .is_some_and(Option::is_some);
+        let handle = store_texture(
+            &mut self.textures,
+            &mut self.free_slots,
+            &mut self.texture_bytes,
+            name,
+            width,
+            height,
+            group,
+            bytes,
+            slot,
+        )?;
+        if let Ok(idx) = usize::try_from(handle) {
+            if self.stages_vec.len() <= idx {
+                self.stages_vec.resize_with(idx + 1, || None);
+            }
+            if !was_existing {
+                self.stages_vec[idx] = None;
+                set_meta_slot(
+                    &mut self.shader_meta,
+                    handle,
+                    ShaderMeta::build(handle, name, None, None, false),
+                );
+            } else if self.shader_meta.len() <= idx {
+                let tex_name = self.textures[idx]
+                    .as_ref()
+                    .and_then(|t| t.name.to_str().ok())
+                    .unwrap_or(name);
+                set_meta_slot(
+                    &mut self.shader_meta,
+                    handle,
+                    ShaderMeta::build(handle, tex_name, None, None, false),
+                );
+            }
+        }
+        Some(handle)
+    }
+    pub fn set_stages(&mut self, handle: i32, resolved: Vec<ResolvedStage>) {
+        set_stage_slot(&mut self.stages, &mut self.stages_vec, handle, resolved);
+    }
+    #[allow(dead_code)]
+    pub fn remove_stages(&mut self, handle: i32) {
+        remove_stage_slot(&mut self.stages, &mut self.stages_vec, handle);
+    }
+    #[allow(dead_code)]
+    pub fn clear_stages(&mut self) {
+        self.stages.clear();
+        self.stages_vec.fill(None);
+    }
+    #[allow(dead_code)]
+    #[inline]
+    pub fn stages_slice(&self, handle: i32) -> Option<&[ResolvedStage]> {
+        if handle <= 0 {
+            return None;
+        }
+        self.stages_vec
+            .get(handle as usize)
+            .and_then(Option::as_deref)
+    }
+    #[allow(dead_code)]
+    #[inline]
+    pub fn shader_meta(&self, handle: i32) -> &ShaderMeta {
+        if handle <= 0 {
+            return &self.default_shader_meta;
+        }
+        self.shader_meta
+            .get(handle as usize)
+            .unwrap_or(&self.default_shader_meta)
     }
     #[allow(dead_code)]
     pub(crate) fn upload(
@@ -321,17 +664,16 @@ impl Ui {
         clamp: bool,
         replace: Option<i32>,
     ) -> Option<i32> {
-        self.upload_with(name, data, clamp, true, data.dimensions(), true, replace)
+        self.upload_rgba(name, data, true, clamp, data.dimensions(), replace)
     }
-    #[allow(dead_code, clippy::too_many_arguments)]
-    pub(crate) fn upload_with(
+    #[allow(dead_code)]
+    pub(crate) fn upload_rgba(
         &mut self,
         name: &str,
         data: &image::RgbaImage,
-        clamp: bool,
         mipmaps: bool,
+        clamp: bool,
         logical_size: (u32, u32),
-        compute_albedo: bool,
         replace: Option<i32>,
     ) -> Option<i32> {
         let (w, h) = data.dimensions();
@@ -343,25 +685,14 @@ impl Ui {
         } else {
             self.gpu.create_picture(w, h, clamp)
         };
-        let (albedo, transparent) = if mipmaps {
-            let (albedo, transparent) = crate::rt_bvh::analyze_rgba(data.as_raw());
-            (albedo, Some(transparent))
-        } else if compute_albedo {
-            (crate::rt_bvh::analyze_rgba(data.as_raw()).0, Some(false))
-        } else {
-            ([0.5; 3], Some(false))
-        };
+        let transparent = Some(mipmaps && crate::mipgen::has_transparency(data.as_raw()));
         self.gpu
             .write_picture_with_transparency(&picture, data, transparent);
-        store_texture(
-            &mut self.textures,
-            &mut self.free_slots,
-            &mut self.texture_bytes,
+        self.store_slot(
             name,
             logical_size.0,
             logical_size.1,
             picture.groups,
-            albedo,
             picture.bytes,
             replace,
         )
@@ -377,7 +708,6 @@ impl Ui {
         mip_offsets: &[u32],
         clamp: bool,
         logical_size: (u32, u32),
-        albedo: [f32; 3],
         replace: Option<i32>,
     ) -> Option<i32> {
         let limit = self.gpu.max_texture();
@@ -389,15 +719,11 @@ impl Ui {
             .picture_precomputed_mips(tex_w, tex_h, clamp, mip_count);
         self.gpu
             .write_picture_mip_chain(&picture, mip_data, mip_offsets);
-        store_texture(
-            &mut self.textures,
-            &mut self.free_slots,
-            &mut self.texture_bytes,
+        self.store_slot(
             name,
             logical_size.0,
             logical_size.1,
             picture.groups,
-            albedo,
             picture.bytes,
             replace,
         )
@@ -407,19 +733,14 @@ impl Ui {
         name: &str,
         logical_size: (u32, u32),
         groups: PictureGroups,
-        albedo: [f32; 3],
         bytes: usize,
         replace: Option<i32>,
     ) -> Option<i32> {
-        store_texture(
-            &mut self.textures,
-            &mut self.free_slots,
-            &mut self.texture_bytes,
+        self.store_slot(
             name,
             logical_size.0,
             logical_size.1,
             groups,
-            albedo,
             bytes,
             replace,
         )
@@ -483,10 +804,15 @@ impl Ui {
     pub fn window(&mut self, viewport: [i32; 4], bounds: [f32; 4]) {
         self.viewport = viewport;
         self.clip = viewport;
-        self.bounds = bounds
+        self.bounds = bounds;
+        self.update_drawable_clip();
     }
     pub fn scissor(&mut self, clip: [i32; 4]) {
-        self.clip = clip
+        self.clip = clip;
+        self.update_drawable_clip();
+    }
+    fn update_drawable_clip(&mut self) {
+        self.cached_clip = self.drawable_clip();
     }
     fn drawable_clip(&self) -> Option<[u32; 4]> {
         let [w, h] = self.gpu.logical.map(f64::from);
@@ -513,7 +839,7 @@ impl Ui {
         if !self.visible {
             return;
         }
-        let Some(clip) = self.drawable_clip() else {
+        let Some(clip) = self.cached_clip else {
             return;
         };
         let [w, h] = self.gpu.logical.map(|i| i as f32);
@@ -525,33 +851,39 @@ impl Ui {
         if indices.iter().any(|&i| i >= points.len() || i >= uv.len()) {
             return;
         }
+        let sx = (2. * vw) / ((r - l) * w);
+        let sy = (2. * vh) / ((t - b) * h);
+        let bx = 2. * x / w - 1.;
+        let by = 2. * y / h - 1.;
         let textures = &self.textures;
+        let stages_vec = &self.stages_vec;
         let fallback = &self.white.group.ui;
         let seconds = eval_2d_shader_time(self.frame_seconds, self.shader_start_time);
         let boundary = self.scenes.last().map_or(0, |(end, _)| *end);
+        let foliage = self.foliage_thresholds;
+        let vertices = &mut self.vertices;
+        let batches = &mut self.batches;
         let mut emit = |group: &wgpu::BindGroup, blend, test: AlphaTest, color| {
-            let start = self.vertices.len() as u32;
+            let start = vertices.len() as u32;
+            vertices.reserve(indices.len());
             for &i in indices {
                 let [vx, vy] = points[i];
-                self.vertices.push(Vertex {
-                    xy: [
-                        2. * (x + vw * (vx - l) / (r - l)) / w - 1.,
-                        2. * (y + vh * (vy - b) / (t - b)) / h - 1.,
-                    ],
+                vertices.push(Vertex {
+                    xy: [(vx - l) * sx + bx, (vy - b) * sy + by],
                     uv: uv[i],
                     color,
                     alpha_test: test as u32,
-                    foliage: self.foliage_thresholds,
+                    foliage,
                 });
             }
-            let end = self.vertices.len() as u32;
-            if let Some(last) = self.batches[boundary..].last_mut()
+            let end = vertices.len() as u32;
+            if let Some(last) = batches[boundary..].last_mut()
                 && same_batch(last.clip, clip, &last.group, group, last.blend, blend)
             {
                 last.range.end = end;
                 return;
             }
-            self.batches.push(Batch {
+            batches.push(Batch {
                 group: group.clone(),
                 blend,
                 clip,
@@ -560,7 +892,12 @@ impl Ui {
         };
         match picture {
             Picture::Shader(handle) | Picture::Glyph(handle) => {
-                if let Some(stages) = self.stages.get(&handle) {
+                let stages = usize::try_from(handle)
+                    .ok()
+                    .filter(|&i| i > 0)
+                    .and_then(|i| stages_vec.get(i))
+                    .and_then(Option::as_deref);
+                if let Some(stages) = stages {
                     for (index, stage) in stages.iter().enumerate() {
                         if stage.handles.is_empty() {
                             continue;
@@ -596,9 +933,148 @@ impl Ui {
             Picture::AddBox => emit(fallback, Blend::ADD, AlphaTest::None, self.color),
             Picture::Cinematic(slot) => {
                 if let Some((_, pic)) = self.cinematics.slots.get(slot) {
-                    emit(&pic.groups.ui, Blend::ALPHA, AlphaTest::None, self.color);
+                    emit(&pic.groups.ui, Blend::OPAQUE, AlphaTest::None, self.color);
                 }
             }
+        }
+    }
+    pub fn draw_font_string(
+        &mut self,
+        font: &Font,
+        text: &[u8],
+        x: f32,
+        y: f32,
+        scale: [f32; 2],
+    ) {
+        if !self.visible || text.is_empty() {
+            return;
+        }
+        let Some(clip) = self.cached_clip else {
+            return;
+        };
+        let [w, h] = self.gpu.logical.map(|i| i as f32);
+        let [vx, vy, vw, vh] = self.viewport.map(|i| i as f32);
+        let [l, r, b, t] = self.bounds;
+        if r == l || t == b || w == 0. || h == 0. {
+            return;
+        }
+        let sx = (2. * vw) / ((r - l) * w);
+        let sy = (2. * vh) / ((t - b) * h);
+        let bx = 2. * vx / w - 1.;
+        let by = 2. * vy / h - 1.;
+        let seconds = eval_2d_shader_time(self.frame_seconds, self.shader_start_time);
+        let boundary = self.scenes.last().map_or(0, |(end, _)| *end);
+        let color = self.color;
+        let foliage = self.foliage_thresholds;
+
+        let textures = &self.textures;
+        let stages_vec = &self.stages_vec;
+        let fallback = &self.white.group.ui;
+        let vertices = &mut self.vertices;
+        let batches = &mut self.batches;
+        vertices.reserve(text.len().min(1024) * 6);
+
+        let mut active_single: Option<(i32, u32)> = None;
+
+        font.layout(text, |[dx, dy, gw, gh], uv, handle| {
+            let gx = (x + dx) * scale[0];
+            let gy = (y + dy) * scale[1];
+            let gx1 = gx + gw * scale[0];
+            let gy1 = gy + gh * scale[1];
+            let x0 = (gx - l) * sx + bx;
+            let y0 = (gy - b) * sy + by;
+            let x1 = (gx1 - l) * sx + bx;
+            let y1 = (gy1 - b) * sy + by;
+
+            if let Some((cached_handle, alpha_test)) = active_single
+                && cached_handle == handle
+            {
+                push_ui_quad(vertices, x0, y0, x1, y1, uv, color, alpha_test, foliage);
+                return;
+            }
+
+            if active_single.take().is_some()
+                && let Some(last) = batches[boundary..].last_mut()
+            {
+                last.range.end = vertices.len() as u32;
+            }
+
+            match resolve_glyph_page(handle, seconds, textures, stages_vec, fallback) {
+                GlyphPageMode::Skip => {}
+                GlyphPageMode::Single {
+                    group,
+                    blend,
+                    alpha_test,
+                } => {
+                    let start = vertices.len() as u32;
+                    push_ui_quad(vertices, x0, y0, x1, y1, uv, color, alpha_test, foliage);
+                    let end = vertices.len() as u32;
+                    if let Some(last) = batches[boundary..].last_mut()
+                        && same_batch(last.clip, clip, &last.group, group, last.blend, blend)
+                    {
+                        last.range.end = end;
+                    } else {
+                        batches.push(Batch {
+                            group: group.clone(),
+                            blend,
+                            clip,
+                            range: start..end,
+                        });
+                    }
+                    active_single = Some((handle, alpha_test));
+                }
+                GlyphPageMode::Multi(stages) => {
+                    for (index, stage) in stages.iter().enumerate() {
+                        if stage.handles.is_empty() {
+                            continue;
+                        }
+                        let def = &stage.definition;
+                        let frame = def.frame(seconds, stage.handles.len());
+                        let tex_handle = stage.handles[frame];
+                        let group = usize::try_from(tex_handle)
+                            .ok()
+                            .and_then(|i| textures.get(i))
+                            .and_then(Option::as_ref)
+                            .map_or(fallback, |t| &t.group.ui);
+                        let stage_color = if index == 0 {
+                            color
+                        } else {
+                            def.color(color, seconds)
+                        };
+                        let start = vertices.len() as u32;
+                        push_ui_quad(
+                            vertices,
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            uv,
+                            stage_color,
+                            def.test as u32,
+                            foliage,
+                        );
+                        let end = vertices.len() as u32;
+                        if let Some(last) = batches[boundary..].last_mut()
+                            && same_batch(last.clip, clip, &last.group, group, last.blend, def.blend)
+                        {
+                            last.range.end = end;
+                        } else {
+                            batches.push(Batch {
+                                group: group.clone(),
+                                blend: def.blend,
+                                clip,
+                                range: start..end,
+                            });
+                        }
+                    }
+                }
+            }
+        });
+
+        if active_single.is_some()
+            && let Some(last) = batches[boundary..].last_mut()
+        {
+            last.range.end = vertices.len() as u32;
         }
     }
     pub fn quad(&mut self, rect: [f32; 4], uv: [f32; 4], shader: i32, rotation: [f32; 2]) {
@@ -656,14 +1132,9 @@ impl Ui {
         let slot = self
             .cinematics
             .acquire([cols, rows], || self.gpu.create_picture(cols, rows, false));
-        // The original cinematic upload uses RGB storage, discarding source alpha.
-        self.cinematic_rgba.clear();
-        self.cinematic_rgba.extend_from_slice(data);
-        for pixel in self.cinematic_rgba.as_chunks_mut::<4>().0 {
-            pixel[3] = 255;
-        }
-        self.gpu
-            .write_picture(&self.cinematics.slots[slot].1, &self.cinematic_rgba);
+        // Picture::Cinematic renders with Blend::OPAQUE, ignoring source alpha without
+        // copying or rewriting the frame buffer on the CPU.
+        self.gpu.write_picture(&self.cinematics.slots[slot].1, data);
         if rect[2] <= 0. {
             rect[2] = cols as f32;
             rect[3] = rows as f32;
@@ -787,6 +1258,20 @@ impl Ui {
             }
             return Ok(());
         }
+        if self.captures.is_empty() {
+            let effects = self.effects();
+            let allow_direct_ui = self.video_capture_frames == 0;
+            self.video_capture_frames = self.video_capture_frames.saturating_sub(1);
+            let frame = self.gpu.present_surface(
+                &self.vertices,
+                &self.batches,
+                &self.scenes,
+                effects,
+                allow_direct_ui,
+            )?;
+            frame.present();
+            return Ok(());
+        }
         let frame = self.gpu.acquire_frame()?;
         self.draw_to(&frame.texture.create_view(&Default::default()))?;
         if !self.captures.is_empty() {
@@ -881,6 +1366,9 @@ fn reset_shader_state<T>(
     free_slots: &mut Vec<i32>,
     texture_bytes: &mut usize,
     stages: &mut HashMap<i32, Vec<ResolvedStage>>,
+    stages_vec: &mut Vec<Option<Vec<ResolvedStage>>>,
+    shader_meta: &mut Vec<ShaderMeta>,
+    materials: &MaterialDb,
     extra_images: &mut HashMap<(String, bool), i32>,
     lookup: &mut HashMap<String, i32>,
     autosprites: &mut HashSet<i32>,
@@ -890,21 +1378,19 @@ fn reset_shader_state<T>(
 ) {
     // Restore remapped handles before collecting pinned slots so font handles retain
     // their original textures and stages.
+    let mut restored_handles = Vec::new();
     for (key, backup) in remap_backups.drain() {
         lookup.insert(key, backup.handle);
         match backup.stages {
-            Some(original) => {
-                stages.insert(backup.handle, original);
-            }
-            None => {
-                stages.remove(&backup.handle);
-            }
+            Some(original) => set_stage_slot(stages, stages_vec, backup.handle, original),
+            None => remove_stage_slot(stages, stages_vec, backup.handle),
         }
         if backup.autosprite {
             autosprites.insert(backup.handle);
         } else {
             autosprites.remove(&backup.handle);
         }
+        restored_handles.push(backup.handle);
     }
     shader_remaps.clear();
 
@@ -912,14 +1398,28 @@ fn reset_shader_state<T>(
 
     for (index, slot) in textures.iter_mut().enumerate().skip(1) {
         let handle = index as i32;
-        if !pinned.contains(&handle)
-            && let Some(old) = slot.take()
-        {
-            *texture_bytes = texture_bytes.saturating_sub(old.bytes);
+        if !pinned.contains(&handle) {
+            if let Some(old) = slot.take() {
+                *texture_bytes = texture_bytes.saturating_sub(old.bytes);
+            }
+            if let Some(st_slot) = stages_vec.get_mut(index) {
+                *st_slot = None;
+            }
+            if let Some(meta_slot) = shader_meta.get_mut(index) {
+                *meta_slot = ShaderMeta::white_default();
+            }
         }
     }
     while textures.len() > 1 && textures.last().is_some_and(Option::is_none) {
         textures.pop();
+    }
+    stages_vec.truncate(textures.len());
+    shader_meta.truncate(textures.len());
+    if stages_vec.len() < textures.len() {
+        stages_vec.resize_with(textures.len(), || None);
+    }
+    if shader_meta.len() < textures.len() {
+        shader_meta.resize_with(textures.len(), ShaderMeta::white_default);
     }
     free_slots.clear();
     for index in (1..textures.len()).rev() {
@@ -932,16 +1432,34 @@ fn reset_shader_state<T>(
     extra_images.retain(|_, handle| pinned.contains(handle));
     lookup.retain(|_, handle| *handle > 0 && pinned.contains(handle));
     autosprites.retain(|handle| pinned.contains(handle));
+
+    for handle in restored_handles {
+        if pinned.contains(&handle) {
+            sync_shader_meta_slot(
+                textures,
+                stages_vec,
+                autosprites,
+                shader_remaps,
+                materials,
+                shader_meta,
+                handle,
+            );
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_shader_remap(
+fn apply_shader_remap<T>(
     old_key: &str,
     new_key: &str,
     new_handle: i32,
     time_offset: &str,
+    textures: &[Option<Texture<T>>],
     lookup: &mut HashMap<String, i32>,
     stages: &mut HashMap<i32, Vec<ResolvedStage>>,
+    stages_vec: &mut Vec<Option<Vec<ResolvedStage>>>,
+    shader_meta: &mut Vec<ShaderMeta>,
+    materials: &MaterialDb,
     autosprites: &mut HashSet<i32>,
     shader_remaps: &mut HashMap<String, String>,
     remap_backups: &mut HashMap<String, RemapBackup>,
@@ -954,18 +1472,23 @@ fn apply_shader_remap(
         if let Some(backup) = remap_backups.remove(old_key) {
             lookup.insert(old_key.to_string(), backup.handle);
             match backup.stages {
-                Some(original) => {
-                    stages.insert(backup.handle, original);
-                }
-                None => {
-                    stages.remove(&backup.handle);
-                }
+                Some(original) => set_stage_slot(stages, stages_vec, backup.handle, original),
+                None => remove_stage_slot(stages, stages_vec, backup.handle),
             }
             if backup.autosprite {
                 autosprites.insert(backup.handle);
             } else {
                 autosprites.remove(&backup.handle);
             }
+            sync_shader_meta_slot(
+                textures,
+                stages_vec,
+                autosprites,
+                shader_remaps,
+                materials,
+                shader_meta,
+                backup.handle,
+            );
         } else if was_remapped {
             lookup.remove(old_key);
         }
@@ -988,6 +1511,17 @@ fn apply_shader_remap(
     shader_remaps.insert(old_key.to_string(), new_key.to_string());
 
     if new_handle <= 0 {
+        if let Some(backup) = remap_backups.get(old_key) {
+            sync_shader_meta_slot(
+                textures,
+                stages_vec,
+                autosprites,
+                shader_remaps,
+                materials,
+                shader_meta,
+                backup.handle,
+            );
+        }
         return;
     }
 
@@ -1026,12 +1560,21 @@ fn apply_shader_remap(
                     }
                 }
             }
-            stages.insert(old_handle, remapped_stages);
+            set_stage_slot(stages, stages_vec, old_handle, remapped_stages);
             if autosprites.contains(&new_handle) {
                 autosprites.insert(old_handle);
             } else {
                 autosprites.remove(&old_handle);
             }
+            sync_shader_meta_slot(
+                textures,
+                stages_vec,
+                autosprites,
+                shader_remaps,
+                materials,
+                shader_meta,
+                old_handle,
+            );
         }
     }
 }
@@ -1105,7 +1648,7 @@ impl FogSettings {
             rd.farplane_bias = value(self.bias);
             rd.farplane_cull = (value(self.nocull) <= 0.).into();
             if let Some(rgb) = unsafe { self.color.as_ref() }
-                .and_then(|v| crate::sky::parse_farplane_color(&assets::name(v.string)))
+                .and_then(|v| crate::sky::parse_farplane_color(&unsafe { assets::name_cow(v.string) }))
             {
                 rd.farplane_color = rgb;
             }
@@ -1120,7 +1663,6 @@ pub(crate) struct PrewarmedTexture {
     pub groups: PictureGroups,
     pub logical_w: u32,
     pub logical_h: u32,
-    pub albedo: [f32; 3],
     pub bytes: usize,
     pub claimed: bool,
 }
@@ -1131,8 +1673,9 @@ pub(crate) type PrewarmedTexKey = (String, bool, bool, bool);
 pub struct Renderer {
     pub image_options: assets::ImageOptions,
     pub(crate) picmip: u32,
-    rt_cvars: [*const cvar_t; 6],
-    rt_scale_cvar: *const cvar_t,
+    swap_interval_cvar: *const cvar_t,
+    fullscreen_cvar: *const cvar_t,
+    nograb_cvar: *const cvar_t,
     pub shadows: *const cvar_t,
     pub stencil_bits: i32,
     pub entity_light_scale: *const cvar_t,
@@ -1167,7 +1710,9 @@ pub struct Renderer {
     pub submission: crate::scene::Submission,
     pub pending_vis: *const u8,
     pub front: std::time::Duration,
-    pub fonts: HashMap<String, Font>,
+    pub fonts: Vec<Font>,
+    fonts_by_name: HashMap<String, usize>,
+    fonts_by_ptr: HashMap<usize, usize>,
     pub timing: bool,
     pub awaiting_first_3d_frame: bool,
     pub first_3d_scene_start: Option<std::time::Instant>,
@@ -1191,6 +1736,24 @@ fn cvar(ri: &RefImport, name: &CStr, default: &CStr, flags: i32) -> i32 {
         |v| v.integer,
     )
 }
+#[inline]
+fn read_cached_cvar(
+    ri: &RefImport,
+    ptr: *const cvar_t,
+    name: &CStr,
+    default: &CStr,
+    flags: i32,
+    default_int: i32,
+) -> i32 {
+    let Some(cv) = (unsafe { ptr.as_ref() }) else {
+        return default_int;
+    };
+    // Promote pending latchedString if a previous renderer registered this cvar with CVAR_LATCH.
+    if !cv.latchedString.is_null() {
+        return cvar(ri, name, default, flags);
+    }
+    cv.integer
+}
 pub fn image_options(ri: &RefImport) -> assets::ImageOptions {
     assets::ImageOptions {
         load_jpg: cvar(ri, c"r_loadjpg", c"1", LATCH) != 0,
@@ -1205,18 +1768,55 @@ fn record_fullscreen(ri: &RefImport, enabled: bool) {
     }
 }
 
-fn requested_fullscreen(ri: &RefImport) -> bool {
-    let requested = cvar(ri, c"r_fullscreen", c"1", ARCHIVE) != 0;
-    if requested
-        && ri
-            .Cvar_VariableIntegerValue
-            .is_some_and(|read| unsafe { read(c"in_nograb".as_ptr()) != 0 })
-    {
-        crate::log("Fullscreen not allowed with in_nograb 1\n");
-        record_fullscreen(ri, false);
-        return false;
+fn requested_fullscreen_cached(
+    ri: &RefImport,
+    fullscreen_cvar: *const cvar_t,
+    nograb_cvar: *const cvar_t,
+) -> bool {
+    let requested = read_cached_cvar(ri, fullscreen_cvar, c"r_fullscreen", c"1", ARCHIVE, 1) != 0;
+    if requested {
+        let nograb = unsafe { nograb_cvar.as_ref() }.map_or_else(
+            || {
+                ri.Cvar_VariableIntegerValue
+                    .is_some_and(|read| unsafe { read(c"in_nograb".as_ptr()) != 0 })
+            },
+            |cv| cv.integer != 0,
+        );
+        if nograb {
+            crate::log("Fullscreen not allowed with in_nograb 1\n");
+            record_fullscreen(ri, false);
+            return false;
+        }
     }
     requested
+}
+
+fn insert_font_entry(
+    fonts: &mut Vec<Font>,
+    fonts_by_name: &mut HashMap<String, usize>,
+    fonts_by_ptr: &mut HashMap<usize, usize>,
+    key: String,
+    font: Font,
+) -> *mut fontheader_t {
+    let idx = fonts.len();
+    fonts.push(font);
+    let header_ptr = ptr::from_mut(&mut *fonts[idx].header);
+    fonts_by_name.insert(key, idx);
+    fonts_by_ptr.insert(header_ptr as usize, idx);
+    header_ptr
+}
+
+#[inline]
+fn lookup_font_by_ptr<'a>(
+    fonts: &'a [Font],
+    fonts_by_ptr: &HashMap<usize, usize>,
+    ptr: *const fontheader_t,
+) -> Option<&'a Font> {
+    if ptr.is_null() {
+        return None;
+    }
+    let &idx = fonts_by_ptr.get(&(ptr as usize))?;
+    fonts.get(idx)
 }
 
 impl Renderer {
@@ -1267,13 +1867,22 @@ impl Renderer {
         let headless =
             cvar(ri, c"r_headless", c"0", LATCH) != 0 || crate::env_enabled("MOHAA_HEADLESS");
         let timing = crate::timing_enabled(headless);
+        let swap_interval_cvar = ri.Cvar_Get.map_or(ptr::null(), |get| unsafe {
+            get(c"r_swapInterval".as_ptr(), c"0".as_ptr(), ARCHIVE)
+        });
+        let fullscreen_cvar = ri.Cvar_Get.map_or(ptr::null(), |get| unsafe {
+            get(c"r_fullscreen".as_ptr(), c"1".as_ptr(), ARCHIVE)
+        });
+        let nograb_cvar = ri.Cvar_Get.map_or(ptr::null(), |get| unsafe {
+            get(c"in_nograb".as_ptr(), c"0".as_ptr(), 0)
+        });
         let (fullscreen, resizable, vsync) = if headless {
             (false, false, false)
         } else {
             (
-                requested_fullscreen(ri),
+                requested_fullscreen_cached(ri, fullscreen_cvar, nograb_cvar),
                 cvar(ri, c"r_allowResize", c"0", ARCHIVE | LATCH) != 0,
-                cvar(ri, c"r_swapInterval", c"0", ARCHIVE) != 0,
+                read_cached_cvar(ri, swap_interval_cvar, c"r_swapInterval", c"0", ARCHIVE, 0) != 0,
             )
         };
         let samples = if cvar(ri, c"r_wgpu_msaa", c"4", ARCHIVE | LATCH) >= 2 {
@@ -1347,22 +1956,9 @@ impl Renderer {
                 },
                 ARCHIVE | LATCH,
             ),
-            rt_cvars: [
-                (c"r_wgpu_rt", c"0"),
-                (c"r_wgpu_rt_shadows", c"0.75"),
-                (c"r_wgpu_rt_ao", c"0.65"),
-                (c"r_wgpu_rt_reflections", c"0.95"),
-                (c"r_wgpu_rt_gi", c"0.65"),
-                (c"r_wgpu_rt_bump", c"0.65"),
-            ]
-            .map(|(name, default)| {
-                ri.Cvar_Get.map_or(ptr::null(), |get| unsafe {
-                    get(name.as_ptr(), default.as_ptr(), ARCHIVE)
-                })
-            }),
-            rt_scale_cvar: ri.Cvar_Get.map_or(ptr::null(), |get| unsafe {
-                get(c"r_wgpu_rt_scale".as_ptr(), c"1.0".as_ptr(), ARCHIVE)
-            }),
+            swap_interval_cvar,
+            fullscreen_cvar,
+            nograb_cvar,
             shadows: ri.Cvar_Get.map_or(ptr::null(), |get| unsafe {
                 get(c"cg_shadows".as_ptr(), c"1".as_ptr(), 0)
             }),
@@ -1397,20 +1993,13 @@ impl Renderer {
             debug_lines: Vec::new(),
             pending_vis: ptr::null(),
             front: Default::default(),
-            fonts: HashMap::new(),
+            fonts: Vec::new(),
+            fonts_by_name: HashMap::new(),
+            fonts_by_ptr: HashMap::new(),
             timing,
             awaiting_first_3d_frame: false,
             first_3d_scene_start: None,
         })
-    }
-    #[allow(dead_code)]
-    pub fn rt_scale(&self) -> f32 {
-        unsafe { self.rt_scale_cvar.as_ref() }
-            .filter(|cv| !cv.string.is_null() || cv.value > 0.)
-            .map(|cv| cv.value)
-            .filter(|v| v.is_finite())
-            .unwrap_or(1.0)
-            .clamp(0.5, 4.0)
     }
     #[allow(dead_code)]
     pub fn count_texture_memory(&self) -> i32 {
@@ -1428,6 +2017,9 @@ impl Renderer {
         if width <= 0 || height <= 0 {
             return None;
         }
+        // Keep internal targets populated (disable direct-to-swapchain UI) while AVI
+        // recording is active so copy_presented_frame() captures HUD/UI on Surface outputs.
+        self.ui.video_capture_frames = 4;
         let result =
             if self.ui.visible && (!self.ui.scenes.is_empty() || !self.ui.batches.is_empty()) {
                 let target = self.ui.gpu.capture_target();
@@ -1475,26 +2067,6 @@ impl Renderer {
         }
         self.debug_lines.push(DebugLine { start, end, color });
     }
-    pub fn rt_settings(&self) -> (u32, [f32; 5]) {
-        let [enable, shadows, ao, reflections, gi, bump] = self.rt_cvars;
-        let strength = |p: *const cvar_t, default| {
-            unsafe { p.as_ref() }
-                .map(|cv| cv.value)
-                .filter(|v| v.is_finite())
-                .unwrap_or(default)
-                .clamp(0., 1.)
-        };
-        (
-            unsafe { enable.as_ref() }.map_or(0, |cv| cv.integer.clamp(0, 2) as u32),
-            [
-                strength(shadows, 0.75),
-                strength(ao, 0.65),
-                strength(reflections, 0.95),
-                strength(gi, 0.65),
-                strength(bump, 0.65),
-            ],
-        )
-    }
     pub fn config(&self) -> glconfig_t {
         let mut cfg: glconfig_t = unsafe { std::mem::zeroed() };
         assets::field(
@@ -1519,14 +2091,20 @@ impl Renderer {
         cfg.isFullscreen = self.ui.gpu.fullscreen().into();
         cfg
     }
-    pub fn end_frame(&mut self, ri: &RefImport) {
+    /// Present the frame and return `true` if the caller must invoke `ri.IN_Restart()`
+    /// outside the `STATE` borrow after a fullscreen transition.
+    pub fn end_frame(&mut self, ri: &RefImport) -> bool {
         let offscreen = self.ui.gpu.is_offscreen();
-        // Cvar_Get also applies pending values if a previous renderer registered
-        // these cvars with CVAR_LATCH. Those flags survive a renderer switch.
         if self.ui.visible && !offscreen {
-            self.ui
-                .gpu
-                .set_vsync(cvar(ri, c"r_swapInterval", c"0", ARCHIVE) != 0);
+            let vsync = read_cached_cvar(
+                ri,
+                self.swap_interval_cvar,
+                c"r_swapInterval",
+                c"0",
+                ARCHIVE,
+                0,
+            ) != 0;
+            self.ui.gpu.set_vsync(vsync);
         }
         let first_3d = self.awaiting_first_3d_frame && !self.ui.scenes.is_empty();
         let frame_start = first_3d.then(std::time::Instant::now);
@@ -1547,9 +2125,9 @@ impl Renderer {
             }
         }
         if offscreen {
-            return;
+            return false;
         }
-        let fullscreen = requested_fullscreen(ri);
+        let fullscreen = requested_fullscreen_cached(ri, self.fullscreen_cvar, self.nograb_cvar);
         if fullscreen != self.ui.gpu.fullscreen() {
             if let Err(e) = self.ui.gpu.set_fullscreen(fullscreen) {
                 crate::log(&format!("SDL fullscreen switch failed: {e}\n"));
@@ -1558,10 +2136,9 @@ impl Renderer {
             if actual != fullscreen {
                 record_fullscreen(ri, actual);
             }
-            if let Some(restart) = ri.IN_Restart {
-                unsafe { restart() }
-            }
+            return true;
         }
+        false
     }
     pub(crate) fn clear_ent_texture_cache_state(&mut self) {
         self.prewarmed_textures.clear();
@@ -1646,7 +2223,7 @@ impl Renderer {
         self.first_3d_scene_start = None;
         self.sprites.clear();
         self.map = None;
-        self.submission = Default::default();
+        self.submission.clear();
         self.frame_entities.clear();
         self.debug_lines.clear();
         self.pending_vis = ptr::null();
@@ -1655,6 +2232,9 @@ impl Renderer {
             &mut self.ui.free_slots,
             &mut self.ui.texture_bytes,
             &mut self.ui.stages,
+            &mut self.ui.stages_vec,
+            &mut self.ui.shader_meta,
+            &self.materials,
             &mut self.extra_images,
             &mut self.lookup,
             &mut self.autosprites,
@@ -1668,16 +2248,47 @@ impl Renderer {
         self.ui.uploaded_cinematics.clear();
         self.ui.color = [1.; 4];
     }
+    fn sync_shader_meta(&mut self, handle: i32) {
+        sync_shader_meta_slot(
+            &self.ui.textures,
+            &self.ui.stages_vec,
+            &self.autosprites,
+            &self.shader_remaps,
+            &self.materials,
+            &mut self.ui.shader_meta,
+            handle,
+        );
+    }
+    #[allow(dead_code)]
+    #[inline]
+    pub fn shader_meta(&self, handle: i32) -> &ShaderMeta {
+        self.ui.shader_meta(handle)
+    }
+    #[allow(dead_code)]
+    #[inline]
+    pub fn shader_stages(&self, handle: i32) -> Option<&[ResolvedStage]> {
+        self.ui.stages_slice(handle)
+    }
+    #[allow(dead_code)]
+    #[inline]
+    pub fn diffuse_group(&self, handle: i32) -> &wgpu::BindGroup {
+        if let Some(slot) = self.ui.shader_meta(handle).cinematic_slot
+            && let Some(groups) = self.ui.cinematic_groups(slot)
+        {
+            return &groups.world;
+        }
+        &self.ui.texture(handle).group.world
+    }
     #[allow(dead_code)]
     pub fn remap_shader(&mut self, old: &str, new: &str, time_offset: &str) {
-        let old_key = assets::shader_key(old);
+        let old_key = assets::shader_key_cow(old);
         if old_key.is_empty() {
             return;
         }
-        let new_key = assets::shader_key(new);
-        let new_handle = if new_key.is_empty() || new_key == old_key {
+        let new_key = assets::shader_key_cow(new);
+        let new_handle = if new_key.is_empty() || new_key.as_ref() == old_key.as_ref() {
             0
-        } else if let Some(&h) = self.lookup.get(&new_key).filter(|&&h| h > 0) {
+        } else if let Some(&h) = self.lookup.get(new_key.as_ref()).filter(|&&h| h > 0) {
             h
         } else {
             let ri = crate::IMPORTS.get();
@@ -1688,31 +2299,35 @@ impl Renderer {
             &new_key,
             new_handle,
             time_offset,
+            &self.ui.textures,
             &mut self.lookup,
             &mut self.ui.stages,
+            &mut self.ui.stages_vec,
+            &mut self.ui.shader_meta,
+            &self.materials,
             &mut self.autosprites,
             &mut self.shader_remaps,
             &mut self.remap_backups,
         );
     }
     fn shader_unremapped(&mut self, ri: &RefImport, name: &str, force_nomip: bool) -> i32 {
-        let key = assets::shader_key(name);
-        if let Some(&handle) = self.lookup.get(&key) {
+        let key = assets::shader_key_cow(name);
+        if let Some(&handle) = self.lookup.get(key.as_ref()) {
             return handle;
         }
         self.refresh_with(ri, name, force_nomip)
     }
     fn shader_with(&mut self, ri: &RefImport, name: &str, force_nomip: bool) -> i32 {
-        let key = assets::shader_key(name);
-        if let Some(&handle) = self.lookup.get(&key) {
+        let key = assets::shader_key_cow(name);
+        if let Some(&handle) = self.lookup.get(key.as_ref()) {
             return handle;
         }
-        if let Some(target) = self.shader_remaps.get(&key).cloned()
-            && target != key
+        if let Some(target) = self.shader_remaps.get(key.as_ref()).cloned()
+            && target != key.as_ref()
         {
             let handle = self.shader_unremapped(ri, &target, force_nomip);
             if handle > 0 {
-                self.lookup.insert(key, handle);
+                self.lookup.insert(key.into_owned(), handle);
                 return handle;
             }
         }
@@ -1733,7 +2348,7 @@ impl Renderer {
             .and_then(Option::as_ref)?;
         let material = self
             .materials
-            .get(&assets::shader_key(tex.name.to_str().ok()?));
+            .get(assets::shader_key_cow(tex.name.to_str().ok()?).as_ref());
         let scale = material.as_deref().map_or(1., |m| m.sprite_scale);
         let mode = material
             .as_deref()
@@ -1746,12 +2361,12 @@ impl Renderer {
         })
     }
     pub fn cached_shader(&self, name: &str) -> Option<bool> {
-        let key = assets::shader_key(name);
-        if let Some(&h) = self.lookup.get(&key) {
+        let key = assets::shader_key_cow(name);
+        if let Some(&h) = self.lookup.get(key.as_ref()) {
             return Some(h > 0);
         }
         self.shader_remaps
-            .get(&key)
+            .get(key.as_ref())
             .and_then(|target| self.lookup.get(target))
             .map(|&h| h > 0)
     }
@@ -1777,23 +2392,12 @@ impl Renderer {
         allow_picmip: bool,
         slot: Option<i32>,
     ) -> Option<i32> {
-        if matches!(
-            path.to_ascii_lowercase().as_str(),
-            "*white" | "$whiteimage" | "white"
-        ) {
+        if path.eq_ignore_ascii_case("*white")
+            || path.eq_ignore_ascii_case("$whiteimage")
+            || path.eq_ignore_ascii_case("white")
+        {
             let white = self.ui.white.group.clone();
-            store_texture(
-                &mut self.ui.textures,
-                &mut self.ui.free_slots,
-                &mut self.ui.texture_bytes,
-                name,
-                1,
-                1,
-                white,
-                [1.; 3],
-                0,
-                slot,
-            )
+            self.ui.store_slot(name, 1, 1, white, 0, slot)
         } else {
             let path_lower = path.to_ascii_lowercase();
             let do_picmip =
@@ -1810,12 +2414,10 @@ impl Renderer {
                     };
                     let groups = pw.groups.clone();
                     let logical_size = (pw.logical_w, pw.logical_h);
-                    let albedo = pw.albedo;
                     return self.ui.store_prewarmed_group(
                         name,
                         logical_size,
                         groups,
-                        albedo,
                         bytes,
                         None,
                     );
@@ -1854,7 +2456,6 @@ impl Renderer {
                 &chain.mip_offsets,
                 clamp,
                 logical_size,
-                chain.average_rgb,
                 slot,
             )?;
             if slot.is_none() && self.recording_ent_textures {
@@ -1878,7 +2479,7 @@ impl Renderer {
         }
     }
     pub fn refresh(&mut self, ri: &RefImport, name: &str) -> i32 {
-        self.refresh_with(ri, name, false)
+        self.refresh_with(ri, name, true)
     }
     fn refresh_with(&mut self, ri: &RefImport, name: &str, force_nomip: bool) -> i32 {
         let key = assets::shader_key(name);
@@ -1896,6 +2497,9 @@ impl Renderer {
                 .or(existing)
                 .unwrap_or(0);
             self.lookup.insert(key, handle);
+            if handle > 0 {
+                self.sync_shader_meta(handle);
+            }
             return handle;
         };
         let autosprite = material.autosprite;
@@ -1977,17 +2581,24 @@ impl Renderer {
                 handles,
             });
         }
-        self.ui.stages.insert(handle, stages);
+        self.ui.set_stages(handle, stages);
         if autosprite {
             self.autosprites.insert(handle);
+        } else {
+            self.autosprites.remove(&handle);
         }
         self.lookup.insert(key, handle);
+        self.sync_shader_meta(handle);
         handle
+    }
+    #[inline]
+    pub fn font_by_ptr(&self, ptr: *const fontheader_t) -> Option<&Font> {
+        lookup_font_by_ptr(&self.fonts, &self.fonts_by_ptr, ptr)
     }
     pub fn font(&mut self, ri: &RefImport, name: &str) -> *mut fontheader_t {
         let key = name.to_ascii_lowercase();
-        if let Some(font) = self.fonts.get_mut(&key) {
-            return ptr::from_mut(&mut *font.header);
+        if let Some(&idx) = self.fonts_by_name.get(&key) {
+            return ptr::from_mut(&mut *self.fonts[idx].header);
         }
         let mut handles = Vec::new();
         let Some(font) = Font::new(ri, name, |s| {
@@ -2002,8 +2613,13 @@ impl Renderer {
         for h in handles {
             self.font_handles.insert(h);
         }
-        let entry = self.fonts.entry(key).or_insert(font);
-        ptr::from_mut(&mut *entry.header)
+        insert_font_entry(
+            &mut self.fonts,
+            &mut self.fonts_by_name,
+            &mut self.fonts_by_ptr,
+            key,
+            font,
+        )
     }
     pub fn draw_string(
         &mut self,
@@ -2013,22 +2629,14 @@ impl Renderer {
         y: f32,
         scale: [f32; 2],
     ) {
-        let Some(font) = self.fonts.values().find(|f| std::ptr::eq(&*f.header, ptr)) else {
+        if !self.ui.visible || text.is_empty() || ptr.is_null() {
+            return;
+        }
+        let Some(&idx) = self.fonts_by_ptr.get(&(ptr as usize)) else {
             return;
         };
-        font.layout(text, |[dx, dy, w, h], uv, handle| {
-            self.ui.quad_sized(
-                [
-                    (x + dx) * scale[0],
-                    (y + dy) * scale[1],
-                    w * scale[0],
-                    h * scale[1],
-                ],
-                uv,
-                Picture::Glyph(handle),
-                [1., 0.],
-            );
-        });
+        let font = &self.fonts[idx];
+        self.ui.draw_font_string(font, text, x, y, scale);
     }
 }
 pub const EMPTY: *const c_char = c"".as_ptr();
@@ -2050,7 +2658,6 @@ mod tests {
             2,
             1,
             vec![255; 8],
-            [1.; 3],
             8,
             None,
         )
@@ -2066,7 +2673,6 @@ mod tests {
                 1,
                 1,
                 vec![9; 4],
-                [0.2; 3],
                 4,
                 Some(h),
             ),
@@ -2076,7 +2682,6 @@ mod tests {
         assert_eq!(texture_bytes, 4);
         let t = textures[h as usize].as_ref().unwrap();
         assert_eq!(t.group, vec![9; 4]);
-        assert_eq!(t.albedo, [0.2; 3]);
         assert_eq!(t.bytes, 4);
         assert_eq!((t.width, t.height, t.name.as_ptr()), (1, 1, name));
     }
@@ -2087,6 +2692,9 @@ mod tests {
         let mut free_slots = vec![];
         let mut texture_bytes = 0usize;
         let mut stages: HashMap<i32, Vec<ResolvedStage>> = HashMap::new();
+        let mut stages_vec: Vec<Option<Vec<ResolvedStage>>> = vec![];
+        let mut shader_meta: Vec<ShaderMeta> = vec![];
+        let materials = MaterialDb::from_map(assets::Materials::new());
         let mut extra_images: HashMap<(String, bool), i32> = HashMap::new();
         let mut lookup: HashMap<String, i32> = HashMap::new();
         let mut autosprites: HashSet<i32> = HashSet::new();
@@ -2103,12 +2711,12 @@ mod tests {
             1,
             1,
             0usize,
-            [1.; 3],
             4,
             None,
         )
         .unwrap();
         assert_eq!(white, 0);
+        set_meta_slot(&mut shader_meta, white, ShaderMeta::white_default());
 
         // Slot 1: map wall texture
         let wall1 = store_texture(
@@ -2119,13 +2727,21 @@ mod tests {
             64,
             64,
             1usize,
-            [0.5; 3],
             16384,
             None,
         )
         .unwrap();
         lookup.insert("textures/map1/wall".into(), wall1);
         autosprites.insert(wall1);
+        sync_shader_meta_slot(
+            &textures,
+            &stages_vec,
+            &autosprites,
+            &shader_remaps,
+            &materials,
+            &mut shader_meta,
+            wall1,
+        );
 
         // Slot 2: pinned font texture, referencing extra stage frame at slot 4
         let font = store_texture(
@@ -2136,7 +2752,6 @@ mod tests {
             256,
             256,
             2usize,
-            [1.; 3],
             262144,
             None,
         )
@@ -2153,14 +2768,15 @@ mod tests {
             128,
             128,
             3usize,
-            [0.4; 3],
             65536,
             None,
         )
         .unwrap();
         lookup.insert("textures/map1/crate".into(), crate_tex);
         extra_images.insert(("textures/map1/crate".into(), false), crate_tex);
-        stages.insert(
+        set_stage_slot(
+            &mut stages,
+            &mut stages_vec,
             crate_tex,
             vec![ResolvedStage {
                 definition: assets::Stage::default(),
@@ -2177,18 +2793,28 @@ mod tests {
             64,
             64,
             4usize,
-            [1.; 3],
             16384,
             None,
         )
         .unwrap();
         extra_images.insert(("gfx/fonts/facfont-20-glow".into(), false), font_stage);
-        stages.insert(
+        set_stage_slot(
+            &mut stages,
+            &mut stages_vec,
             font,
             vec![ResolvedStage {
                 definition: assets::Stage::default(),
                 handles: vec![font, font_stage],
             }],
+        );
+        sync_shader_meta_slot(
+            &textures,
+            &stages_vec,
+            &autosprites,
+            &shader_remaps,
+            &materials,
+            &mut shader_meta,
+            font,
         );
 
         // Slot 5: trailing map texture (should be truncated on reset)
@@ -2200,12 +2826,20 @@ mod tests {
             256,
             256,
             5usize,
-            [0.7; 3],
             262144,
             None,
         )
         .unwrap();
         lookup.insert("textures/map1/sky".into(), sky);
+        sync_shader_meta_slot(
+            &textures,
+            &stages_vec,
+            &autosprites,
+            &shader_remaps,
+            &materials,
+            &mut shader_meta,
+            sky,
+        );
         shader_remaps.insert("textures/map1/wall".into(), "textures/map1/crate".into());
 
         assert_eq!(texture_bytes, 4 + 16384 + 262144 + 65536 + 16384 + 262144);
@@ -2215,6 +2849,9 @@ mod tests {
             &mut free_slots,
             &mut texture_bytes,
             &mut stages,
+            &mut stages_vec,
+            &mut shader_meta,
+            &materials,
             &mut extra_images,
             &mut lookup,
             &mut autosprites,
@@ -2225,10 +2862,16 @@ mod tests {
 
         // Slot 0 (*white), slot 2 (font), and slot 4 (font stage frame) remain at exact handles.
         assert_eq!(textures.len(), 5);
+        assert_eq!(stages_vec.len(), 5);
+        assert_eq!(shader_meta.len(), 5);
         assert!(textures[0].is_some());
         assert!(textures[1].is_none());
+        assert!(stages_vec[1].is_none());
+        assert_eq!(shader_meta[1], ShaderMeta::white_default());
         assert_eq!(textures[font as usize].as_ref().unwrap().group, 2);
+        assert!(stages_vec[font as usize].is_some());
         assert!(textures[3].is_none());
+        assert!(stages_vec[3].is_none());
         assert_eq!(textures[font_stage as usize].as_ref().unwrap().group, 4);
         assert_eq!(texture_bytes, 4 + 262144 + 16384);
         assert_eq!(free_slots, vec![3, 1]);
@@ -2252,7 +2895,6 @@ mod tests {
                 32,
                 32,
                 100 + map_idx,
-                [0.5; 3],
                 4096,
                 None,
             )
@@ -2265,7 +2907,6 @@ mod tests {
                 32,
                 32,
                 200 + map_idx,
-                [0.5; 3],
                 4096,
                 None,
             )
@@ -2279,6 +2920,9 @@ mod tests {
                 &mut free_slots,
                 &mut texture_bytes,
                 &mut stages,
+                &mut stages_vec,
+                &mut shader_meta,
+                &materials,
                 &mut extra_images,
                 &mut lookup,
                 &mut autosprites,
@@ -2287,6 +2931,8 @@ mod tests {
                 &font_handles,
             );
             assert_eq!(textures.len(), 5);
+            assert_eq!(stages_vec.len(), 5);
+            assert_eq!(shader_meta.len(), 5);
             assert_eq!(texture_bytes, 4 + 262144 + 16384);
         }
     }
@@ -2336,38 +2982,87 @@ mod tests {
 
     #[test]
     fn remap_shader_updates_lookup_and_stages_and_restores() {
+        let mut textures: Vec<Option<Texture<usize>>> = (0..31).map(|_| None).collect();
+        for (h, name) in [(10usize, "wall_a"), (20, "wall_b"), (30, "wall_c")] {
+            textures[h] = Some(Texture {
+                name: CString::new(name).unwrap(),
+                width: 64,
+                height: 64,
+                bytes: 0,
+                group: h,
+            });
+        }
+        let mut mat_map = assets::Materials::new();
+        mat_map.insert(
+            "wall_a".into(),
+            assets::Material {
+                cull: assets::CullMode::Back,
+                polygon_offset: false,
+                ..Default::default()
+            },
+        );
+        mat_map.insert(
+            "wall_b".into(),
+            assets::Material {
+                cull: assets::CullMode::None,
+                polygon_offset: true,
+                autosprite: true,
+                deforms: vec![assets::Deform::AutoSprite],
+                ..Default::default()
+            },
+        );
+        let materials = MaterialDb::from_map(mat_map);
         let mut lookup = HashMap::from([
             ("wall_a".to_string(), 10),
             ("wall_b".to_string(), 20),
             ("wall_c".to_string(), 30),
         ]);
-        let mut stages: HashMap<i32, Vec<ResolvedStage>> = HashMap::from([
-            (
-                10,
-                vec![ResolvedStage {
-                    definition: assets::Stage {
-                        fps: 2.,
-                        phase: 0.5,
-                        ..Default::default()
-                    },
-                    handles: vec![10],
-                }],
-            ),
-            (
-                20,
-                vec![ResolvedStage {
-                    definition: assets::Stage {
-                        fps: 4.,
-                        phase: 1.0,
-                        ..Default::default()
-                    },
-                    handles: vec![20, 21],
-                }],
-            ),
-        ]);
+        let mut stages: HashMap<i32, Vec<ResolvedStage>> = HashMap::new();
+        let mut stages_vec: Vec<Option<Vec<ResolvedStage>>> = vec![None; 31];
+        set_stage_slot(
+            &mut stages,
+            &mut stages_vec,
+            10,
+            vec![ResolvedStage {
+                definition: assets::Stage {
+                    fps: 2.,
+                    phase: 0.5,
+                    blend: Blend::OPAQUE,
+                    ..Default::default()
+                },
+                handles: vec![10],
+            }],
+        );
+        set_stage_slot(
+            &mut stages,
+            &mut stages_vec,
+            20,
+            vec![ResolvedStage {
+                definition: assets::Stage {
+                    fps: 4.,
+                    phase: 1.0,
+                    blend: Blend::ALPHA,
+                    tc_gen: assets::TcGen::Environment,
+                    ..Default::default()
+                },
+                handles: vec![20, 21],
+            }],
+        );
         let mut autosprites = HashSet::from([20]);
         let mut shader_remaps = HashMap::new();
         let mut remap_backups = HashMap::new();
+        let mut shader_meta = vec![ShaderMeta::white_default(); 31];
+        for h in [10, 20, 30] {
+            sync_shader_meta_slot(
+                &textures,
+                &stages_vec,
+                &autosprites,
+                &shader_remaps,
+                &materials,
+                &mut shader_meta,
+                h,
+            );
+        }
 
         // Remap wall_a -> wall_b with timeOffset 0.25.
         apply_shader_remap(
@@ -2375,8 +3070,12 @@ mod tests {
             "wall_b",
             20,
             "0.25",
+            &textures,
             &mut lookup,
             &mut stages,
+            &mut stages_vec,
+            &mut shader_meta,
+            &materials,
             &mut autosprites,
             &mut shader_remaps,
             &mut remap_backups,
@@ -2384,8 +3083,16 @@ mod tests {
         assert_eq!(lookup["wall_a"], 20);
         assert_eq!(shader_remaps["wall_a"], "wall_b");
         assert_eq!(stages[&10][0].handles, vec![20, 21]);
+        assert_eq!(stages_vec[10].as_ref().unwrap()[0].handles, vec![20, 21]);
         assert!((stages[&10][0].definition.phase - 0.75).abs() < 1e-6);
         assert!(autosprites.contains(&10));
+        assert_eq!(shader_meta[10].cull, assets::CullMode::None);
+        assert!(shader_meta[10].polygon_offset);
+        assert!(shader_meta[10].transparent);
+        assert!(shader_meta[10].is_autosprite);
+        assert!(shader_meta[10].has_any_deform);
+        assert!(shader_meta[10].has_cpu_deform);
+        assert!(shader_meta[10].has_env_tcgen);
 
         // Re-remap wall_a -> plain texture wall_c (no stages entry).
         apply_shader_remap(
@@ -2393,15 +3100,25 @@ mod tests {
             "wall_c",
             30,
             "0",
+            &textures,
             &mut lookup,
             &mut stages,
+            &mut stages_vec,
+            &mut shader_meta,
+            &materials,
             &mut autosprites,
             &mut shader_remaps,
             &mut remap_backups,
         );
         assert_eq!(lookup["wall_a"], 30);
         assert_eq!(stages[&10][0].handles, vec![30]);
+        assert_eq!(stages_vec[10].as_ref().unwrap()[0].handles, vec![30]);
         assert!(!autosprites.contains(&10));
+        assert_eq!(shader_meta[10].cull, assets::CullMode::Back);
+        assert!(!shader_meta[10].polygon_offset);
+        assert!(!shader_meta[10].transparent);
+        assert!(!shader_meta[10].is_autosprite);
+        assert!(!shader_meta[10].has_any_deform);
 
         // Restore via old == new.
         apply_shader_remap(
@@ -2409,8 +3126,12 @@ mod tests {
             "wall_a",
             0,
             "0",
+            &textures,
             &mut lookup,
             &mut stages,
+            &mut stages_vec,
+            &mut shader_meta,
+            &materials,
             &mut autosprites,
             &mut shader_remaps,
             &mut remap_backups,
@@ -2418,7 +3139,11 @@ mod tests {
         assert_eq!(lookup["wall_a"], 10);
         assert!(!shader_remaps.contains_key("wall_a"));
         assert_eq!(stages[&10][0].handles, vec![10]);
+        assert_eq!(stages_vec[10].as_ref().unwrap()[0].handles, vec![10]);
         assert!((stages[&10][0].definition.phase - 0.5).abs() < 1e-6);
+        assert_eq!(shader_meta[10].cull, assets::CullMode::Back);
+        assert!(!shader_meta[10].transparent);
+        assert!(!shader_meta[10].has_env_tcgen);
 
         // Remap again, then restore via empty new string.
         apply_shader_remap(
@@ -2426,26 +3151,282 @@ mod tests {
             "wall_b",
             20,
             "0",
+            &textures,
             &mut lookup,
             &mut stages,
+            &mut stages_vec,
+            &mut shader_meta,
+            &materials,
             &mut autosprites,
             &mut shader_remaps,
             &mut remap_backups,
         );
         assert_eq!(lookup["wall_a"], 20);
+        assert!(shader_meta[10].transparent);
         apply_shader_remap(
             "wall_a",
             "",
             0,
             "",
+            &textures,
             &mut lookup,
             &mut stages,
+            &mut stages_vec,
+            &mut shader_meta,
+            &materials,
             &mut autosprites,
             &mut shader_remaps,
             &mut remap_backups,
         );
         assert_eq!(lookup["wall_a"], 10);
         assert!(!shader_remaps.contains_key("wall_a"));
+        assert!(!shader_meta[10].transparent);
+    }
+
+    #[test]
+    fn shader_meta_tracks_store_cinematic_deforms_and_reset() {
+        let mut textures = vec![];
+        let mut free_slots = vec![];
+        let mut texture_bytes = 0usize;
+        let mut stages: HashMap<i32, Vec<ResolvedStage>> = HashMap::new();
+        let mut stages_vec: Vec<Option<Vec<ResolvedStage>>> = vec![];
+        let mut shader_meta: Vec<ShaderMeta> = vec![];
+        let mut lookup: HashMap<String, i32> = HashMap::new();
+        let mut extra_images: HashMap<(String, bool), i32> = HashMap::new();
+        let mut autosprites: HashSet<i32> = HashSet::new();
+        let mut shader_remaps: HashMap<String, String> = HashMap::new();
+        let mut remap_backups: HashMap<String, RemapBackup> = HashMap::new();
+        let mut font_handles: HashSet<i32> = HashSet::new();
+
+        let mut mat_map = assets::Materials::new();
+        mat_map.insert(
+            "textures/water_move".into(),
+            assets::Material {
+                cull: assets::CullMode::None,
+                polygon_offset: true,
+                deforms: vec![assets::Deform::Move {
+                    dir: [0., 0., 1.],
+                    wave: assets::Wave {
+                        shape: assets::WaveShape::Sin,
+                        base: 0.,
+                        amplitude: 2.,
+                        phase: 0.,
+                        frequency: 1.,
+                    },
+                }],
+                ..Default::default()
+            },
+        );
+        let materials = MaterialDb::from_map(mat_map);
+
+        // Slot 0: *white
+        let white = store_texture(
+            &mut textures,
+            &mut free_slots,
+            &mut texture_bytes,
+            "*white",
+            1,
+            1,
+            0usize,
+            4,
+            None,
+        )
+        .unwrap();
+        set_meta_slot(&mut shader_meta, white, ShaderMeta::white_default());
+        assert_eq!(shader_meta[0].cinematic_slot, None);
+
+        // Slot 1: GPU-only move deform + lightmap tcGen
+        let water = store_texture(
+            &mut textures,
+            &mut free_slots,
+            &mut texture_bytes,
+            "textures/water_move",
+            64,
+            64,
+            1usize,
+            16384,
+            None,
+        )
+        .unwrap();
+        lookup.insert("textures/water_move".into(), water);
+        set_stage_slot(
+            &mut stages,
+            &mut stages_vec,
+            water,
+            vec![ResolvedStage {
+                definition: assets::Stage {
+                    blend: Blend::ALPHA,
+                    tc_gen: assets::TcGen::Lightmap,
+                    ..Default::default()
+                },
+                handles: vec![water],
+            }],
+        );
+        sync_shader_meta_slot(
+            &textures,
+            &stages_vec,
+            &autosprites,
+            &shader_remaps,
+            &materials,
+            &mut shader_meta,
+            water,
+        );
+        assert_eq!(shader_meta[water as usize].cull, assets::CullMode::None);
+        assert!(shader_meta[water as usize].polygon_offset);
+        assert!(shader_meta[water as usize].transparent);
+        assert!(shader_meta[water as usize].has_any_deform);
+        assert!(!shader_meta[water as usize].has_cpu_deform);
+        assert!(!shader_meta[water as usize].is_autosprite);
+        assert!(shader_meta[water as usize].has_tcgen_lightmap);
+        assert!(!shader_meta[water as usize].has_env_tcgen);
+        assert_eq!(shader_meta[water as usize].cinematic_slot, None);
+
+        // Slot 2: pinned font remapped to water before reset, must restore meta on reset.
+        let font = store_texture(
+            &mut textures,
+            &mut free_slots,
+            &mut texture_bytes,
+            "gfx/fonts/verdana-14",
+            256,
+            256,
+            2usize,
+            262144,
+            None,
+        )
+        .unwrap();
+        font_handles.insert(font);
+        lookup.insert("gfx/fonts/verdana-14".into(), font);
+        sync_shader_meta_slot(
+            &textures,
+            &stages_vec,
+            &autosprites,
+            &shader_remaps,
+            &materials,
+            &mut shader_meta,
+            font,
+        );
+        apply_shader_remap(
+            "gfx/fonts/verdana-14",
+            "textures/water_move",
+            water,
+            "0",
+            &textures,
+            &mut lookup,
+            &mut stages,
+            &mut stages_vec,
+            &mut shader_meta,
+            &materials,
+            &mut autosprites,
+            &mut shader_remaps,
+            &mut remap_backups,
+        );
+        assert!(shader_meta[font as usize].transparent);
+        assert!(shader_meta[font as usize].has_any_deform);
+
+        // Slot 3: cinematic scratch texture
+        let cin = store_texture(
+            &mut textures,
+            &mut free_slots,
+            &mut texture_bytes,
+            "*scratch2",
+            128,
+            128,
+            3usize,
+            65536,
+            None,
+        )
+        .unwrap();
+        sync_shader_meta_slot(
+            &textures,
+            &stages_vec,
+            &autosprites,
+            &shader_remaps,
+            &materials,
+            &mut shader_meta,
+            cin,
+        );
+        assert_eq!(shader_meta[cin as usize].cinematic_slot, Some(2));
+        assert_eq!(parse_cinematic_slot(3, "scratchImage7"), Some(7));
+        assert_eq!(parse_cinematic_slot(0, "*scratch0"), None);
+
+        reset_shader_state(
+            &mut textures,
+            &mut free_slots,
+            &mut texture_bytes,
+            &mut stages,
+            &mut stages_vec,
+            &mut shader_meta,
+            &materials,
+            &mut extra_images,
+            &mut lookup,
+            &mut autosprites,
+            &mut shader_remaps,
+            &mut remap_backups,
+            &font_handles,
+        );
+
+        // Trailing cinematic slot 3 truncated; water slot 1 cleared; font slot 2 restored.
+        assert_eq!(textures.len(), 3);
+        assert_eq!(stages_vec.len(), 3);
+        assert_eq!(shader_meta.len(), 3);
+        assert_eq!(shader_meta[water as usize], ShaderMeta::white_default());
+        assert!(!shader_meta[font as usize].transparent);
+        assert!(!shader_meta[font as usize].has_any_deform);
+        assert_eq!(shader_meta[font as usize].cull, assets::CullMode::Back);
+    }
+
+    #[test]
+    fn fonts_by_ptr_lookup_is_stable_across_vec_growth() {
+        use std::sync::OnceLock;
+        static FONT_FILE: OnceLock<Vec<u8>> = OnceLock::new();
+        let _ = FONT_FILE.get_or_init(|| {
+            let mut s = String::from("RitFont\nheight 14\naspect 1\nindirections {\n");
+            for _ in 0..256 {
+                s.push_str("0 ");
+            }
+            s.push_str("\n}\nlocations {\n");
+            for _ in 0..256 {
+                s.push_str("{ 0 0 8 14 } ");
+            }
+            s.push_str("\n}\n");
+            s.into_bytes()
+        });
+        unsafe extern "C" fn read_font(
+            _name: *const c_char,
+            buf: *mut *mut std::ffi::c_void,
+        ) -> std::ffi::c_long {
+            let data = FONT_FILE.get().unwrap();
+            if !buf.is_null() {
+                unsafe { buf.write(data.as_ptr().cast_mut().cast()) };
+            }
+            data.len() as std::ffi::c_long
+        }
+        unsafe extern "C" fn free_font(_buf: *mut std::ffi::c_void) {}
+
+        let mut ri: RefImport = unsafe { std::mem::zeroed() };
+        ri.FS_ReadFile = Some(read_font);
+        ri.FS_FreeFile = Some(free_font);
+
+        let mut fonts = Vec::new();
+        let mut fonts_by_name = HashMap::new();
+        let mut fonts_by_ptr = HashMap::new();
+        let mut ptrs = Vec::new();
+
+        for i in 0..16 {
+            let name = format!("font-{i}");
+            let font = Font::new(&ri, &name, |_| i + 1).expect("valid font");
+            let p =
+                insert_font_entry(&mut fonts, &mut fonts_by_name, &mut fonts_by_ptr, name, font);
+            ptrs.push(p);
+        }
+
+        assert!(lookup_font_by_ptr(&fonts, &fonts_by_ptr, ptr::null()).is_none());
+        for (i, &p) in ptrs.iter().enumerate() {
+            let found = lookup_font_by_ptr(&fonts, &fonts_by_ptr, p).expect("font ptr hit");
+            assert_eq!(found.height(), 14.0);
+            assert!(ptr::eq(&*found.header, p));
+            assert_eq!(fonts_by_name[&format!("font-{i}")], i);
+        }
     }
 
     #[test]

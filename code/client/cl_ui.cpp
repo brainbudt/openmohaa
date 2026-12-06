@@ -51,8 +51,14 @@ static UIFloatingConsole   *developer_console;
 static FakkMiniconsole     *mini_console;
 static UIGMBox             *gmbox;
 static UIDMBox             *dmbox;
+extern unsigned int ui_menuGeneration;
+extern unsigned int ui_widgetVisGeneration;
+extern void         UI_Reset2DStateCache(void);
+
 static View3D              *view3d;
 static Menu                *mainmenu;
+static Menu                *dm_mainmenu;
+static unsigned int         ui_cachedMenuGen;
 static Menu                *hud_weapons;
 static Menu                *hud_items;
 static Menu                *hud_health;
@@ -1252,6 +1258,123 @@ void UI_GetHighResolutionScale(vec2_t scale)
     }
 }
 
+struct uiHudVisEntry_t {
+    Menu  *menu    = NULL;
+    int8_t visible = -1; // -1 = unknown/dirty, 0 = hidden, 1 = shown
+};
+
+struct uiHudVisCache_t {
+    uiHudVisEntry_t crosshair;
+    uiHudVisEntry_t weapons;
+    uiHudVisEntry_t items;
+    uiHudVisEntry_t health;
+    uiHudVisEntry_t ammo;
+    uiHudVisEntry_t compass;
+    uiHudVisEntry_t boss;
+    uiHudVisEntry_t scoreboard;
+    int8_t          hudListState           = -1;
+    bool            ammoNameValid          = false;
+    char            lastWeaponName[128]    = {0};
+    bool            hudStateValid          = false;
+    unsigned int    lastVisGen             = 0;
+    qboolean        lastUiHud              = qfalse;
+    connstate_t     lastConnState          = CA_UNINITIALIZED;
+    bool            lastLetterbox          = false;
+    bool            lastFullscreenMenu     = false;
+    qboolean        lastServerLoading      = qfalse;
+    int             lastPmFlags            = 0;
+    int             lastCrosshairStat      = 0;
+    int             lastWeaponsStat        = 0;
+    int             lastEquippedStat       = 0;
+    int             lastActiveWeapon       = 0;
+    int             lastGameStateDataCount = -1;
+    int             lastExecutedServerCmd  = -1;
+    int             lastUiCrosshair        = 0;
+    int             lastUiWeaponsBar       = 0;
+    int             lastUiItemsBar         = 0;
+    int             lastUiCompass          = 0;
+    Menu           *lastScoreboardMenu     = NULL;
+    bool            lastScoreboardVis      = false;
+    FakkMiniconsole *lastMiniConsole       = NULL;
+    int8_t          lastMiniConsoleShow    = -1;
+    UIGMBox        *lastGmbox              = NULL;
+    UIDMBox        *lastDmbox              = NULL;
+    bool            mainMenuStateValid     = false;
+    Menu           *lastMainMenu           = NULL;
+    bool            lastMainInGame         = false;
+    int             lastSaveModCount       = -1;
+    int             lastSaveCheckTime      = -1000;
+    int             lastAllowVote          = -1;
+    bool            lastVoteActive         = false;
+    int             lastVoted              = -1;
+    unsigned int    lastMainMenuGen        = 0;
+};
+
+static uiHudVisCache_t s_hudVis;
+
+static void UI_ResetHudVisCache(void)
+{
+    s_hudVis.crosshair          = {NULL, -1};
+    s_hudVis.weapons            = {NULL, -1};
+    s_hudVis.items              = {NULL, -1};
+    s_hudVis.health             = {NULL, -1};
+    s_hudVis.ammo               = {NULL, -1};
+    s_hudVis.compass            = {NULL, -1};
+    s_hudVis.boss               = {NULL, -1};
+    s_hudVis.scoreboard         = {NULL, -1};
+    s_hudVis.hudListState       = -1;
+    s_hudVis.ammoNameValid      = false;
+    s_hudVis.lastWeaponName[0]  = '\0';
+    s_hudVis.hudStateValid      = false;
+    s_hudVis.lastMiniConsole    = NULL;
+    s_hudVis.lastMiniConsoleShow = -1;
+    s_hudVis.lastGmbox          = NULL;
+    s_hudVis.lastDmbox          = NULL;
+    s_hudVis.mainMenuStateValid = false;
+}
+
+static void UI_SyncMenuCache(void)
+{
+    if (ui_cachedMenuGen != ui_menuGeneration) {
+        mainmenu         = menuManager.FindMenu("main");
+        dm_mainmenu      = menuManager.FindMenu("dm_main");
+        ui_cachedMenuGen = ui_menuGeneration;
+        UI_ResetHudVisCache();
+    }
+}
+
+static void UI_SetHudMenuVisible(Menu *menu, bool show, uiHudVisEntry_t& cache)
+{
+    if (!menu) {
+        cache.menu    = NULL;
+        cache.visible = -1;
+        return;
+    }
+
+    const int8_t desired = show ? 1 : 0;
+    if (cache.menu == menu && cache.visible == desired) {
+        const bool currentlyVisible = menu->isVisible() != qfalse;
+        if (currentlyVisible == show) {
+            return;
+        }
+        if (show) {
+            UIWidget *container = menu->GetContainerWidget();
+            if (!container || !container->isEnabled()) {
+                return;
+            }
+        }
+    }
+
+    if (show) {
+        menu->ForceShow();
+    } else {
+        menu->ForceHide();
+    }
+
+    cache.menu    = menu;
+    cache.visible = desired;
+}
+
 /*
 ====================
 UI_ShowHudList
@@ -1276,6 +1399,42 @@ void UI_HideHudList(void)
     }
 }
 
+static void UI_SetHudListVisible(bool show)
+{
+    const int    n       = hudList.NumObjects();
+    const int8_t desired = show ? 1 : 0;
+
+    if (n == 0) {
+        s_hudVis.hudListState = desired;
+        return;
+    }
+
+    if (s_hudVis.hudListState == desired) {
+        for (int i = 1; i <= n; i++) {
+            Menu      *menu             = hudList.ObjectAt(i);
+            const bool currentlyVisible = menu->isVisible() != qfalse;
+            if (currentlyVisible != show) {
+                if (show) {
+                    UIWidget *container = menu->GetContainerWidget();
+                    if (container && container->isEnabled()) {
+                        menu->ForceShow();
+                    }
+                } else {
+                    menu->ForceHide();
+                }
+            }
+        }
+        return;
+    }
+
+    if (show) {
+        UI_ShowHudList();
+    } else {
+        UI_HideHudList();
+    }
+    s_hudVis.hudListState = desired;
+}
+
 /*
 ====================
 UI_DisplayHudList
@@ -1283,6 +1442,7 @@ UI_DisplayHudList
 */
 void UI_DisplayHudList(void)
 {
+    UI_Reset2DStateCache();
     for (int i = 1; i <= hudList.NumObjects(); i++) {
         Menu     *pMenu   = hudList.ObjectAt(i);
         UIWidget *pWidget = pMenu->GetContainerWidget();
@@ -1448,13 +1608,17 @@ UI_UpdateContinueGame
 */
 void UI_UpdateContinueGame(void)
 {
-    cvar_t     *var;
-    const char *name;
-    const char *archive_name;
-    int         length;
-    Event      *event;
+    static cvar_t *s_lastSaveCvar = NULL;
+    cvar_t        *var;
+    const char    *name;
+    const char    *archive_name;
+    int            length;
+    Event         *event;
 
-    var  = Cvar_Get("g_lastsave", "", 0);
+    if (!s_lastSaveCvar || !s_lastSaveCvar->name) {
+        s_lastSaveCvar = Cvar_Get("g_lastsave", "", 0);
+    }
+    var  = s_lastSaveCvar;
     name = var->string;
 
     if (*name) {
@@ -1721,6 +1885,7 @@ void UI_ClearBackground(void)
     re.SetColor(g_color_table[0]);
     re.DrawBox(0, 0, uid.vidWidth, uid.vidHeight);
     re.SetColor(NULL);
+    UI_Reset2DStateCache();
 }
 
 /*
@@ -1833,11 +1998,13 @@ void UI_Update(void)
     re.SetRenderTime(cls.realtime);
     CL_FillUIDef();
     uWinMan.ServiceEvents();
+    UI_SyncMenuCache();
 
     //
     // draw the base HUD when in-game
     //
     if (cls.no_menus && clc.state == CA_ACTIVE) {
+        UI_Reset2DStateCache();
         view3d->setShow(true);
         frame = uWinMan.getFrame();
         view3d->Display(frame, 1.0);
@@ -1845,21 +2012,21 @@ void UI_Update(void)
         if (ui_hud && !view3d->LetterboxActive()) {
             // draw the health hud
             if (hud_health) {
-                hud_health->ForceShow();
+                UI_SetHudMenuVisible(hud_health, true, s_hudVis.health);
                 frame = uWinMan.getFrame();
                 hud_health->GetContainerWidget()->Display(frame, 1.0);
             }
 
             // draw the ammo hud
             if (hud_ammo) {
-                hud_ammo->ForceShow();
+                UI_SetHudMenuVisible(hud_ammo, true, s_hudVis.ammo);
                 frame = uWinMan.getFrame();
                 hud_ammo->GetContainerWidget()->Display(frame, 1.0);
             }
 
             // draw the compass hud
             if (hud_compass) {
-                hud_compass->ForceShow();
+                UI_SetHudMenuVisible(hud_compass, true, s_hudVis.compass);
                 frame = uWinMan.getFrame();
                 hud_compass->GetContainerWidget()->Display(frame, 1.0);
             }
@@ -1868,31 +2035,79 @@ void UI_Update(void)
         return;
     }
 
-    if (fakk_console) {
-        if (ui_minicon->integer) {
-            // toggle the mini-console
-            if (mini_console) {
-                mini_console->setRealShow(fakk_console->getShow() ^ 1);
-            }
-        } else if (mini_console) {
-            mini_console->setRealShow(false);
+    if (fakk_console && mini_console) {
+        const bool   wantMiniShow = ui_minicon->integer ? (!fakk_console->getShow()) : false;
+        const int8_t desiredMini  = wantMiniShow ? 1 : 0;
+        if (s_hudVis.lastMiniConsole != mini_console || s_hudVis.lastMiniConsoleShow != desiredMini) {
+            mini_console->setRealShow(wantMiniShow);
+            s_hudVis.lastMiniConsole     = mini_console;
+            s_hudVis.lastMiniConsoleShow = desiredMini;
         }
     }
 
-    if (gmbox) {
+    if (gmbox && s_hudVis.lastGmbox != gmbox) {
         gmbox->setRealShow(true);
+        s_hudVis.lastGmbox = gmbox;
     }
 
-    if (dmbox) {
+    if (dmbox && s_hudVis.lastDmbox != dmbox) {
         dmbox->setRealShow(true);
+        s_hudVis.lastDmbox = dmbox;
     }
 
     currentMenu = menuManager.CurrentMenu();
 
-    if (currentMenu == menuManager.FindMenu("main")) {
-        UI_MainMenuWidgetsUpdate();
-    } else if (currentMenu == menuManager.FindMenu("dm_main")) {
-        UI_MultiplayerMainMenuWidgetsUpdate();
+    if (currentMenu) {
+        if (currentMenu == mainmenu || currentMenu == dm_mainmenu) {
+            static cvar_t *s_lastSaveVar  = NULL;
+            static cvar_t *s_allowVoteVar = NULL;
+            if (!s_lastSaveVar || !s_lastSaveVar->name) {
+                s_lastSaveVar = Cvar_Get("g_lastsave", "", 0);
+            }
+            const bool inGame      = (clc.state > CA_PRIMED);
+            const int  saveModCnt  = s_lastSaveVar ? s_lastSaveVar->modificationCount : 0;
+            const bool savePeriodic = (cls.realtime - s_hudVis.lastSaveCheckTime >= 250)
+                                   || (cls.realtime < s_hudVis.lastSaveCheckTime);
+
+            if (currentMenu == mainmenu) {
+                if (!s_hudVis.mainMenuStateValid || s_hudVis.lastMainMenu != mainmenu
+                    || s_hudVis.lastMainInGame != inGame || s_hudVis.lastSaveModCount != saveModCnt
+                    || s_hudVis.lastMainMenuGen != ui_menuGeneration || savePeriodic) {
+                    UI_MainMenuWidgetsUpdate();
+                    s_hudVis.mainMenuStateValid = true;
+                    s_hudVis.lastMainMenu       = mainmenu;
+                    s_hudVis.lastMainInGame     = inGame;
+                    s_hudVis.lastSaveModCount   = saveModCnt;
+                    s_hudVis.lastSaveCheckTime  = cls.realtime;
+                    s_hudVis.lastMainMenuGen    = ui_menuGeneration;
+                }
+            } else {
+                if (!s_allowVoteVar || !s_allowVoteVar->name) {
+                    s_allowVoteVar = Cvar_Get("cg_allowvote", "1", 0);
+                }
+                const int  allowVote  = s_allowVoteVar ? s_allowVoteVar->integer : 1;
+                const bool voteActive = atoi(CL_ConfigString(CS_VOTE_TIME)) != 0;
+                const int  voted      = cl.snap.ps.voted;
+                if (!s_hudVis.mainMenuStateValid || s_hudVis.lastMainMenu != dm_mainmenu
+                    || s_hudVis.lastAllowVote != allowVote || s_hudVis.lastVoteActive != voteActive
+                    || s_hudVis.lastVoted != voted || s_hudVis.lastSaveModCount != saveModCnt
+                    || s_hudVis.lastMainMenuGen != ui_menuGeneration || savePeriodic) {
+                    UI_MultiplayerMainMenuWidgetsUpdate();
+                    s_hudVis.mainMenuStateValid = true;
+                    s_hudVis.lastMainMenu       = dm_mainmenu;
+                    s_hudVis.lastAllowVote      = allowVote;
+                    s_hudVis.lastVoteActive     = voteActive;
+                    s_hudVis.lastVoted          = voted;
+                    s_hudVis.lastSaveModCount   = saveModCnt;
+                    s_hudVis.lastSaveCheckTime  = cls.realtime;
+                    s_hudVis.lastMainMenuGen    = ui_menuGeneration;
+                }
+            }
+        } else {
+            s_hudVis.mainMenuStateValid = false;
+        }
+    } else {
+        s_hudVis.mainMenuStateValid = false;
     }
 
     // don't care about the intro
@@ -1937,8 +2152,12 @@ void UI_Update(void)
                 view3d->setShow(false);
                 UI_ClearBackground();
             } else if (clc.state == CA_ACTIVE || clc.state == CA_CINEMATIC) {
-                Com_FakeUnpause();
-                view3d->setShow(true);
+                if (paused && paused->integer >= 2) {
+                    Com_FakeUnpause();
+                }
+                if (!view3d->getShow()) {
+                    view3d->setShow(true);
+                }
             } else {
                 UI_ClearBackground();
                 view3d->setShow(false);
@@ -1975,41 +2194,76 @@ void UI_Update(void)
         }
     }
 
-    // Hide the HUD when necessary
-    if (!ui_hud || clc.state != CA_ACTIVE || view3d->LetterboxActive() || (currentMenu && currentMenu->isFullscreen())
-        || server_loading || ((cl.snap.ps.pm_flags & PMF_NO_HUD) || (cl.snap.ps.pm_flags & PMF_INTERMISSION))) {
+    const bool letterboxActive = view3d->LetterboxActive() != qfalse;
+    const bool fullscreenMenu  = currentMenu && currentMenu->isFullscreen();
+    const bool scoreboardVis   = scoreboardlist && scoreboardlist->IsVisible();
+    const int  activeWeapon    = cl.snap.ps.activeItems[ITEM_WEAPON];
+    const int  bossHealth      = cl.snap.ps.stats[STAT_BOSSHEALTH];
+    const int  uiCrosshairVal  = ui_crosshair->integer;
+    const int  uiWeaponsBarVal = ui_weaponsbar->integer;
+    const int  uiItemsBarVal   = ui_itemsbar->integer;
+    const int  uiCompassVal    = ui_compass->integer;
+    const bool canCacheHud     = (ui_weapHudTime == 0) && (ui_itemHudTime == 0)
+                              && (uiWeaponsBarVal != 2) && (uiWeaponsBarVal != 3)
+                              && (bossHealth <= 0);
+
+    const bool hudUnchanged = canCacheHud && s_hudVis.hudStateValid
+        && s_hudVis.lastVisGen == ui_widgetVisGeneration
+        && s_hudVis.lastUiHud == ui_hud
+        && s_hudVis.lastConnState == clc.state
+        && s_hudVis.lastLetterbox == letterboxActive
+        && s_hudVis.lastFullscreenMenu == fullscreenMenu
+        && s_hudVis.lastServerLoading == server_loading
+        && s_hudVis.lastPmFlags == cl.snap.ps.pm_flags
+        && s_hudVis.lastCrosshairStat == cl.snap.ps.stats[STAT_CROSSHAIR]
+        && s_hudVis.lastWeaponsStat == cl.snap.ps.stats[STAT_WEAPONS]
+        && s_hudVis.lastEquippedStat == cl.snap.ps.stats[STAT_EQUIPPED_WEAPON]
+        && s_hudVis.lastActiveWeapon == activeWeapon
+        && s_hudVis.lastGameStateDataCount == cl.gameState.dataCount
+        && s_hudVis.lastExecutedServerCmd == clc.lastExecutedServerCommand
+        && s_hudVis.lastUiCrosshair == uiCrosshairVal
+        && s_hudVis.lastUiWeaponsBar == uiWeaponsBarVal
+        && s_hudVis.lastUiItemsBar == uiItemsBarVal
+        && s_hudVis.lastUiCompass == uiCompassVal
+        && s_hudVis.lastScoreboardMenu == scoreboard_menu
+        && s_hudVis.lastScoreboardVis == scoreboardVis;
+
+    if (!hudUnchanged) {
+        // Hide the HUD when necessary
+        if (!ui_hud || clc.state != CA_ACTIVE || letterboxActive || fullscreenMenu
+            || server_loading || ((cl.snap.ps.pm_flags & PMF_NO_HUD) || (cl.snap.ps.pm_flags & PMF_INTERMISSION))) {
         if (crosshairhud) {
-            crosshairhud->ForceHide();
+            UI_SetHudMenuVisible(crosshairhud, false, s_hudVis.crosshair);
         }
         if (hud_weapons) {
-            hud_weapons->ForceHide();
+            UI_SetHudMenuVisible(hud_weapons, false, s_hudVis.weapons);
             ui_weapHudTime = 0;
         }
         if (hud_items) {
-            hud_items->ForceHide();
+            UI_SetHudMenuVisible(hud_items, false, s_hudVis.items);
             ui_itemHudTime = 0;
         }
         if (hud_health) {
-            hud_health->ForceHide();
+            UI_SetHudMenuVisible(hud_health, false, s_hudVis.health);
         }
         if (hud_ammo) {
-            hud_ammo->ForceHide();
+            UI_SetHudMenuVisible(hud_ammo, false, s_hudVis.ammo);
         }
         if (hud_compass) {
-            hud_compass->ForceHide();
+            UI_SetHudMenuVisible(hud_compass, false, s_hudVis.compass);
         }
         if (hud_boss) {
-            hud_boss->ForceHide();
+            UI_SetHudMenuVisible(hud_boss, false, s_hudVis.boss);
         }
 
-        UI_HideHudList();
+        UI_SetHudListVisible(false);
     } else {
         if (crosshairhud) {
-            if (ui_crosshair->integer && cl.snap.ps.stats[STAT_CROSSHAIR]) {
-                crosshairhud->ForceShow();
-            } else {
-                crosshairhud->ForceHide();
-            }
+            UI_SetHudMenuVisible(
+                crosshairhud,
+                (ui_crosshair->integer && cl.snap.ps.stats[STAT_CROSSHAIR]) != 0,
+                s_hudVis.crosshair
+            );
         }
 
         //
@@ -2167,24 +2421,28 @@ void UI_Update(void)
                 if (!ui_weapHudTime) {
                     if (hud_weapons->isVisible()) {
                         hud_weapons->ProcessEvent(EV_HideMenu);
+                        s_hudVis.weapons.visible = -1;
                     }
                 } else if (ui_weapHudTime < cls.realtime || ui_itemHudTime > ui_weapHudTime) {
                     ui_weapHudTime = 0;
 
                     if (hud_weapons->isVisible()) {
                         hud_weapons->ProcessEvent(EV_HideMenu);
+                        s_hudVis.weapons.visible = -1;
                     }
                 } else if (!hud_weapons->isVisible()) {
                     Event *event = new Event(EV_ShowMenu);
                     event->AddInteger(false);
                     hud_weapons->ProcessEvent(event);
+                    s_hudVis.weapons.visible = -1;
 
                     if (hud_items->isVisible()) {
                         hud_items->ProcessEvent(EV_HideMenu);
+                        s_hudVis.items.visible = -1;
                     }
                 }
             } else {
-                hud_weapons->ForceHide();
+                UI_SetHudMenuVisible(hud_weapons, false, s_hudVis.weapons);
                 ui_weapHudTime = 0;
             }
         }
@@ -2304,73 +2562,76 @@ void UI_Update(void)
                 if (!ui_itemHudTime) {
                     if (hud_items->isVisible()) {
                         hud_items->ProcessEvent(EV_HideMenu);
+                        s_hudVis.items.visible = -1;
                     }
                 } else if (ui_itemHudTime < cls.realtime || ui_weapHudTime > ui_itemHudTime) {
                     ui_itemHudTime = 0;
 
                     if (hud_items->isVisible()) {
                         hud_items->ProcessEvent(EV_HideMenu);
+                        s_hudVis.items.visible = -1;
                     }
                 } else if (!hud_items->isVisible()) {
                     Event *event = new Event(EV_ShowMenu);
                     event->AddInteger(false);
                     hud_items->ProcessEvent(event);
+                    s_hudVis.items.visible = -1;
 
                     if (hud_weapons->isVisible()) {
                         hud_weapons->ProcessEvent(EV_HideMenu);
+                        s_hudVis.weapons.visible = -1;
                     }
                 }
             } else {
-                hud_items->ForceHide();
+                UI_SetHudMenuVisible(hud_items, false, s_hudVis.items);
                 ui_itemHudTime = 0;
             }
         }
 
         if (hud_health) {
-            hud_health->ForceShow();
+            UI_SetHudMenuVisible(hud_health, true, s_hudVis.health);
         }
 
         //
         // show the ammo hud
         //
-        str ammo = "hud_ammo_";
-        ammo += CL_ConfigString(CS_WEAPONS + cl.snap.ps.activeItems[ITEM_WEAPON]);
+        {
+            const char *weaponName = CL_ConfigString(CS_WEAPONS + activeWeapon);
+            const char *safeWeapon = weaponName ? weaponName : "";
 
-        if (!hud_ammo || hud_ammo->m_name.icmp(ammo)) {
-            Menu *ammoMenu = menuManager.FindMenu(ammo);
-            if (ammoMenu) {
-                if (ammoMenu != hud_ammo) {
-                    if (hud_ammo) {
-                        hud_ammo->ForceHide();
-                    }
-                    hud_ammo = ammoMenu;
+            if (!s_hudVis.ammoNameValid || Q_stricmp(s_hudVis.lastWeaponName, safeWeapon)) {
+                char ammoBuf[128];
+
+                Q_strncpyz(s_hudVis.lastWeaponName, safeWeapon, sizeof(s_hudVis.lastWeaponName));
+                s_hudVis.ammoNameValid = true;
+
+                Com_sprintf(ammoBuf, sizeof(ammoBuf), "hud_ammo_%s", safeWeapon);
+
+                Menu *ammoMenu = menuManager.FindMenu(ammoBuf);
+                if (!ammoMenu) {
+                    ammoMenu = menuManager.FindMenu("hud_ammo_");
                 }
-            } else {
-                ammoMenu = menuManager.FindMenu("hud_ammo_");
-                if (ammoMenu) {
-                    if (ammoMenu != hud_ammo) {
-                        if (hud_ammo) {
-                            hud_ammo->ForceHide();
-                        }
-                        hud_ammo = ammoMenu;
+
+                if (ammoMenu && ammoMenu != hud_ammo) {
+                    if (hud_ammo) {
+                        UI_SetHudMenuVisible(hud_ammo, false, s_hudVis.ammo);
                     }
+                    hud_ammo              = ammoMenu;
+                    s_hudVis.ammo.menu    = NULL;
+                    s_hudVis.ammo.visible = -1;
                 }
             }
-        }
 
-        if (hud_ammo) {
-            hud_ammo->ForceShow();
+            if (hud_ammo) {
+                UI_SetHudMenuVisible(hud_ammo, true, s_hudVis.ammo);
+            }
         }
 
         //
         // show the compass
         //
         if (hud_compass) {
-            if (ui_compass->integer) {
-                hud_compass->ForceShow();
-            } else {
-                hud_compass->ForceHide();
-            }
+            UI_SetHudMenuVisible(hud_compass, ui_compass->integer != 0, s_hudVis.compass);
         }
 
         //
@@ -2381,23 +2642,45 @@ void UI_Update(void)
                 Event *event = new Event(EV_ShowMenu);
                 event->AddInteger(false);
                 hud_boss->ProcessEvent(event);
+                s_hudVis.boss.visible = -1;
             } else if (hud_boss->isVisible()) {
                 hud_boss->ProcessEvent(EV_HideMenu);
+                s_hudVis.boss.visible = -1;
             }
         }
 
-        UI_ShowHudList();
+        UI_SetHudListVisible(true);
     }
 
-    //
-    // show the scoreboard
-    //
-    if (scoreboard_menu) {
-        if (scoreboardlist && scoreboardlist->IsVisible()) {
-            scoreboard_menu->ForceShow();
-        } else {
-            scoreboard_menu->ForceHide();
+        //
+        // show the scoreboard
+        //
+        if (scoreboard_menu) {
+            UI_SetHudMenuVisible(scoreboard_menu, scoreboardVis, s_hudVis.scoreboard);
         }
+
+        s_hudVis.lastVisGen             = ui_widgetVisGeneration;
+        s_hudVis.lastUiHud              = ui_hud;
+        s_hudVis.lastConnState          = clc.state;
+        s_hudVis.lastLetterbox          = letterboxActive;
+        s_hudVis.lastFullscreenMenu     = fullscreenMenu;
+        s_hudVis.lastServerLoading      = server_loading;
+        s_hudVis.lastPmFlags            = cl.snap.ps.pm_flags;
+        s_hudVis.lastCrosshairStat      = cl.snap.ps.stats[STAT_CROSSHAIR];
+        s_hudVis.lastWeaponsStat        = cl.snap.ps.stats[STAT_WEAPONS];
+        s_hudVis.lastEquippedStat       = cl.snap.ps.stats[STAT_EQUIPPED_WEAPON];
+        s_hudVis.lastActiveWeapon       = activeWeapon;
+        s_hudVis.lastGameStateDataCount = cl.gameState.dataCount;
+        s_hudVis.lastExecutedServerCmd  = clc.lastExecutedServerCommand;
+        s_hudVis.lastUiCrosshair        = uiCrosshairVal;
+        s_hudVis.lastUiWeaponsBar       = uiWeaponsBarVal;
+        s_hudVis.lastUiItemsBar         = uiItemsBarVal;
+        s_hudVis.lastUiCompass          = uiCompassVal;
+        s_hudVis.lastScoreboardMenu     = scoreboard_menu;
+        s_hudVis.lastScoreboardVis      = scoreboardVis;
+        s_hudVis.hudStateValid          = (ui_weapHudTime == 0) && (ui_itemHudTime == 0)
+                                       && (uiWeaponsBarVal != 2) && (uiWeaponsBarVal != 3)
+                                       && (bossHealth <= 0);
     }
 
     uWinMan.UpdateViews();
@@ -2672,6 +2955,7 @@ void UI_ShowMenu(const char *name, qboolean bForce)
             event->AddInteger(false);
             pMenu->ProcessEvent(event);
         }
+        UI_ResetHudVisCache();
     }
 }
 
@@ -2692,6 +2976,7 @@ void UI_HideMenu(const char *name, qboolean bForce)
         } else if (pMenu->isVisible()) {
             pMenu->ProcessEvent(EV_HideMenu);
         }
+        UI_ResetHudVisCache();
     }
 }
 
@@ -3044,6 +3329,7 @@ UI_ForceMenuOff
 void UI_ForceMenuOff(bool force)
 {
     menuManager.ClearMenus(force);
+    UI_ResetHudVisCache();
     UI_FocusMenuIfExists();
 }
 
@@ -3566,6 +3852,23 @@ void UI_LoadMenu(const char *name)
 
     new UILayout(buffer);
     uWinMan.CreateMenus();
+
+    hudList.FreeObjectList();
+    hud_weapons        = menuManager.FindMenu("hud_weapons");
+    hud_items          = menuManager.FindMenu("hud_items");
+    hud_health         = menuManager.FindMenu("hud_health");
+    hud_ammo           = NULL;
+    hud_compass        = menuManager.FindMenu("hud_compass");
+    hud_boss           = menuManager.FindMenu("hud_boss");
+    missionLog         = menuManager.FindMenu("StatsScreen");
+    ui_pConnectingMenu = menuManager.FindMenu("connecting");
+    mainmenu           = menuManager.FindMenu("main");
+    dm_mainmenu        = menuManager.FindMenu("dm_main");
+    scoreboard_menu    = scoreboard_menuname.length() ? menuManager.FindMenu(scoreboard_menuname) : NULL;
+    ui_pLoadingMenu    = ui_sCurrentLoadingMenu.length() ? menuManager.FindMenu(ui_sCurrentLoadingMenu) : NULL;
+    ui_cachedMenuGen   = ui_menuGeneration;
+    UI_ResetHudVisCache();
+
     UI_FocusMenuIfExists();
 }
 
@@ -3806,6 +4109,7 @@ void CL_FillUIImports(void)
     uii.Rend_FreeRawImage = re.FreeRawImage;
 
     uii.Rend_Set2DStartTime = re.Set2DInitialShaderTime;
+    UI_Reset2DStateCache();
 }
 
 /*
@@ -3962,6 +4266,9 @@ void UI_ResolutionChange(void)
         frame = getDefaultDMBoxRectangle();
         dmbox->setFrame(frame);
     }
+
+    UI_ResetHudVisCache();
+    UI_Reset2DStateCache();
 }
 
 /*
@@ -4193,6 +4500,8 @@ void UI_ClearState(void)
 
     // Added in OPM
     SCR_StopCinematic();
+    UI_ResetHudVisCache();
+    UI_Reset2DStateCache();
 }
 
 /*
@@ -4260,6 +4569,10 @@ void UI_CheckRestart(void)
     }
 
     menuManager.CheckRestart();
+    s_hudVis.lastMiniConsole     = NULL;
+    s_hudVis.lastMiniConsoleShow = -1;
+    s_hudVis.lastGmbox           = NULL;
+    s_hudVis.lastDmbox           = NULL;
 }
 
 /*
@@ -4346,19 +4659,29 @@ void UI_TestListCtrl_f(void)
 
 class UIRendererButton : public UIButton
 {
-    str    m_matchCvar;
-    str    m_matchValue;
-    UColor m_hoverBgColor;
-    UColor m_activeBgColor;
-    UColor m_activeFgColor;
+    str             m_matchCvar;
+    str             m_matchValue;
+    mutable cvar_t *m_matchCvarPtr;
+    UColor          m_hoverBgColor;
+    UColor          m_activeBgColor;
+    UColor          m_activeFgColor;
 
     bool IsSelectedValue(void) const
     {
         if (!m_matchCvar.length()) {
             return false;
         }
-        const char *cur = CvarGetForUI(m_matchCvar.c_str(), "");
-        if (!Q_stricmp(m_matchCvar.c_str(), "r_wgpu_msaa")) {
+        const char *cvarName = m_matchCvar.c_str();
+        cvar_t     *cvar     = m_matchCvarPtr;
+        if (!cvar || !cvar->name || Q_stricmp(cvar->name, cvarName)) {
+            cvar           = Cvar_FindVar(cvarName);
+            m_matchCvarPtr = cvar;
+        }
+        const char *cur = "";
+        if (cvar) {
+            cur = (cvar->latchedString && *cvar->latchedString) ? cvar->latchedString : (cvar->string ? cvar->string : "");
+        }
+        if (!Q_stricmp(cvarName, "r_wgpu_msaa")) {
             const int curSamples = atoi(cur);
             const int target     = atoi(m_matchValue.c_str());
             return target >= 2 ? (curSamples >= 2) : (curSamples < 2);
@@ -4370,7 +4693,8 @@ public:
     CLASS_PROTOTYPE(UIRendererButton);
 
     UIRendererButton()
-        : m_hoverBgColor(0.24f, 0.28f, 0.20f, 0.96f)
+        : m_matchCvarPtr(NULL)
+        , m_hoverBgColor(0.24f, 0.28f, 0.20f, 0.96f)
         , m_activeBgColor(0.32f, 0.36f, 0.22f, 0.98f)
         , m_activeFgColor(1.0f, 0.94f, 0.62f, 1.0f)
     {
@@ -4378,8 +4702,9 @@ public:
 
     void SetMatchCvar(const char *cvar, const char *value)
     {
-        m_matchCvar  = cvar;
-        m_matchValue = value;
+        m_matchCvar    = cvar;
+        m_matchValue   = value;
+        m_matchCvarPtr = (cvar && *cvar) ? Cvar_FindVar(cvar) : NULL;
     }
 
     void DrawPressed(void) override
@@ -4456,8 +4781,13 @@ public:
 
     void Draw(void) override
     {
-        char buf[16];
-        Com_sprintf(buf, sizeof(buf), "%.2f", UI_GetCvarFloat(m_cvarname.c_str(), 0.0f));
+        char    buf[16];
+        cvar_t *cvar = GetLinkedCvar();
+        float   val  = 0.0f;
+        if (cvar) {
+            val = cvar->latchedString ? atof(cvar->latchedString) : cvar->value;
+        }
+        Com_sprintf(buf, sizeof(buf), "%.2f", val);
         m_font->setColor(
             UColor(m_foreground_color.r, m_foreground_color.g, m_foreground_color.b, m_foreground_color.a * m_local_alpha)
         );
@@ -4549,7 +4879,6 @@ static void UI_CreateRendererOptionsMenu(void)
     Cvar_Get("r_wgpu_anisotropy", "16", CVAR_ARCHIVE | CVAR_LATCH);
     Cvar_Get("r_wgpu_bloom", "0.25", CVAR_ARCHIVE);
     Cvar_Get("r_wgpu_sharpen", "0.35", CVAR_ARCHIVE);
-    Cvar_Get("r_wgpu_rt", "0", CVAR_ARCHIVE);
 
     if (menuManager.FindMenu("renderer_options")) {
         return;
@@ -4574,7 +4903,7 @@ static void UI_CreateRendererOptionsMenu(void)
 
     // Main dialog panel
     UILabel *panel = new UILabel;
-    panel->InitFrame(container, 40, 34, 560, 412, border_3D, "verdana-12");
+    panel->InitFrame(container, 40, 53, 560, 374, border_3D, "verdana-12");
     panel->ProcessEvent(evVirtualRes);
     panel->setName("renderer_options_panel");
     panel->setBackgroundColor(UColor(0.09f, 0.11f, 0.09f, 0.94f), true);
@@ -4582,7 +4911,7 @@ static void UI_CreateRendererOptionsMenu(void)
 
     // Title
     UILabel *title = new UILabel;
-    title->InitFrame(container, 56, 46, 528, 28, border_none, "facfont-20");
+    title->InitFrame(container, 56, 65, 528, 28, border_none, "facfont-20");
     title->ProcessEvent(evVirtualRes);
     title->setName("renderer_options_title");
     title->SetLabel("RENDERER & WGPU SETTINGS");
@@ -4595,7 +4924,7 @@ static void UI_CreateRendererOptionsMenu(void)
     // Active renderer status
     const char *activeRenderer = cls.glconfig.renderer_string[0] ? cls.glconfig.renderer_string : "Unknown";
     UILabel    *status         = new UILabel;
-    status->InitFrame(container, 56, 76, 528, 18, border_none, "verdana-12");
+    status->InitFrame(container, 56, 95, 528, 18, border_none, "verdana-12");
     status->ProcessEvent(evVirtualRes);
     status->setName("renderer_options_status");
     status->SetLabel(va("Active: %s", activeRenderer));
@@ -4636,7 +4965,7 @@ static void UI_CreateRendererOptionsMenu(void)
     };
 
     // Row 1: Renderer Backend (cl_renderer)
-    float y = 112.0f;
+    float y = 131.0f;
 #ifdef USE_RENDERER_DLOPEN
     makeRowLabel(y, "lbl_renderer", "Renderer Backend *");
     UILabel *valRenderer = makeValueBox(y, "val_renderer", "cl_renderer", false);
@@ -4653,7 +4982,7 @@ static void UI_CreateRendererOptionsMenu(void)
 #endif
 
     // Row 2: MSAA (r_wgpu_msaa)
-    y = 150.0f;
+    y = 169.0f;
     makeRowLabel(y, "lbl_msaa", "MSAA *");
     UILabel *valMsaa = makeValueBox(y, "val_msaa", "r_wgpu_msaa", false);
     UI_AddLinkString(valMsaa, "0", "Off");
@@ -4664,7 +4993,7 @@ static void UI_CreateRendererOptionsMenu(void)
     UI_MakeRendererButton(container, 466, y, 116, 24, "btn_msaa_4x", "4x MSAA", "set r_wgpu_msaa 4", "r_wgpu_msaa", "4");
 
     // Row 3: Anisotropic Filtering (r_wgpu_anisotropy)
-    y = 188.0f;
+    y = 207.0f;
     makeRowLabel(y, "lbl_aniso", "Anisotropy *");
     UILabel *valAniso = makeValueBox(y, "val_aniso", "r_wgpu_anisotropy", false);
     UI_AddLinkString(valAniso, "1", "1x (Off)");
@@ -4678,7 +5007,7 @@ static void UI_CreateRendererOptionsMenu(void)
     UI_MakeRendererButton(container, 526, y, 56, 24, "btn_af_16", "16x", "set r_wgpu_anisotropy 16", "r_wgpu_anisotropy", "16");
 
     // Row 4: Bloom (r_wgpu_bloom, live)
-    y = 226.0f;
+    y = 245.0f;
     makeRowLabel(y, "lbl_bloom", "Bloom");
     makeValueBox(y, "val_bloom", "r_wgpu_bloom", true);
     UISlider *bloomSlider = new UISlider;
@@ -4694,7 +5023,7 @@ static void UI_CreateRendererOptionsMenu(void)
     bloomSlider->setStep(0.05f);
 
     // Row 5: Sharpening (r_wgpu_sharpen, live)
-    y = 264.0f;
+    y = 283.0f;
     makeRowLabel(y, "lbl_sharpen", "Sharpening");
     makeValueBox(y, "val_sharpen", "r_wgpu_sharpen", true);
     UISlider *sharpenSlider = new UISlider;
@@ -4709,20 +5038,9 @@ static void UI_CreateRendererOptionsMenu(void)
     sharpenSlider->setRange(0.0f, 1.0f);
     sharpenSlider->setStep(0.05f);
 
-    // Row 6: Hybrid Raytracing (r_wgpu_rt, live)
-    y = 302.0f;
-    makeRowLabel(y, "lbl_rt", "Raytracing (RT)");
-    UILabel *valRt = makeValueBox(y, "val_rt", "r_wgpu_rt", false);
-    UI_AddLinkString(valRt, "0", "Off");
-    UI_AddLinkString(valRt, "1", "On");
-    UI_AddLinkString(valRt, "2", "High");
-    UI_MakeRendererButton(container, 340, y, 76, 24, "btn_rt_0", "Off", "set r_wgpu_rt 0", "r_wgpu_rt", "0");
-    UI_MakeRendererButton(container, 423, y, 76, 24, "btn_rt_1", "On", "set r_wgpu_rt 1", "r_wgpu_rt", "1");
-    UI_MakeRendererButton(container, 506, y, 76, 24, "btn_rt_2", "High", "set r_wgpu_rt 2", "r_wgpu_rt", "2");
-
     // Footnotes
     UILabel *note = new UILabel;
-    note->InitFrame(container, 58, 346, 524, 18, border_none, "verdana-12");
+    note->InitFrame(container, 58, 327, 524, 18, border_none, "verdana-12");
     note->ProcessEvent(evVirtualRes);
     note->setName("lbl_note");
     note->SetLabel("* Renderer, MSAA and Anisotropy changes restart video on Apply.");
@@ -4733,7 +5051,7 @@ static void UI_CreateRendererOptionsMenu(void)
     note->setFontVerticalAlignment(FONT_JUSTVERT_CENTER);
 
     UILabel *hint = new UILabel;
-    hint->InitFrame(container, 58, 366, 524, 16, border_none, "verdana-12");
+    hint->InitFrame(container, 58, 347, 524, 16, border_none, "verdana-12");
     hint->ProcessEvent(evVirtualRes);
     hint->setName("lbl_hint");
     hint->SetLabel("Console commands: wgpu_menu / renderer_options");
@@ -4744,10 +5062,10 @@ static void UI_CreateRendererOptionsMenu(void)
     hint->setFontVerticalAlignment(FONT_JUSTVERT_CENTER);
 
     // Bottom action bar
-    UI_MakeRendererButton(container, 58, 398, 116, 28, "btn_back", "Back", "popmenu 1");
-    UI_MakeRendererButton(container, 194, 398, 116, 28, "btn_apply", "Apply", "ui_checkrestart; popmenu 0");
-    UI_MakeRendererButton(container, 330, 398, 116, 28, "btn_vid_restart", "Vid Restart", "popmenu 0; vid_restart");
-    UI_MakeRendererButton(container, 466, 398, 116, 28, "btn_defaults", "Defaults", "ui_resetcvars");
+    UI_MakeRendererButton(container, 58, 379, 116, 28, "btn_back", "Back", "popmenu 1");
+    UI_MakeRendererButton(container, 194, 379, 116, 28, "btn_apply", "Apply", "ui_checkrestart; popmenu 0");
+    UI_MakeRendererButton(container, 330, 379, 116, 28, "btn_vid_restart", "Vid Restart", "popmenu 0; vid_restart");
+    UI_MakeRendererButton(container, 466, 379, 116, 28, "btn_defaults", "Defaults", "ui_resetcvars");
 
     Menu *menu = new Menu("renderer_options");
     menu->setFullscreen(qfalse);
@@ -4856,6 +5174,8 @@ void UI_ShowScoreboard_f(const char *pszMenuName)
         if (scoreboardlist && scoreboardlist->IsVisible()) {
             scoreboardlist->setShow(false);
         }
+        s_hudVis.scoreboard    = {scoreboard_menu, 0};
+        s_hudVis.hudStateValid = false;
     } else {
         if (scoreboard_menuname.length()) {
             scoreboard_menu = menuManager.FindMenu(scoreboard_menuname);
@@ -4872,6 +5192,8 @@ void UI_ShowScoreboard_f(const char *pszMenuName)
         if (scoreboardlist && !scoreboardlist->IsVisible()) {
             scoreboardlist->setShow(true);
         }
+        s_hudVis.scoreboard    = {scoreboard_menu, 1};
+        s_hudVis.hudStateValid = false;
     }
 }
 
@@ -4892,6 +5214,9 @@ void UI_HideScoreboard_f(void)
             scoreboard_menu->ForceHide();
         }
     }
+
+    s_hudVis.scoreboard    = {scoreboard_menu, 0};
+    s_hudVis.hudStateValid = false;
 }
 
 class ScoreboardListItem : public UIListCtrlItem
@@ -5184,6 +5509,8 @@ void UI_Hud_f(void)
         UI_ShowHudList();
     }
 
+    UI_ResetHudVisCache();
+
     if (ui_hud) {
         Cvar_Set("cg_hud", "1");
     } else {
@@ -5453,6 +5780,8 @@ void UI_AddHud_f(void)
         }
 
         hud->ShowMenu(NULL);
+        s_hudVis.hudListState  = -1;
+        s_hudVis.hudStateValid = false;
     } else {
         Com_DPrintf("Hud %s not found in menu system.\n", Cmd_Argv(1));
     }
@@ -5470,6 +5799,8 @@ void UI_RemoveHud_f(void)
     if (hud && hudList.ObjectInList(hud)) {
         hud->ForceHide();
         hudList.RemoveObject(hud);
+        s_hudVis.hudListState  = -1;
+        s_hudVis.hudStateValid = false;
     }
 }
 
@@ -5611,9 +5942,7 @@ void CL_ShutdownUI(void)
     Cmd_RemoveCommand("wgpu_menu");
     Cmd_RemoveCommand("renderer_options");
 
-    for (int i = 0; i < hudList.NumObjects(); i++) {
-        hudList.RemoveObjectAt(i);
-    }
+    hudList.FreeObjectList();
 
     // Removed in 2.0
     //  Crosshair is now handled by the cgame module
@@ -5669,6 +5998,15 @@ void CL_ShutdownUI(void)
     if (hud_boss) {
         hud_boss = NULL;
     }
+
+    mainmenu           = NULL;
+    dm_mainmenu        = NULL;
+    missionLog         = NULL;
+    ui_pConnectingMenu = NULL;
+    ui_pLoadingMenu    = NULL;
+    scoreboard_menu    = NULL;
+    ui_cachedMenuGen   = 0;
+    UI_ResetHudVisCache();
 
     // delete informations hud
     if (scoreboardlist) {
@@ -5990,8 +6328,11 @@ void CL_InitializeUI(void)
         hud_compass->ShowMenu(NULL);
     }
 
-    // find the main menu
-    mainmenu = menuManager.FindMenu("main");
+    // find the main menus
+    mainmenu         = menuManager.FindMenu("main");
+    dm_mainmenu      = menuManager.FindMenu("dm_main");
+    ui_cachedMenuGen = ui_menuGeneration;
+    UI_ResetHudVisCache();
 
     IN_MouseOn();
 
@@ -6387,6 +6728,7 @@ void UI_BeginLoad(const char *pszMapName)
     server_loading         = qtrue;
     server_loading_waiting = qfalse;
     strcpy(server_mapname, pszMapName);
+    UI_ResetHudVisCache();
 
     if (str::icmp(ui_sCurrentLoadingMenu, server_mapname)) {
         ui_sCurrentLoadingMenu = server_mapname;

@@ -59,6 +59,9 @@ class UILabel : public UIWidget
 
 protected:
     qboolean m_bOutlinedText;
+    cvar_t  *m_cvarPtr;
+
+    cvar_t *GetLinkedCvar(void);
 
 public:
     CLASS_PROTOTYPE(UILabel);
@@ -67,7 +70,7 @@ private:
     void MouseEntered(Event *ev);
     void MouseExited(Event *ev);
     void LinkString(Event *ev);
-    int  FindLinkString(str val);
+    int  FindLinkString(const char *val);
     void LabelLayoutShader(Event *ev);
     void LabelLayoutTileShader(Event *ev);
     // Added in 2.0
@@ -84,5 +87,6 @@ public:
     UILabel();
 
     void SetLabel(str lab);
+    void LinkCvar(str cvarname) override;
     void Draw(void) override;
 };

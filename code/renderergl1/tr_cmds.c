@@ -130,6 +130,12 @@ void R_IssuePendingRenderCommands( void ) {
 	if ( !tr.registered ) {
 		return;
 	}
+	if ( !backEndData->commands.used ) {
+		if ( !r_skipBackEnd->integer ) {
+			RB_Flush2DBoxes();
+		}
+		return;
+	}
 	R_IssueRenderCommands( qfalse );
 }
 

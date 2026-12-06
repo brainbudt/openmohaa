@@ -37,6 +37,21 @@ float mohaa_cm_plane_offset(const mohaa_cm_t *map, size_t node, const float star
                             float radius, const float capsule_offset[3]);
 int32_t mohaa_cm_patch_bounds_reject(const float sweep[2][3], const float patch[2][3]);
 
+/* Oriented capsule traces matching mohaa_cm_box_trace / mohaa_cm_sight_trace.
+ * capsule_offset points to three model-local floats from center to one endcap. */
+mohaa_status_t mohaa_cm_oriented_capsule_trace(const mohaa_cm_t *map, const float start[3],
+                                               const float end[3], const float mins[3],
+                                               const float maxs[3], size_t model,
+                                               int32_t brushmask, float radius,
+                                               const float capsule_offset[3],
+                                               mohaa_cm_trace_t *out_trace);
+mohaa_status_t mohaa_cm_oriented_capsule_sight_trace(const mohaa_cm_t *map, const float start[3],
+                                                     const float end[3], const float mins[3],
+                                                     const float maxs[3], size_t model,
+                                                     int32_t brushmask, float radius,
+                                                     const float capsule_offset[3],
+                                                     int32_t *out_visible);
+
 #ifdef __cplusplus
 }
 #endif

@@ -25,11 +25,147 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "cg_local.h"
 #include "../corepp/tiki.h"
-#ifdef USE_RUST_CORE
-extern qboolean CG_HasEntityEmitterWork(dtiki_t *model, int entnum);
-#endif
+#include <stdint.h>
 
 static qboolean cg_forceModelAllowed = qfalse;
+
+#define TIKI_CACHE_SIZE  64
+#define TIKI_CACHE_MASK  (TIKI_CACHE_SIZE - 1)
+#define TIKI_INDEX_UNSET (-2)
+
+typedef struct {
+    dtiki_t *tiki;
+    int      tagLeftFoot;
+    int      tagRightFoot;
+    int      tagEyesBone;
+    int      surfLeftHand;
+    int      surfGarandHand;
+} tikiLookupCache_t;
+
+static tikiLookupCache_t s_tikiCache[TIKI_CACHE_SIZE];
+static char              s_lastVmAnimTime[32];
+
+void CG_ResetModelAnimCaches(void)
+{
+    memset(s_tikiCache, 0, sizeof(s_tikiCache));
+    s_lastVmAnimTime[0] = 0;
+}
+
+void CG_InvalidateTikiCache(dtiki_t *tiki)
+{
+    unsigned int idx;
+
+    if (!tiki) {
+        return;
+    }
+
+    idx = (unsigned int)(((uintptr_t)tiki >> 6) ^ ((uintptr_t)tiki >> 12)) & TIKI_CACHE_MASK;
+    if (s_tikiCache[idx].tiki == tiki) {
+        s_tikiCache[idx].tiki = NULL;
+    }
+}
+
+static tikiLookupCache_t *CG_GetTikiCacheEntry(dtiki_t *tiki)
+{
+    unsigned int       idx   = (unsigned int)(((uintptr_t)tiki >> 6) ^ ((uintptr_t)tiki >> 12)) & TIKI_CACHE_MASK;
+    tikiLookupCache_t *entry = &s_tikiCache[idx];
+
+    if (entry->tiki != tiki) {
+        entry->tiki           = tiki;
+        entry->tagLeftFoot    = TIKI_INDEX_UNSET;
+        entry->tagRightFoot   = TIKI_INDEX_UNSET;
+        entry->tagEyesBone    = TIKI_INDEX_UNSET;
+        entry->surfLeftHand   = TIKI_INDEX_UNSET;
+        entry->surfGarandHand = TIKI_INDEX_UNSET;
+    }
+
+    return entry;
+}
+
+static int CG_GetCachedLeftFootTag(dtiki_t *tiki)
+{
+    tikiLookupCache_t *entry;
+
+    if (!tiki) {
+        return -1;
+    }
+    entry = CG_GetTikiCacheEntry(tiki);
+    if (entry->tagLeftFoot == TIKI_INDEX_UNSET) {
+        entry->tagLeftFoot = cgi.Tag_NumForName(tiki, "Bip01 L Foot");
+    }
+    return entry->tagLeftFoot;
+}
+
+static int CG_GetCachedRightFootTag(dtiki_t *tiki)
+{
+    tikiLookupCache_t *entry;
+
+    if (!tiki) {
+        return -1;
+    }
+    entry = CG_GetTikiCacheEntry(tiki);
+    if (entry->tagRightFoot == TIKI_INDEX_UNSET) {
+        entry->tagRightFoot = cgi.Tag_NumForName(tiki, "Bip01 R Foot");
+    }
+    return entry->tagRightFoot;
+}
+
+int CG_GetCachedEyesBoneTag(dtiki_t *tiki)
+{
+    tikiLookupCache_t *entry;
+
+    if (!tiki) {
+        return -1;
+    }
+    entry = CG_GetTikiCacheEntry(tiki);
+    if (entry->tagEyesBone == TIKI_INDEX_UNSET) {
+        entry->tagEyesBone = cgi.Tag_NumForName(tiki, "eyes bone");
+    }
+    return entry->tagEyesBone;
+}
+
+static int CG_GetCachedLeftHandSurface(dtiki_t *tiki)
+{
+    tikiLookupCache_t *entry;
+
+    if (!tiki) {
+        return -1;
+    }
+    entry = CG_GetTikiCacheEntry(tiki);
+    if (entry->surfLeftHand == TIKI_INDEX_UNSET) {
+        entry->surfLeftHand = cgi.Surface_NameToNum(tiki, "lefthand");
+    }
+    return entry->surfLeftHand;
+}
+
+static int CG_GetCachedGarandHandSurface(dtiki_t *tiki)
+{
+    tikiLookupCache_t *entry;
+
+    if (!tiki) {
+        return -1;
+    }
+    entry = CG_GetTikiCacheEntry(tiki);
+    if (entry->surfGarandHand == TIKI_INDEX_UNSET) {
+        entry->surfGarandHand = cgi.Surface_NameToNum(tiki, "garandhand");
+    }
+    return entry->surfGarandHand;
+}
+
+#define HEADICON_TALKING   (1 << 0)
+#define HEADICON_INMENU    (1 << 1)
+#define HEADICON_ARTILLERY (1 << 2)
+#define HEADICON_ALLIES    (1 << 3)
+#define HEADICON_AXIS      (1 << 4)
+
+static qhandle_t CG_GetHeadIconModel(int flag, qhandle_t *cacheSlot, const char *path)
+{
+    if (!(cgs.media.headIconLoadedMask & flag)) {
+        *cacheSlot = cgi.R_RegisterModel(path);
+        cgs.media.headIconLoadedMask |= flag;
+    }
+    return *cacheSlot;
+}
 
 /*
 ===============
@@ -99,32 +235,51 @@ void CG_PlayerTeamIcon(refEntity_t *pModel, entityState_t *pPlayerState)
         float       fAlpha;
         float       fDist;
         vec3_t      vTmp;
+        vec3_t      vApproxHead;
         refEntity_t iconEnt;
+        qhandle_t   hIconModel;
 
-        memset(&iconEnt, 0, sizeof(iconEnt));
         if ((pPlayerState->eFlags & EF_PLAYER_TALKING) != 0 && ((cg.time >> 8) & 1) != 0) {
-            iconEnt.hModel = cgi.R_RegisterModel("textures/hud/talking_headicon.spr");
-            bSpecialIcon   = qtrue;
+            hIconModel   = CG_GetHeadIconModel(
+                HEADICON_TALKING, &cgs.media.talkingHeadIconModel, "textures/hud/talking_headicon.spr"
+            );
+            bSpecialIcon = qtrue;
         } else if ((pPlayerState->eFlags & EF_PLAYER_IN_MENU) != 0) {
-            iconEnt.hModel = cgi.R_RegisterModel("textures/hud/inmenu_headicon.spr");
-            bSpecialIcon   = qtrue;
+            hIconModel   = CG_GetHeadIconModel(
+                HEADICON_INMENU, &cgs.media.inMenuHeadIconModel, "textures/hud/inmenu_headicon.spr"
+            );
+            bSpecialIcon = qtrue;
         } else {
             if (!bInTeam) {
                 return;
             }
 
             if (bInArtillery) {
-                iconEnt.hModel = cgi.R_RegisterModel("textures/hud/inmenu_artilleryicon.spr");
-                bSpecialIcon   = qtrue;
+                hIconModel   = CG_GetHeadIconModel(
+                    HEADICON_ARTILLERY, &cgs.media.inMenuArtilleryIconModel, "textures/hud/inmenu_artilleryicon.spr"
+                );
+                bSpecialIcon = qtrue;
             } else if ((pPlayerState->eFlags & 0x80) != 0) {
-                iconEnt.hModel = cgi.R_RegisterModel("textures/hud/allies_headicon.spr");
+                hIconModel = CG_GetHeadIconModel(
+                    HEADICON_ALLIES, &cgs.media.alliesHeadIconModel, "textures/hud/allies_headicon.spr"
+                );
             } else {
-                iconEnt.hModel = cgi.R_RegisterModel("textures/hud/axis_headicon.spr");
+                hIconModel = CG_GetHeadIconModel(
+                    HEADICON_AXIS, &cgs.media.axisHeadIconModel, "textures/hud/axis_headicon.spr"
+                );
             }
         }
 
-        memset(vTmp, 0, sizeof(vTmp));
-        AnglesToAxis(vTmp, iconEnt.axis);
+        // Conservative frustum cull before expensive skeletal TIKI_Orientation
+        VectorCopy(pModel->origin, vApproxHead);
+        vApproxHead[2] += 64.0f;
+        if (CG_FrustumCullSphere(vApproxHead, 128.0f)) {
+            return;
+        }
+
+        memset(&iconEnt, 0, sizeof(iconEnt));
+        iconEnt.hModel = hIconModel;
+        AxisClear(iconEnt.axis);
 
         iconEnt.scale              = 0.5f;
         iconEnt.renderfx           = 0;
@@ -136,7 +291,7 @@ void CG_PlayerTeamIcon(refEntity_t *pModel, entityState_t *pPlayerState)
         iconEnt.shaderRGBA[2]      = -1;
         VectorCopy(pModel->origin, iconEnt.origin);
 
-        iTag = cgi.Tag_NumForName(pModel->tiki, "eyes bone");
+        iTag = CG_GetCachedEyesBoneTag(pModel->tiki);
         if (iTag == -1) {
             iconEnt.origin[2] = iconEnt.origin[2] + 96.0f;
         } else {
@@ -197,9 +352,13 @@ void CG_PlayerTeamIcon(refEntity_t *pModel, entityState_t *pPlayerState)
 
             if (bSpecialIcon && bInTeam && fAlpha > 0.0f) {
                 if (pPlayerState->eFlags & EF_ALLIES) {
-                    iconEnt.hModel = cgi.R_RegisterModel("textures/hud/allies_headicon.spr");
+                    iconEnt.hModel = CG_GetHeadIconModel(
+                        HEADICON_ALLIES, &cgs.media.alliesHeadIconModel, "textures/hud/allies_headicon.spr"
+                    );
                 } else {
-                    iconEnt.hModel = cgi.R_RegisterModel("textures/hud/axis_headicon.spr");
+                    iconEnt.hModel = CG_GetHeadIconModel(
+                        HEADICON_AXIS, &cgs.media.axisHeadIconModel, "textures/hud/axis_headicon.spr"
+                    );
                 }
                 VectorMA(iconEnt.origin, 4.0f, cg.refdef.viewaxis[0], iconEnt.origin);
                 iconEnt.scale         = iconEnt.scale - 0.1;
@@ -268,7 +427,7 @@ void CG_InterpolateAnimParms(entityState_t *state, entityState_t *sNext, refEnti
                     model->frameInfo[i].time   = Q_max(0, t1);
                     model->frameInfo[i].weight = sNext->frameInfo[i].weight;
                 }
-            } else if (sNext->frameInfo[i].index == state->frameInfo[i].index) {
+            } else if (state->frameInfo[i].weight && sNext->frameInfo[i].index == state->frameInfo[i].index) {
                 animLength = cgi.Anim_Time(model->tiki, sNext->frameInfo[i].index);
                 if (!animLength) {
                     t1 = 0.0;
@@ -281,7 +440,7 @@ void CG_InterpolateAnimParms(entityState_t *state, entityState_t *sNext, refEnti
                 model->frameInfo[i].weight = (1.0 - t) * state->frameInfo[i].weight;
             } else {
                 model->frameInfo[i].index  = -1;
-                model->frameInfo[i].weight = 0.0;
+                model->frameInfo[i].weight = 0.0f;
             }
         }
     } else {
@@ -295,18 +454,24 @@ void CG_InterpolateAnimParms(entityState_t *state, entityState_t *sNext, refEnti
                 model->frameInfo[i].weight = state->frameInfo[i].weight;
             } else {
                 model->frameInfo[i].index  = -1;
-                model->frameInfo[i].weight = 0.0;
+                model->frameInfo[i].weight = 0.0f;
             }
         }
     }
 
     if (vmEntity->integer == state->number) {
         static cvar_t *curanim;
+        char           buf[32];
+
         if (!curanim) {
             curanim = cgi.Cvar_Get("viewmodelanimslot", "1", 0);
         }
 
-        cgi.Cvar_Set("viewmodelanimclienttime", va("%0.2f", model->frameInfo[curanim->integer].time));
+        Com_sprintf(buf, sizeof(buf), "%0.2f", model->frameInfo[curanim->integer].time);
+        if (strcmp(s_lastVmAnimTime, buf) != 0) {
+            Q_strncpyz(s_lastVmAnimTime, buf, sizeof(s_lastVmAnimTime));
+            cgi.Cvar_Set("viewmodelanimclienttime", buf);
+        }
     }
 }
 
@@ -503,8 +668,6 @@ void CG_CastSimpleFeetShadow(
         VectorMA(vLeftPos, vPos[i], model->axis[i], vLeftPos);
     }
 
-    VectorAdd(vRightPos, vLeftPos, vPos);
-    VectorScale(vPos, 0.5, vPos);
     VectorSubtract(vRightPos, vLeftPos, vDelta);
     VectorMA(vLeftPos, 0.5, vDelta, vPos);
 
@@ -569,9 +732,9 @@ qboolean CG_EntityShadow(centity_t *cent, refEntity_t *model)
     }
 
     if (cg_shadows->integer == 2 && (model->renderfx & RF_SHADOW_PRECISE)) {
-        iTagL = cgi.Tag_NumForName(model->tiki, "Bip01 L Foot");
+        iTagL = CG_GetCachedLeftFootTag(model->tiki);
         if (iTagL != -1) {
-            iTagR = cgi.Tag_NumForName(model->tiki, "Bip01 R Foot");
+            iTagR = CG_GetCachedRightFootTag(model->tiki);
         }
 
         if (iTagR != -1) {
@@ -625,9 +788,9 @@ qboolean CG_EntityShadow(centity_t *cent, refEntity_t *model)
     alpha = (1.0 - trace.fraction) * 0.65f;
 
     if (model->renderfx & RF_SHADOW_PRECISE) {
-        iTagL = cgi.Tag_NumForName(model->tiki, "Bip01 L Foot");
+        iTagL = CG_GetCachedLeftFootTag(model->tiki);
         if (iTagL != -1) {
-            iTagR = cgi.Tag_NumForName(model->tiki, "Bip01 R Foot");
+            iTagR = CG_GetCachedRightFootTag(model->tiki);
         }
 
         if (iTagR != -1) {
@@ -707,28 +870,25 @@ Modifies the entities position and axis by the given
 tag location
 ======================
 */
-void CG_AttachEntity(
-    refEntity_t *entity, refEntity_t *parent, dtiki_t *tiki, int tagnum, qboolean use_angles, vec3_t attach_offset
+static void CG_AttachEntityWithOrient(
+    refEntity_t         *entity,
+    refEntity_t         *parent,
+    const orientation_t *orient,
+    const vec3_t         worldTagOrigin,
+    qboolean             use_angles,
+    vec3_t               attach_offset
 )
 {
-    int i;
-    orientation_t or ;
+    int    i;
     vec3_t tempAxis[3];
     vec3_t vOrigin;
     vec3_t vDeltaLightOrg;
 
-    or = cgi.TIKI_Orientation(parent, tagnum);
-    //cgi.Printf( "th = %d %.2f %.2f %.2f\n", tikihandle, or.origin[ 0 ], or.origin[ 1 ], or.origin[ 2 ] );
-
     VectorSubtract(entity->lightingOrigin, entity->origin, vDeltaLightOrg);
-    VectorCopy(parent->origin, entity->origin);
-
-    for (i = 0; i < 3; i++) {
-        VectorMA(entity->origin, or.origin[i], parent->axis[i], entity->origin);
-    }
+    VectorCopy(worldTagOrigin, entity->origin);
 
     if (attach_offset[0] || attach_offset[1] || attach_offset[2]) {
-        MatrixMultiply(or.axis, parent->axis, tempAxis);
+        MatrixMultiply(orient->axis, parent->axis, tempAxis);
 
         for (i = 0; i < 3; i++) {
             VectorMA(entity->origin, attach_offset[i], tempAxis[i], entity->origin);
@@ -738,7 +898,7 @@ void CG_AttachEntity(
     VectorCopy(entity->origin, entity->oldorigin);
 
     if (use_angles) {
-        MatrixMultiply(entity->axis, or.axis, tempAxis);
+        MatrixMultiply(entity->axis, orient->axis, tempAxis);
         MatrixMultiply(tempAxis, parent->axis, entity->axis);
     }
 
@@ -747,6 +907,23 @@ void CG_AttachEntity(
 
     MatrixTransformVectorRight(entity->axis, vDeltaLightOrg, vOrigin);
     VectorAdd(entity->origin, vOrigin, entity->lightingOrigin);
+}
+
+void CG_AttachEntity(
+    refEntity_t *entity, refEntity_t *parent, dtiki_t *tiki, int tagnum, qboolean use_angles, vec3_t attach_offset
+)
+{
+    int           i;
+    orientation_t orient;
+    vec3_t        worldTagOrigin;
+
+    orient = cgi.TIKI_Orientation(parent, tagnum);
+    VectorCopy(parent->origin, worldTagOrigin);
+    for (i = 0; i < 3; i++) {
+        VectorMA(worldTagOrigin, orient.origin[i], parent->axis[i], worldTagOrigin);
+    }
+
+    CG_AttachEntityWithOrient(entity, parent, &orient, worldTagOrigin, use_angles, attach_offset);
 }
 
 /*
@@ -1048,7 +1225,7 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
     }
 
     if (s1->renderfx & RF_SKYORIGIN) {
-        AnglesToAxis(cent->lerpAngles, cg.sky_axis);
+        CG_GetLerpAxis(cent, cg.sky_axis);
         VectorCopy(cent->lerpOrigin, cg.sky_origin);
     }
 
@@ -1101,8 +1278,8 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
         model.bone_tag  = s1->bone_tag;
     }
 
-    // convert angles to axis
-    AnglesToAxis(cent->lerpAngles, model.axis);
+    // convert angles to axis (reusing cached cent->lerpAxis when valid)
+    CG_GetLerpAxis(cent, model.axis);
 
     // copy shader specific data
     if (s1->shader_data[0]) {
@@ -1186,11 +1363,13 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
     CG_InterpolateAnimParms(s1, sNext, &model);
 
     if (cent->currentState.parent != ENTITYNUM_NONE) {
-        int          iTagNum;
-        refEntity_t *parent;
-        dtiki_t     *tiki;
+        int           iTagNum;
+        refEntity_t  *parent;
+        dtiki_t      *tiki;
+        orientation_t tagOrient;
+        vec3_t        tagOrigin;
 
-        parent = cgi.R_GetRenderEntity(cent->currentState.parent);
+        parent = CG_GetCachedParentEntity(cent);
         if (!parent) {
             if (developer->integer > 1) {
                 cgi.DPrintf("CG_ModelAnim: Could not find parent entity\n");
@@ -1206,7 +1385,7 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
 
         if (s1->parent != cg.snap->ps.clientNum || bThirdPerson) {
             dtiki_t *oldTiki = parent->hOldModel ? cgi.R_Model_GetHandle(parent->hOldModel) : NULL;
-            tiki = cgi.R_Model_GetHandle(parent->hModel);
+            tiki             = cgi.R_Model_GetHandle(parent->hModel);
             if (!tiki) {
                 return;
             }
@@ -1222,7 +1401,8 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
             if (iTagNum < 0 || iTagNum >= tiki->m_boneList.m_numChannels) {
                 return;
             }
-            CG_AttachEntity(&model, parent, tiki, iTagNum, s1->attach_use_angles, s1->attach_offset);
+            CG_GetCachedParentTagOrientation(cent, parent, iTagNum, &tagOrient, tagOrigin);
+            CG_AttachEntityWithOrient(&model, parent, &tagOrient, tagOrigin, s1->attach_use_angles, s1->attach_offset);
         } else {
             tiki = cg.pPlayerFPSModel;
             if (!tiki) {
@@ -1240,7 +1420,10 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
             if (!Q_stricmp(szTagName, "eyes bone")) {
                 CG_AttachEyeEntity(&model, parent, tiki, iTagNum, s1->attach_use_angles, s1->attach_offset);
             } else if (!Q_stricmp(szTagName, "tag_weapon_right") || !Q_stricmp(szTagName, "tag_weapon_left")) {
-                CG_AttachEntity(&model, parent, tiki, iTagNum, s1->attach_use_angles, s1->attach_offset);
+                CG_GetCachedParentTagOrientation(cent, parent, iTagNum, &tagOrient, tagOrigin);
+                CG_AttachEntityWithOrient(
+                    &model, parent, &tagOrient, tagOrigin, s1->attach_use_angles, s1->attach_offset
+                );
             } else {
                 return;
             }
@@ -1313,15 +1496,14 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
         int iTagNum;
         // Automatically calculate the footsteps sounds
 
+        iTagNum = CG_GetCachedRightFootTag(model.tiki);
         if (cent->bFootOnGround_Right) {
-            iTagNum = cgi.Tag_NumForName(model.tiki, "Bip01 R Foot");
             if (iTagNum >= 0) {
                 cent->bFootOnGround_Right = cgi.TIKI_IsOnGround(&model, iTagNum, 13.653847f);
             } else {
                 cent->bFootOnGround_Right = qtrue;
             }
         } else {
-            iTagNum = cgi.Tag_NumForName(model.tiki, "Bip01 R Foot");
             if (iTagNum >= 0) {
                 if (cgi.TIKI_IsOnGround(&model, iTagNum, 13.461539f)) {
                     CG_Footstep(
@@ -1338,15 +1520,14 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
             }
         }
 
+        iTagNum = CG_GetCachedLeftFootTag(model.tiki);
         if (cent->bFootOnGround_Left) {
-            iTagNum = cgi.Tag_NumForName(model.tiki, "Bip01 L Foot");
             if (iTagNum >= 0) {
                 cent->bFootOnGround_Left = cgi.TIKI_IsOnGround(&model, iTagNum, 13.653847f);
             } else {
                 cent->bFootOnGround_Left = qtrue;
             }
         } else {
-            iTagNum = cgi.Tag_NumForName(model.tiki, "Bip01 L Foot");
             if (iTagNum >= 0) {
                 if (cgi.TIKI_IsOnGround(&model, iTagNum, 13.461539f)) {
                     CG_Footstep(
@@ -1379,8 +1560,9 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
                 cent->animLast[i] = -1;
             }
 
-            cent->animLastWeight = 0;
-            cent->usageIndexLast = 0;
+            cent->animLastWeight     = 0;
+            cent->animFirstFiredMask = 0;
+            cent->usageIndexLast     = 0;
 
             cg.bFPSModelLastFrame = !bThirdPerson;
         }
@@ -1474,24 +1656,24 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
                     || !Q_stricmp(weaponstring, "Mauser KAR 98K") || !Q_stricmp(weaponstring, "KAR98 - Sniper")) {
                     // show the garand hands
 
-                    iSurfaceNum = cgi.Surface_NameToNum(model.tiki, "lefthand");
+                    iSurfaceNum = CG_GetCachedLeftHandSurface(model.tiki);
                     if (iSurfaceNum >= 0) {
                         model.surfaces[iSurfaceNum] |= MDL_SURFACE_NODRAW;
                     }
 
-                    iSurfaceNum = cgi.Surface_NameToNum(model.tiki, "garandhand");
+                    iSurfaceNum = CG_GetCachedGarandHandSurface(model.tiki);
                     if (iSurfaceNum >= 0) {
                         model.surfaces[iSurfaceNum] &= ~MDL_SURFACE_NODRAW;
                     }
                 } else {
                     // hide the garand hands
 
-                    iSurfaceNum = cgi.Surface_NameToNum(model.tiki, "garandhand");
+                    iSurfaceNum = CG_GetCachedGarandHandSurface(model.tiki);
                     if (iSurfaceNum >= 0) {
                         model.surfaces[iSurfaceNum] |= MDL_SURFACE_NODRAW;
                     }
 
-                    iSurfaceNum = cgi.Surface_NameToNum(model.tiki, "lefthand");
+                    iSurfaceNum = CG_GetCachedLeftHandSurface(model.tiki);
                     if (iSurfaceNum >= 0) {
                         model.surfaces[iSurfaceNum] &= ~MDL_SURFACE_NODRAW;
                     }
@@ -1519,7 +1701,6 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
 
     model.reType = RT_MODEL;
     if (!(s1->renderfx & RF_DONTDRAW)) {
-        cgi.R_Model_GetHandle(model.hModel);
         if (VectorCompare(model.origin, vec3_origin)) {
             VectorCopy(s1->origin, model.origin);
             AngleVectors(s1->angles, model.axis[0], model.axis[1], model.axis[2]);
@@ -1543,12 +1724,15 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
                 }
             }
         }
+    } else {
+        cent->animFirstFiredMask = 0;
     }
 
     for (i = 0; i < MAX_FRAMEINFOS; i++) {
         // process the entry commands of the current anim
         if (model.frameInfo[i].weight) {
             if (!((cent->animLastWeight >> i) & 1) || model.frameInfo[i].index != cent->animLast[i]) {
+                cent->animFirstFiredMask &= ~(1 << i);
                 CG_ProcessEntityCommands(TIKI_FRAME_ENTRY, model.frameInfo[i].index, s1->number, &model, cent);
                 if (cent->animLastTimes[i] == -1) {
                     cent->animLast[i]      = model.frameInfo[i].index;
@@ -1568,6 +1752,7 @@ void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime)
             cent->animLastWeight |= 1 << i;
         } else {
             cent->animLastWeight &= ~(1 << i);
+            cent->animFirstFiredMask &= ~(1 << i);
         }
     }
 

@@ -8,7 +8,7 @@ use crate::{
     abi::polyVert_t,
     world::{Bounds, Face, V3, Vertex, World, dot},
 };
-use std::{array, ops::Range};
+use std::{array, cell::RefCell, ops::Range};
 
 const MAX_VERTS_ON_POLY: usize = 64;
 const MARKER_OFFSET: f32 = 0.25;
@@ -33,7 +33,7 @@ pub struct MarkFragment {
     pub index: i32,
 }
 
-/// A terrain mark polygon submitted via `AddTerrainMarkToScene`.
+/// A terrain mark polygon materialized into an owned `Vec<Vertex>` (for legacy callers).
 #[derive(Clone, Debug)]
 pub struct TerrainMark {
     pub terrain_index: i32,
@@ -41,11 +41,21 @@ pub struct TerrainMark {
     pub vertices: Vec<Vertex>,
 }
 
-/// Per-scene storage for terrain decals submitted through `AddTerrainMarkToScene`.
+/// Compact span descriptor for a terrain mark stored in `TerrainMarks`'s flat vertex buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerrainMarkSpan {
+    pub terrain_index: i32,
+    pub shader: i32,
+    pub verts: Range<u32>,
+}
+
+/// Per-scene storage for terrain decals submitted through `AddTerrainMarkToScene`,
+/// backed by a single flat `verts: Vec<Vertex>` + compact `Range<u32>` spans
+/// (zero per-mark heap allocations).
 #[derive(Default, Clone, Debug)]
 pub struct TerrainMarks {
-    marks: Vec<TerrainMark>,
-    vertex_count: usize,
+    spans: Vec<TerrainMarkSpan>,
+    verts: Vec<Vertex>,
 }
 
 impl TerrainMarks {
@@ -53,20 +63,26 @@ impl TerrainMarks {
         Self::default()
     }
 
-    pub fn push(&mut self, terrain_index: i32, shader: i32, vertices: Vec<Vertex>) -> bool {
+    pub fn push_slice(&mut self, terrain_index: i32, shader: i32, vertices: &[Vertex]) -> bool {
         if !(3..=MAX_TERRAIN_MARK_VERTS).contains(&vertices.len())
-            || self.marks.len() >= MAX_TERRAIN_MARKS
-            || self.vertex_count + vertices.len() > MAX_TERRAIN_MARK_VERTS
+            || self.spans.len() >= MAX_TERRAIN_MARKS
+            || self.verts.len() + vertices.len() > MAX_TERRAIN_MARK_VERTS
         {
             return false;
         }
-        self.vertex_count += vertices.len();
-        self.marks.push(TerrainMark {
+        let start = self.verts.len() as u32;
+        self.verts.extend_from_slice(vertices);
+        let end = self.verts.len() as u32;
+        self.spans.push(TerrainMarkSpan {
             terrain_index,
             shader,
-            vertices,
+            verts: start..end,
         });
         true
+    }
+
+    pub fn push(&mut self, terrain_index: i32, shader: i32, vertices: Vec<Vertex>) -> bool {
+        self.push_slice(terrain_index, shader, &vertices)
     }
 
     pub fn push_poly_verts(
@@ -76,55 +92,85 @@ impl TerrainMarks {
         verts: &[polyVert_t],
     ) -> bool {
         if !(3..=MAX_TERRAIN_MARK_VERTS).contains(&verts.len())
-            || self.marks.len() >= MAX_TERRAIN_MARKS
-            || self.vertex_count + verts.len() > MAX_TERRAIN_MARK_VERTS
+            || self.spans.len() >= MAX_TERRAIN_MARKS
+            || self.verts.len() + verts.len() > MAX_TERRAIN_MARK_VERTS
         {
             return false;
         }
-        let vertices = verts
-            .iter()
-            .map(|v| Vertex {
-                xyz: v.xyz,
-                uv: v.st,
-                lm: [0.; 2],
-                color: v.modulate,
-            })
-            .collect();
-        self.push(terrain_index, shader, vertices)
+        let start = self.verts.len() as u32;
+        self.verts.extend(verts.iter().map(|v| Vertex {
+            xyz: v.xyz,
+            uv: v.st,
+            lm: [0.; 2],
+            color: v.modulate,
+        }));
+        let end = self.verts.len() as u32;
+        self.spans.push(TerrainMarkSpan {
+            terrain_index,
+            shader,
+            verts: start..end,
+        });
+        true
     }
 
-    pub fn as_slice(&self) -> &[TerrainMark] {
-        &self.marks
+    pub fn spans(&self) -> &[TerrainMarkSpan] {
+        &self.spans
     }
 
-    pub fn iter(&self) -> std::slice::Iter<'_, TerrainMark> {
-        self.marks.iter()
+    pub fn vertices(&self) -> &[Vertex] {
+        &self.verts
     }
 
-    pub fn drain(&mut self) -> std::vec::Drain<'_, TerrainMark> {
-        self.vertex_count = 0;
-        self.marks.drain(..)
+    #[inline]
+    pub fn mark_vertices(&self, span: &TerrainMarkSpan) -> &[Vertex] {
+        &self.verts[span.verts.start as usize..span.verts.end as usize]
+    }
+
+    pub fn iter_spans(&self) -> impl Iterator<Item = (i32, i32, &[Vertex])> {
+        self.spans.iter().map(|s| {
+            (
+                s.terrain_index,
+                s.shader,
+                &self.verts[s.verts.start as usize..s.verts.end as usize],
+            )
+        })
+    }
+
+    pub fn as_slice(&self) -> &[TerrainMarkSpan] {
+        &self.spans
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, TerrainMarkSpan> {
+        self.spans.iter()
     }
 
     pub fn into_marks(self) -> Vec<TerrainMark> {
-        self.marks
+        let Self { spans, verts } = self;
+        spans
+            .into_iter()
+            .map(|s| TerrainMark {
+                terrain_index: s.terrain_index,
+                shader: s.shader,
+                vertices: verts[s.verts.start as usize..s.verts.end as usize].to_vec(),
+            })
+            .collect()
     }
 
     pub fn len(&self) -> usize {
-        self.marks.len()
+        self.spans.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.marks.is_empty()
+        self.spans.is_empty()
     }
 
     pub fn vertex_count(&self) -> usize {
-        self.vertex_count
+        self.verts.len()
     }
 
     pub fn clear(&mut self) {
-        self.marks.clear();
-        self.vertex_count = 0;
+        self.spans.clear();
+        self.verts.clear();
     }
 }
 
@@ -202,11 +248,81 @@ enum Side {
     On,
 }
 
+struct PolyBuf {
+    pts: [V3; MAX_VERTS_ON_POLY],
+    len: usize,
+}
+
+impl PolyBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            pts: [[0.; 3]; MAX_VERTS_ON_POLY],
+            len: 0,
+        }
+    }
+    #[inline]
+    fn clear(&mut self) {
+        self.len = 0;
+    }
+    #[inline]
+    fn push(&mut self, p: V3) {
+        if self.len < MAX_VERTS_ON_POLY {
+            self.pts[self.len] = p;
+            self.len += 1;
+        }
+    }
+    #[inline]
+    fn as_slice(&self) -> &[V3] {
+        &self.pts[..self.len]
+    }
+    #[inline]
+    fn copy_from_slice(&mut self, src: &[V3]) {
+        let n = src.len().min(MAX_VERTS_ON_POLY);
+        self.pts[..n].copy_from_slice(&src[..n]);
+        self.len = n;
+    }
+}
+
+/// Reusable scratch buffers for `mark_fragments_with_scratch` (zero per-call heap allocations).
+#[derive(Default, Clone, Debug)]
+pub struct MarkScratch {
+    bsp_stack: Vec<i32>,
+    face_stamp: Vec<u32>,
+    stamp: u32,
+    pub out_points: Vec<V3>,
+    pub out_fragments: Vec<MarkFragment>,
+}
+
+impl MarkScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn begin(&mut self, num_faces: usize) {
+        self.bsp_stack.clear();
+        self.out_points.clear();
+        self.out_fragments.clear();
+        if self.face_stamp.len() < num_faces {
+            self.face_stamp.resize(num_faces, 0);
+        }
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.face_stamp.fill(0);
+            self.stamp = 1;
+        }
+    }
+}
+
+thread_local! {
+    static MARK_SCRATCH: RefCell<MarkScratch> = RefCell::new(MarkScratch::new());
+}
+
 /// Sutherland-Hodgman clip against a single half-space `dot(p, normal) >= dist`,
 /// matching `R_ChopPolyBehindPlane` in `tr_marks.c`.
 fn chop_poly_behind_plane(
     in_points: &[V3],
-    out_points: &mut Vec<V3>,
+    out_points: &mut PolyBuf,
     normal: V3,
     dist: f32,
     epsilon: f32,
@@ -242,7 +358,7 @@ fn chop_poly_behind_plane(
         return;
     }
     if back_count == 0 {
-        out_points.extend_from_slice(in_points);
+        out_points.copy_from_slice(in_points);
         return;
     }
 
@@ -275,8 +391,8 @@ struct ClipContext<'a> {
     max_fragments: usize,
     out_points: &'a mut Vec<V3>,
     out_fragments: &'a mut Vec<MarkFragment>,
-    buf_a: &'a mut Vec<V3>,
-    buf_b: &'a mut Vec<V3>,
+    buf_a: &'a mut PolyBuf,
+    buf_b: &'a mut PolyBuf,
 }
 
 fn clip_face(ctx: &mut ClipContext<'_>, face: &Face, frag_index: i32) {
@@ -337,27 +453,29 @@ fn clip_face(ctx: &mut ClipContext<'_>, face: &Face, frag_index: i32) {
             continue;
         }
 
-        ctx.buf_a.clear();
-        ctx.buf_a.push(add_scaled(p0, normal, MARKER_OFFSET));
-        ctx.buf_a.push(add_scaled(p1, normal, MARKER_OFFSET));
-        ctx.buf_a.push(add_scaled(p2, normal, MARKER_OFFSET));
+        let mut cur: &mut PolyBuf = &mut *ctx.buf_a;
+        let mut next: &mut PolyBuf = &mut *ctx.buf_b;
+        cur.clear();
+        cur.push(add_scaled(p0, normal, MARKER_OFFSET));
+        cur.push(add_scaled(p1, normal, MARKER_OFFSET));
+        cur.push(add_scaled(p2, normal, MARKER_OFFSET));
 
         for &(plane_n, plane_d) in ctx.planes {
-            chop_poly_behind_plane(ctx.buf_a, ctx.buf_b, plane_n, plane_d, ON_EPSILON);
-            std::mem::swap(ctx.buf_a, ctx.buf_b);
-            if ctx.buf_a.len() < 3 {
+            chop_poly_behind_plane(cur.as_slice(), next, plane_n, plane_d, ON_EPSILON);
+            std::mem::swap(&mut cur, &mut next);
+            if cur.len < 3 {
                 break;
             }
         }
-        if ctx.buf_a.len() < 3 {
+        if cur.len < 3 {
             continue;
         }
-        if ctx.out_points.len() + ctx.buf_a.len() > ctx.max_points {
+        if ctx.out_points.len() + cur.len > ctx.max_points {
             continue;
         }
         let first_point = ctx.out_points.len() as i32;
-        let num_points = ctx.buf_a.len() as i32;
-        ctx.out_points.extend_from_slice(ctx.buf_a);
+        let num_points = cur.len as i32;
+        ctx.out_points.extend_from_slice(cur.as_slice());
         ctx.out_fragments.push(MarkFragment {
             first_point,
             num_points,
@@ -365,6 +483,281 @@ fn clip_face(ctx: &mut ClipContext<'_>, face: &Face, frag_index: i32) {
         });
         if ctx.out_fragments.len() >= ctx.max_fragments {
             return;
+        }
+    }
+}
+
+/// Zero-allocation variant of `mark_fragments` that traverses `world.nodes` with `query_bounds`
+/// and writes clipped results into `scratch.out_points` / `scratch.out_fragments`.
+#[allow(clippy::too_many_arguments)]
+pub fn mark_fragments_with_scratch(
+    world: &World,
+    bmodel_faces: Option<Range<usize>>,
+    model_origin: V3,
+    model_axis: Option<[V3; 3]>,
+    points: &[V3],
+    projection: V3,
+    max_points: usize,
+    max_fragments: usize,
+    radius_sq: f32,
+    scratch: &mut MarkScratch,
+) {
+    scratch.begin(world.faces.len());
+    if points.len() < 3
+        || max_points < 3
+        || max_fragments == 0
+        || !projection.iter().all(|v| v.is_finite())
+        || !model_origin.iter().all(|v| v.is_finite())
+        || model_axis.is_some_and(|a| !a.iter().flatten().all(|v| v.is_finite()))
+    {
+        return;
+    }
+
+    let num_points = points.len().min(MAX_VERTS_ON_POLY);
+    if !points[..num_points].iter().flatten().all(|v| v.is_finite()) {
+        return;
+    }
+
+    let mut local_points_buf = [[0.0f32; 3]; MAX_VERTS_ON_POLY];
+    let local_proj: V3 = if bmodel_faces.is_some() {
+        for (dst, &p) in local_points_buf[..num_points]
+            .iter_mut()
+            .zip(&points[..num_points])
+        {
+            let d = sub(p, model_origin);
+            *dst = match model_axis {
+                Some(axis) => [dot(d, axis[0]), dot(d, axis[1]), dot(d, axis[2])],
+                None => d,
+            };
+        }
+        match model_axis {
+            Some(axis) => [
+                dot(projection, axis[0]),
+                dot(projection, axis[1]),
+                dot(projection, axis[2]),
+            ],
+            None => projection,
+        }
+    } else {
+        local_points_buf[..num_points].copy_from_slice(&points[..num_points]);
+        projection
+    };
+    let local_points = &local_points_buf[..num_points];
+
+    let proj_len_sq = dot(local_proj, local_proj);
+    if !proj_len_sq.is_finite() || proj_len_sq <= 1e-12 {
+        return;
+    }
+    let proj_len = proj_len_sq.sqrt();
+    let inv_proj_len = 1. / proj_len;
+    let proj_dir = [
+        local_proj[0] * inv_proj_len,
+        local_proj[1] * inv_proj_len,
+        local_proj[2] * inv_proj_len,
+    ];
+
+    let mut bounds = Bounds([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+    for &p in local_points {
+        add_point_to_bounds(&mut bounds, p);
+        add_point_to_bounds(&mut bounds, add(p, local_proj));
+        add_point_to_bounds(&mut bounds, add_scaled(p, proj_dir, -20.));
+    }
+
+    let span = sub(bounds.1, bounds.0);
+    let proj_comp = -dot(span, proj_dir);
+    let box_perp = add_scaled(span, proj_dir, proj_comp);
+    let radius = dot(box_perp, box_perp).sqrt();
+
+    let (front_push, back_push) = if bmodel_faces.is_some() {
+        (32.0f32, proj_len.clamp(20., 32.))
+    } else {
+        (
+            radius.clamp(1., 32.),
+            radius.max(proj_len.min(32.)).max(20.),
+        )
+    };
+
+    // Ensure query bounds cover the entire projection depth slab.
+    let mut query_bounds = bounds;
+    for &p in local_points {
+        add_point_to_bounds(&mut query_bounds, add_scaled(p, proj_dir, -front_push));
+        add_point_to_bounds(&mut query_bounds, add_scaled(p, proj_dir, back_push));
+    }
+    query_bounds = expand_bounds(query_bounds, 1.);
+
+    let inv_n = 1. / num_points as f32;
+    let centroid = array::from_fn(|k| local_points.iter().map(|p| p[k]).sum::<f32>() * inv_n);
+
+    let mut planes_buf = [([0.0f32; 3], 0.0f32); MAX_VERTS_ON_POLY + 2];
+    let mut plane_count = 0usize;
+    let neg_proj = neg(local_proj);
+    for i in 0..num_points {
+        let p0 = local_points[i];
+        let p1 = local_points[(i + 1) % num_points];
+        let Some(mut normal) = normalize(cross(sub(p1, p0), neg_proj)) else {
+            continue;
+        };
+        if dot(sub(centroid, p0), normal) < 0. {
+            normal = neg(normal);
+        }
+        planes_buf[plane_count] = (normal, dot(normal, p0));
+        plane_count += 1;
+    }
+    if plane_count < 3 {
+        return;
+    }
+
+    // Near (front) and far (back) clipping planes along projection axis.
+    let near_idx = plane_count;
+    planes_buf[plane_count] = (proj_dir, dot(proj_dir, local_points[0]) - front_push);
+    plane_count += 1;
+    let far_idx = plane_count;
+    let neg_proj_dir = neg(proj_dir);
+    planes_buf[plane_count] = (neg_proj_dir, dot(neg_proj_dir, local_points[0]) - back_push);
+    plane_count += 1;
+
+    let mut buf_a = PolyBuf::new();
+    let mut buf_b = PolyBuf::new();
+    let MarkScratch {
+        bsp_stack,
+        face_stamp,
+        stamp,
+        out_points,
+        out_fragments,
+    } = scratch;
+    let visit_stamp = *stamp;
+
+    if let Some(face_range) = bmodel_faces {
+        let start = face_range.start.min(world.faces.len());
+        let end = face_range.end.min(world.faces.len());
+        if start < end {
+            let mut ctx = ClipContext {
+                world,
+                proj_dir,
+                planes: &planes_buf[..plane_count],
+                query_bounds,
+                min_facing_dot: 0.5,
+                max_points,
+                max_fragments,
+                out_points,
+                out_fragments,
+                buf_a: &mut buf_a,
+                buf_b: &mut buf_b,
+            };
+            for face in &world.faces[start..end] {
+                clip_face(&mut ctx, face, 0);
+                if ctx.out_fragments.len() >= max_fragments {
+                    break;
+                }
+            }
+        }
+        return;
+    }
+
+    let world_range = world
+        .models
+        .first()
+        .cloned()
+        .unwrap_or(0..world.faces.len());
+    let start = world_range.start.min(world.faces.len());
+    let end = world_range.end.min(world.faces.len());
+    if start < end {
+        let mut ctx = ClipContext {
+            world,
+            proj_dir,
+            planes: &planes_buf[..plane_count],
+            query_bounds,
+            min_facing_dot: 0.5,
+            max_points,
+            max_fragments,
+            out_points,
+            out_fragments,
+            buf_a: &mut buf_a,
+            buf_b: &mut buf_b,
+        };
+        if !world.nodes.is_empty() && !world.leaves.is_empty() {
+            // Traverse world BSP nodes with query_bounds, visiting only overlapping leaves' faces.
+            let c = [
+                (query_bounds.0[0] + query_bounds.1[0]) * 0.5,
+                (query_bounds.0[1] + query_bounds.1[1]) * 0.5,
+                (query_bounds.0[2] + query_bounds.1[2]) * 0.5,
+            ];
+            let e = [
+                (query_bounds.1[0] - query_bounds.0[0]) * 0.5,
+                (query_bounds.1[1] - query_bounds.0[1]) * 0.5,
+                (query_bounds.1[2] - query_bounds.0[2]) * 0.5,
+            ];
+            bsp_stack.clear();
+            bsp_stack.push(0);
+            'bsp: while let Some(index) = bsp_stack.pop() {
+                if index < 0 {
+                    let li = (!index) as usize;
+                    let Some(leaf) = world.leaves.get(li) else {
+                        continue;
+                    };
+                    if leaf.marks.is_empty() {
+                        continue;
+                    }
+                    if let Some(leaf_faces) = world.marks.get(leaf.marks.clone()) {
+                        for &fi in leaf_faces {
+                            if fi < start || fi >= end || face_stamp[fi] == visit_stamp {
+                                continue;
+                            }
+                            face_stamp[fi] = visit_stamp;
+                            clip_face(&mut ctx, &world.faces[fi], 0);
+                            if ctx.out_fragments.len() >= max_fragments {
+                                break 'bsp;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let Some(node) = world.nodes.get(index as usize) else {
+                    continue;
+                };
+                let [nx, ny, nz, dist] = world.planes[node.plane];
+                let d = nx * c[0] + ny * c[1] + nz * c[2];
+                let r = nx.abs() * e[0] + ny.abs() * e[1] + nz.abs() * e[2];
+                if d - r <= dist {
+                    bsp_stack.push(node.children[1]);
+                }
+                if d + r >= dist {
+                    bsp_stack.push(node.children[0]);
+                }
+            }
+        } else {
+            for face in &world.faces[start..end] {
+                clip_face(&mut ctx, face, 0);
+                if ctx.out_fragments.len() >= max_fragments {
+                    break;
+                }
+            }
+        }
+    }
+
+    if radius_sq >= 0. && out_fragments.len() < max_fragments && !world.terrain.is_empty() {
+        // Match tr_marks.c R_AddMarkFragmentsToTerrain extra projection slack on sloped terrain.
+        planes_buf[near_idx].1 -= 96.;
+        planes_buf[far_idx].1 -= 108.;
+        let terrain_bounds = expand_bounds(query_bounds, 108.);
+        let mut ctx = ClipContext {
+            world,
+            proj_dir,
+            planes: &planes_buf[..plane_count],
+            query_bounds: terrain_bounds,
+            min_facing_dot: 0.1,
+            max_points,
+            max_fragments,
+            out_points,
+            out_fragments,
+            buf_a: &mut buf_a,
+            buf_b: &mut buf_b,
+        };
+        for (ti, face) in world.terrain.iter().enumerate() {
+            clip_face(&mut ctx, face, (ti + 1) as i32);
+            if ctx.out_fragments.len() >= max_fragments {
+                break;
+            }
         }
     }
 }
@@ -389,200 +782,22 @@ pub fn mark_fragments(
     max_fragments: usize,
     radius_sq: f32,
 ) -> (Vec<V3>, Vec<MarkFragment>) {
-    if points.len() < 3
-        || max_points < 3
-        || max_fragments == 0
-        || !projection.iter().all(|v| v.is_finite())
-        || !model_origin.iter().all(|v| v.is_finite())
-        || model_axis.is_some_and(|a| !a.iter().flatten().all(|v| v.is_finite()))
-    {
-        return (Vec::new(), Vec::new());
-    }
-
-    let num_points = points.len().min(MAX_VERTS_ON_POLY);
-    if !points[..num_points].iter().flatten().all(|v| v.is_finite()) {
-        return (Vec::new(), Vec::new());
-    }
-
-    let (local_points, local_proj): (Vec<V3>, V3) = if bmodel_faces.is_some() {
-        let pts = points[..num_points]
-            .iter()
-            .map(|&p| {
-                let d = sub(p, model_origin);
-                match model_axis {
-                    Some(axis) => [dot(d, axis[0]), dot(d, axis[1]), dot(d, axis[2])],
-                    None => d,
-                }
-            })
-            .collect();
-        let proj = match model_axis {
-            Some(axis) => [
-                dot(projection, axis[0]),
-                dot(projection, axis[1]),
-                dot(projection, axis[2]),
-            ],
-            None => projection,
-        };
-        (pts, proj)
-    } else {
-        (points[..num_points].to_vec(), projection)
-    };
-
-    let proj_len_sq = dot(local_proj, local_proj);
-    if !proj_len_sq.is_finite() || proj_len_sq <= 1e-12 {
-        return (Vec::new(), Vec::new());
-    }
-    let proj_len = proj_len_sq.sqrt();
-    let proj_dir = [
-        local_proj[0] / proj_len,
-        local_proj[1] / proj_len,
-        local_proj[2] / proj_len,
-    ];
-
-    let mut bounds = Bounds([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-    for &p in &local_points {
-        add_point_to_bounds(&mut bounds, p);
-        add_point_to_bounds(&mut bounds, add(p, local_proj));
-        add_point_to_bounds(&mut bounds, add_scaled(p, proj_dir, -20.));
-    }
-
-    let span = sub(bounds.1, bounds.0);
-    let proj_comp = -dot(span, proj_dir);
-    let box_perp = add_scaled(span, proj_dir, proj_comp);
-    let radius = dot(box_perp, box_perp).sqrt();
-
-    let (front_push, back_push) = if bmodel_faces.is_some() {
-        (32.0f32, proj_len.clamp(20., 32.))
-    } else {
-        (
-            radius.clamp(1., 32.),
-            radius.max(proj_len.min(32.)).max(20.),
-        )
-    };
-
-    // Ensure query bounds cover the entire projection depth slab.
-    let mut query_bounds = bounds;
-    for &p in &local_points {
-        add_point_to_bounds(&mut query_bounds, add_scaled(p, proj_dir, -front_push));
-        add_point_to_bounds(&mut query_bounds, add_scaled(p, proj_dir, back_push));
-    }
-    query_bounds = expand_bounds(query_bounds, 1.);
-
-    let inv_n = 1. / num_points as f32;
-    let centroid = array::from_fn(|k| local_points.iter().map(|p| p[k]).sum::<f32>() * inv_n);
-
-    let mut planes = Vec::with_capacity(num_points + 2);
-    let neg_proj = neg(local_proj);
-    for i in 0..num_points {
-        let p0 = local_points[i];
-        let p1 = local_points[(i + 1) % num_points];
-        let Some(mut normal) = normalize(cross(sub(p1, p0), neg_proj)) else {
-            continue;
-        };
-        if dot(sub(centroid, p0), normal) < 0. {
-            normal = neg(normal);
-        }
-        planes.push((normal, dot(normal, p0)));
-    }
-    if planes.len() < 3 {
-        return (Vec::new(), Vec::new());
-    }
-
-    // Near (front) and far (back) clipping planes along projection axis.
-    let near_idx = planes.len();
-    planes.push((proj_dir, dot(proj_dir, local_points[0]) - front_push));
-    let far_idx = planes.len();
-    let neg_proj_dir = neg(proj_dir);
-    planes.push((neg_proj_dir, dot(neg_proj_dir, local_points[0]) - back_push));
-
-    let mut out_points = Vec::new();
-    let mut out_fragments = Vec::new();
-    let mut buf_a = Vec::with_capacity(MAX_VERTS_ON_POLY);
-    let mut buf_b = Vec::with_capacity(MAX_VERTS_ON_POLY);
-
-    if let Some(face_range) = bmodel_faces {
-        let start = face_range.start.min(world.faces.len());
-        let end = face_range.end.min(world.faces.len());
-        if start < end {
-            let mut ctx = ClipContext {
-                world,
-                proj_dir,
-                planes: &planes,
-                query_bounds,
-                min_facing_dot: 0.5,
-                max_points,
-                max_fragments,
-                out_points: &mut out_points,
-                out_fragments: &mut out_fragments,
-                buf_a: &mut buf_a,
-                buf_b: &mut buf_b,
-            };
-            for face in &world.faces[start..end] {
-                clip_face(&mut ctx, face, 0);
-                if ctx.out_fragments.len() >= max_fragments {
-                    break;
-                }
-            }
-        }
-        return (out_points, out_fragments);
-    }
-
-    let world_range = world
-        .models
-        .first()
-        .cloned()
-        .unwrap_or(0..world.faces.len());
-    let start = world_range.start.min(world.faces.len());
-    let end = world_range.end.min(world.faces.len());
-    if start < end {
-        let mut ctx = ClipContext {
+    MARK_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        mark_fragments_with_scratch(
             world,
-            proj_dir,
-            planes: &planes,
-            query_bounds,
-            min_facing_dot: 0.5,
+            bmodel_faces,
+            model_origin,
+            model_axis,
+            points,
+            projection,
             max_points,
             max_fragments,
-            out_points: &mut out_points,
-            out_fragments: &mut out_fragments,
-            buf_a: &mut buf_a,
-            buf_b: &mut buf_b,
-        };
-        for face in &world.faces[start..end] {
-            clip_face(&mut ctx, face, 0);
-            if ctx.out_fragments.len() >= max_fragments {
-                break;
-            }
-        }
-    }
-
-    if radius_sq >= 0. && out_fragments.len() < max_fragments && !world.terrain.is_empty() {
-        // Match tr_marks.c R_AddMarkFragmentsToTerrain extra projection slack on sloped terrain.
-        planes[near_idx].1 -= 96.;
-        planes[far_idx].1 -= 108.;
-        let terrain_bounds = expand_bounds(query_bounds, 108.);
-        let mut ctx = ClipContext {
-            world,
-            proj_dir,
-            planes: &planes,
-            query_bounds: terrain_bounds,
-            min_facing_dot: 0.1,
-            max_points,
-            max_fragments,
-            out_points: &mut out_points,
-            out_fragments: &mut out_fragments,
-            buf_a: &mut buf_a,
-            buf_b: &mut buf_b,
-        };
-        for (ti, face) in world.terrain.iter().enumerate() {
-            clip_face(&mut ctx, face, (ti + 1) as i32);
-            if ctx.out_fragments.len() >= max_fragments {
-                break;
-            }
-        }
-    }
-
-    (out_points, out_fragments)
+            radius_sq,
+            &mut scratch,
+        );
+        (scratch.out_points.clone(), scratch.out_fragments.clone())
+    })
 }
 
 #[cfg(test)]
@@ -1141,14 +1356,83 @@ mod tests {
         assert!(store.push_poly_verts(1, 7, &tri));
         assert_eq!(store.len(), 1);
         assert_eq!(store.vertex_count(), 3);
-        assert_eq!(store.as_slice()[0].terrain_index, 1);
-        assert_eq!(store.as_slice()[0].shader, 7);
-        assert_eq!(store.as_slice()[0].vertices[1].color, [200, 180, 160, 255]);
+        assert_eq!(store.spans()[0].terrain_index, 1);
+        assert_eq!(store.spans()[0].shader, 7);
+        assert_eq!(store.spans()[0].verts, 0..3);
+        assert_eq!(
+            store.mark_vertices(&store.spans()[0])[1].color,
+            [200, 180, 160, 255]
+        );
+        let spans_iter: Vec<_> = store.iter_spans().collect();
+        assert_eq!(spans_iter.len(), 1);
+        assert_eq!(spans_iter[0].0, 1);
+        assert_eq!(spans_iter[0].1, 7);
+        assert_eq!(spans_iter[0].2.len(), 3);
 
-        let drained: Vec<_> = store.drain().collect();
-        assert_eq!(drained.len(), 1);
+        let materialized = store.clone().into_marks();
+        assert_eq!(materialized.len(), 1);
+        assert_eq!(materialized[0].vertices[1].color, [200, 180, 160, 255]);
+
+        store.clear();
         assert!(store.is_empty());
         assert_eq!(store.vertex_count(), 0);
+    }
+
+    #[test]
+    fn bsp_node_traversal_visits_only_overlapping_leaves_and_deduplicates_faces() {
+        let mut bsp = BspBuilder::new();
+        let wall = bsp.add_shader("textures/wall", 0, 0);
+        let (verts, tris) = wall_quad_at_x10(-50., 50., -50., 50.);
+        bsp.add_face(wall, &verts, &tris);
+        bsp.models.push(0..1);
+        let mut world = bsp.build();
+        // Split space at y = 0: leaf 0 (y >= 0) and leaf 1 (y <= 0) both reference face 0.
+        world.planes = vec![[0., 1., 0., 0.]];
+        world.marks = vec![0, 0];
+        world.leaves = vec![
+            crate::world::Leaf {
+                cluster: 0,
+                area: 0,
+                bounds: Bounds([0., 0., -50.], [20., 50., 50.]),
+                marks: 0..1,
+            },
+            crate::world::Leaf {
+                cluster: 1,
+                area: 0,
+                bounds: Bounds([0., -50., -50.], [20., 0., 50.]),
+                marks: 1..2,
+            },
+        ];
+        world.nodes = vec![crate::world::Node {
+            plane: 0,
+            children: [-1, -2],
+        }];
+
+        // Decal straddling y = 0 touches BOTH leaves, yet face 0 must only be clipped ONCE.
+        let quad = [
+            [10., -10., -10.],
+            [10., 10., -10.],
+            [10., 10., 10.],
+            [10., -10., 10.],
+        ];
+        let mut scratch = MarkScratch::new();
+        mark_fragments_with_scratch(
+            &world,
+            None,
+            [0.; 3],
+            None,
+            &quad,
+            [32., 0., 0.],
+            256,
+            64,
+            200.,
+            &mut scratch,
+        );
+        assert_eq!(scratch.out_fragments.len(), 2);
+        let (pts_compat, frags_compat) =
+            mark_fragments(&world, None, [0.; 3], None, &quad, [32., 0., 0.], 256, 64, 200.);
+        assert_eq!(scratch.out_points, pts_compat);
+        assert_eq!(scratch.out_fragments, frags_compat);
     }
 
     #[test]

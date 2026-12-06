@@ -2,7 +2,23 @@
 
 use crate::facets::{cross, sub};
 use crate::{SURFACE_CLIP_EPSILON, TraceResult, Vec3, dot};
-use std::ops::Range;
+use std::{cell::RefCell, ops::Range};
+
+struct PatchTraceScratch {
+    front: Vec<bool>,
+    inter: Vec<f32>,
+    cross: Vec<u8>,
+}
+
+thread_local! {
+    static PATCH_TRACE_SCRATCH: RefCell<PatchTraceScratch> = const {
+        RefCell::new(PatchTraceScratch {
+            front: Vec::new(),
+            inter: Vec::new(),
+            cross: Vec::new(),
+        })
+    };
+}
 
 const MAX_GRID_SIZE: usize = 129;
 const MAX_FACETS: usize = 1024;
@@ -1281,18 +1297,46 @@ impl PatchCollide {
         if count == 0 || self.facets.is_empty() {
             return;
         }
-        let mut stack_front = [false; 256];
-        let mut stack_inter = [0.0_f32; 256];
-        let mut heap_front = Vec::new();
-        let mut heap_inter = Vec::new();
-        let (front_facing, intersection): (&mut [bool], &mut [f32]) = if count <= 256 {
-            (&mut stack_front[..count], &mut stack_inter[..count])
+        if count <= 256 {
+            let mut stack_front = [false; 256];
+            let mut stack_inter = [0.0_f32; 256];
+            self.trace_point_with_scratch(
+                start,
+                end,
+                offsets,
+                result,
+                &mut stack_front[..count],
+                &mut stack_inter[..count],
+            );
         } else {
-            heap_front.resize(count, false);
-            heap_inter.resize(count, 0.0);
-            (&mut heap_front[..], &mut heap_inter[..])
-        };
+            PATCH_TRACE_SCRATCH.with_borrow_mut(|scratch| {
+                if scratch.front.len() < count {
+                    scratch.front.resize(count, false);
+                }
+                if scratch.inter.len() < count {
+                    scratch.inter.resize(count, 0.0);
+                }
+                self.trace_point_with_scratch(
+                    start,
+                    end,
+                    offsets,
+                    result,
+                    &mut scratch.front[..count],
+                    &mut scratch.inter[..count],
+                );
+            });
+        }
+    }
 
+    fn trace_point_with_scratch(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        offsets: &[Vec3; 8],
+        result: &mut TraceResult,
+        front_facing: &mut [bool],
+        intersection: &mut [f32],
+    ) {
         for (i, pp) in self.planes.iter().enumerate() {
             let n = [pp.plane[0], pp.plane[1], pp.plane[2]];
             let offset = dot(offsets[pp.signbits as usize], n);
@@ -1359,15 +1403,25 @@ impl PatchCollide {
         if count == 0 || self.facets.is_empty() {
             return false;
         }
-        let mut stack_cross = [0_u8; 256];
-        let mut heap_cross = Vec::new();
-        let cross: &mut [u8] = if count <= 256 {
-            &mut stack_cross[..count]
+        if count <= 256 {
+            let mut stack_cross = [0_u8; 256];
+            self.position_test_with_scratch(start, offsets, &mut stack_cross[..count])
         } else {
-            heap_cross.resize(count, 0);
-            &mut heap_cross[..]
-        };
+            PATCH_TRACE_SCRATCH.with_borrow_mut(|scratch| {
+                if scratch.cross.len() < count {
+                    scratch.cross.resize(count, 0);
+                }
+                self.position_test_with_scratch(start, offsets, &mut scratch.cross[..count])
+            })
+        }
+    }
 
+    fn position_test_with_scratch(
+        &self,
+        start: Vec3,
+        offsets: &[Vec3; 8],
+        cross: &mut [u8],
+    ) -> bool {
         for (i, pp) in self.planes.iter().enumerate() {
             let n = [pp.plane[0], pp.plane[1], pp.plane[2]];
             let offset = dot(offsets[pp.signbits as usize], n).abs();

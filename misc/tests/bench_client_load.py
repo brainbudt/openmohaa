@@ -68,6 +68,7 @@ HEADLESS_ENV = {
     "MOHAA_HEADLESS": "1",
     "MOHAA_TIMING": "1",
     "SDL_MAC_BACKGROUND_APP": "1",
+    "SDL_WINDOW_NO_ACTIVATION_WHEN_SHOWN": "1",
     "SDL_AUDIODRIVER": "dummy",
     "ALSOFT_DRIVERS": "null",
 }
@@ -146,11 +147,11 @@ def default_build_dir():
     env_dir = os.environ.get("MOHAA_BUILD_DIR")
     if env_dir:
         return Path(env_dir)
-    for name in ("build", "build-rust"):
+    for name in ("build-fast", "build", "build-rust"):
         candidate = ROOT / name
         if (candidate / "CMakeCache.txt").is_file():
             return candidate
-    for name in ("build", "build-rust"):
+    for name in ("build-fast", "build", "build-rust"):
         candidate = ROOT / name
         if candidate.is_dir():
             return candidate
@@ -638,7 +639,13 @@ def run_once(binary, map_name, map_spec, mode_label, serial, options, state_dir=
             "+set", "fs_homestatepath", str(effective_state_dir),
             "+set", "cl_renderer", options.renderer,
             "+set", "r_headless", "1",
+            "+set", "r_fullscreen", "0",
             "+set", "cl_playintro", "0",
+            "+set", "s_volume", "0",
+            "+set", "s_musicvolume", "0",
+            "+set", "s_ambientvolume", "0",
+            "+set", "in_mouse", "0",
+            "+set", "in_nograb", "1",
             "+set", "r_mode", "-1",
             "+set", "r_customwidth", str(options.width),
             "+set", "r_customheight", str(options.height),
@@ -1059,8 +1066,9 @@ def build_parser():
     )
     cli.add_argument(
         "--check-no-windows",
-        action="store_true",
-        help="macOS: verify via CGWindowListCopyWindowInfo that child PID owns 0 visible windows",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="macOS: verify via CGWindowListCopyWindowInfo that child PID owns 0 visible windows (default: enabled on macOS)",
     )
     cli.add_argument("--set", nargs=2, action="append", default=[], metavar=("CVAR", "VALUE"))
     cli.add_argument("--json-only", action="store_true", help="print JSON report only without ASCII table")
@@ -1099,11 +1107,16 @@ def main():
         cli.error("--max-visual-diff must be non-negative")
     if options.compare_cold_warm and options.mode != "both":
         cli.error("--compare-cold-warm requires --mode both (or default mode)")
-    if options.check_no_windows:
+    if options.check_no_windows is True:
         if sys.platform != "darwin":
             cli.error("--check-no-windows is only supported on macOS")
         if Quartz is None and shutil.which("swift") is None:
             cli.error("--check-no-windows requires PyObjC Quartz or swift")
+    elif options.check_no_windows is None:
+        options.check_no_windows = (
+            sys.platform == "darwin"
+            and (Quartz is not None or shutil.which("swift") is not None)
+        )
 
     dump_png = options.dump_png or options.compare_cold_warm
     modes = ["cold", "warm"] if options.mode == "both" else [options.mode]

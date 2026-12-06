@@ -32,7 +32,7 @@ int			cvar_modifiedFlags;
 cvar_t		cvar_indexes[MAX_CVARS];
 int			cvar_numIndexes;
 
-#define FILE_HASH_SIZE		256
+#define FILE_HASH_SIZE		2048
 static	cvar_t	*hashTable[FILE_HASH_SIZE];
 
 qboolean cvar_global_force = qfalse;
@@ -45,19 +45,15 @@ return a hash value for the filename
 ================
 */
 static long generateHashValue( const char *fname ) {
-	int		i;
-	long	hash;
-	char	letter;
+	unsigned long	hash = 5381;
+	unsigned char	letter;
 
-	hash = 0;
-	i = 0;
-	while (fname[i] != '\0') {
-		letter = tolower(fname[i]);
-		hash+=(long)(letter)*(i+119);
-		i++;
+	while ( *fname != '\0' ) {
+		letter = (unsigned char)tolower( (unsigned char)*fname );
+		hash = ( ( hash << 5 ) + hash ) ^ letter;
+		fname++;
 	}
-	hash &= (FILE_HASH_SIZE-1);
-	return hash;
+	return (long)( hash & ( FILE_HASH_SIZE - 1 ) );
 }
 
 /*

@@ -67,6 +67,22 @@ static char *netsrcString[2] = {
 	"server"
 };
 
+// there needs to be enough loopback messages to hold a complete
+// gamestate of maximum size
+#define	MAX_LOOPBACK	32
+
+typedef struct {
+	byte	data[MAX_PACKETLEN];
+	size_t	datalen;
+} loopmsg_t;
+
+typedef struct {
+	loopmsg_t	msgs[MAX_LOOPBACK];
+	int			get, send;
+} loopback_t;
+
+loopback_t	loopbacks[2];
+
 /*
 ===============
 Netchan_Init
@@ -351,8 +367,10 @@ void Netchan_TransmitNextFragment( netchan_t *chan, netprofpacketlist_t *packetl
 	// send the datagram
 	NET_SendPacket( chan->sock, send.cursize, send.data, chan->remoteAddress );
 	
-	// Store send time and size of this packet for rate control
-	chan->lastSentTime = Sys_Milliseconds();
+	// Store send time and size of this packet for rate control (only remote server channels use lastSentTime)
+	if ( chan->sock == NS_SERVER && chan->remoteAddress.type != NA_LOOPBACK ) {
+		chan->lastSentTime = Sys_Milliseconds();
+	}
 	chan->lastSentSize = send.cursize;
 
 	if ( showpackets->integer ) {
@@ -382,20 +400,22 @@ void Netchan_TransmitNextFragment( netchan_t *chan, netprofpacketlist_t *packetl
 
 /*
 ===============
-Netchan_Transmit
+Netchan_TransmitRemoteOrFragmented
 
-Sends a message to a connection, fragmenting if necessary
-A 0 length will still generate a packet.
+Handles remote transmits and fragmented messages with the 10 KB scratch buffer
+kept out of Netchan_Transmit's fast-path stack frame.
 ================
 */
-void Netchan_Transmit( netchan_t *chan, size_t length, const byte *data, netprofpacketlist_t *packetlist ) {
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((noinline)) void Netchan_TransmitRemoteOrFragmented( netchan_t *chan, size_t length, const byte *data, netprofpacketlist_t *packetlist )
+#elif defined(_MSC_VER)
+static __declspec(noinline) void Netchan_TransmitRemoteOrFragmented( netchan_t *chan, size_t length, const byte *data, netprofpacketlist_t *packetlist )
+#else
+static void Netchan_TransmitRemoteOrFragmented( netchan_t *chan, size_t length, const byte *data, netprofpacketlist_t *packetlist )
+#endif
+{
 	msg_t			send;
 	byte			send_buf[MAX_PACKETLEN];
-
-	if ( length > MAX_MSGLEN - 4 ) {
-		Com_Error( ERR_DROP, "Netchan_Transmit: length = %zu", length );
-	}
-	chan->unsentFragmentStart = 0;
 
 	// fragment large reliable messages
 	if ( length >= FRAGMENT_SIZE ) {
@@ -430,8 +450,10 @@ void Netchan_Transmit( netchan_t *chan, size_t length, const byte *data, netprof
 	// send the datagram
 	NET_SendPacket( chan->sock, send.cursize, send.data, chan->remoteAddress );
 
-	// Store send time and size of this packet for rate control
-	chan->lastSentTime = Sys_Milliseconds();
+	// Store send time and size of this packet for rate control (only remote server channels use lastSentTime)
+	if ( chan->sock == NS_SERVER && chan->remoteAddress.type != NA_LOOPBACK ) {
+		chan->lastSentTime = Sys_Milliseconds();
+	}
 	chan->lastSentSize = send.cursize;
 
 	if ( showpackets->integer ) {
@@ -445,6 +467,64 @@ void Netchan_Transmit( netchan_t *chan, size_t length, const byte *data, netprof
 	if (packetlist) {
 		NetProfileAddPacket(packetlist, send.cursize, 0);
 	}
+}
+
+/*
+===============
+Netchan_Transmit
+
+Sends a message to a connection, fragmenting if necessary
+A 0 length will still generate a packet.
+================
+*/
+void Netchan_Transmit( netchan_t *chan, size_t length, const byte *data, netprofpacketlist_t *packetlist ) {
+	if ( length > MAX_MSGLEN - 4 ) {
+		Com_Error( ERR_DROP, "Netchan_Transmit: length = %zu", length );
+	}
+	chan->unsentFragmentStart = 0;
+
+	// Fast path for unfragmented loopback packets: write directly into the
+	// loopback slot without a 10 KB stack buffer, extra memcpy, or clock syscall.
+	if ( chan->remoteAddress.type == NA_LOOPBACK && length < FRAGMENT_SIZE ) {
+		loopback_t	*loop = &loopbacks[chan->sock ^ 1];
+		int			idx = loop->send & (MAX_LOOPBACK - 1);
+		msg_t		send;
+
+		MSG_InitOOB( &send, loop->msgs[idx].data, MAX_PACKETLEN );
+		MSG_WriteLong( &send, chan->outgoingSequence );
+
+		if ( chan->sock == NS_CLIENT ) {
+			MSG_WriteShort( &send, net_qport->integer );
+		}
+
+#ifdef LEGACY_PROTOCOL
+		if ( !chan->compat )
+#endif
+			MSG_WriteLong( &send, NETCHAN_GENCHECKSUM( chan->challenge, chan->outgoingSequence ) );
+
+		chan->outgoingSequence++;
+		MSG_WriteData( &send, data, length );
+
+		loop->msgs[idx].datalen = send.cursize;
+		loop->send++;
+
+		chan->lastSentSize = send.cursize;
+
+		if ( showpackets->integer ) {
+			Com_Printf( "%s send %4zu : s=%i ack=%i\n"
+				, netsrcString[ chan->sock ]
+				, send.cursize
+				, chan->outgoingSequence - 1
+				, chan->incomingSequence );
+		}
+
+		if ( packetlist ) {
+			NetProfileAddPacket( packetlist, send.cursize, 0 );
+		}
+		return;
+	}
+
+	Netchan_TransmitRemoteOrFragmented( chan, length, data, packetlist );
 }
 
 /*
@@ -644,23 +724,6 @@ LOOPBACK BUFFERS FOR LOCAL PLAYER
 =============================================================================
 */
 
-// there needs to be enough loopback messages to hold a complete
-// gamestate of maximum size
-#define	MAX_LOOPBACK	32
-
-typedef struct {
-	byte	data[MAX_PACKETLEN];
-	size_t	datalen;
-} loopmsg_t;
-
-typedef struct {
-	loopmsg_t	msgs[MAX_LOOPBACK];
-	int			get, send;
-} loopback_t;
-
-loopback_t	loopbacks[2];
-
-
 qboolean NET_HasPendingLoopback (void)
 {
 	return (loopbacks[NS_CLIENT].send > loopbacks[NS_CLIENT].get ||
@@ -752,8 +815,12 @@ void NET_FlushPacketQueue(void)
 	packetQueue_t *last;
 	int now;
 
+	if (!packetQueue) {
+		return;
+	}
+
+	now = Sys_Milliseconds();
 	while(packetQueue) {
-		now = Sys_Milliseconds();
 		if(packetQueue->release >= now)
 			break;
 		Sys_SendPacket(packetQueue->length, packetQueue->data,

@@ -533,27 +533,11 @@ void SCR_UpdateScreen( void ) {
 
 	screen_recursive = qtrue;
 	
-	CL_StartHunkUsers(qfalse);
-	SCR_SimpleUpdateScreen();
-
-	// set the fps value
-	if( fps->integer && clc.state == CA_ACTIVE ) {
-		static int belowlastplaytime = 0;
-		static qboolean belowframerate = qfalse;
-
-		if( currentfps > 19.8 ) {
-			belowframerate = qfalse;
-		} else if( !belowframerate ) {
-			if( currentfps < 18.0 ) {
-				belowlastplaytime = 10000;
-				belowframerate = qtrue;
-			}
-		}
-
-		if( belowframerate && cls.realtime > belowlastplaytime ) {
-			belowlastplaytime = cls.realtime + 4000;
-		}
+	if ( !cls.rendererRegistered || !cls.uiStarted ||
+		( !cls.cgameStarted && clc.state >= CA_LOADING && clc.state != CA_CINEMATIC ) ) {
+		CL_StartHunkUsers(qfalse);
 	}
+	SCR_SimpleUpdateScreen();
 
 	screen_recursive = qfalse;
 }

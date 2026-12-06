@@ -39,15 +39,15 @@ typedef enum {
 class UIFont
 {
 protected:
-    unsigned int  m_listbase;
+    unsigned int  m_listbase = 0;
     UColor        color;
-    fontheader_t *m_font;
+    fontheader_t *m_font = NULL;
 
     //
     // Added in OPM
     //
     str name;
-    int refHandle;
+    int refHandle = -1;
 
 public:
     UIFont();

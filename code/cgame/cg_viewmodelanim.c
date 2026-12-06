@@ -521,7 +521,7 @@ void CG_ViewModelAnimation(refEntity_t *pModel)
     if (cgi.anim->g_bCrossblending) {
         fCrossblendTime = cgi.Anim_CrossblendTime(pTiki, cgi.anim->g_VMFrameInfo[cgi.anim->g_iCurrentVMAnimSlot].index);
         fCrossblendAmount = cgi.anim->g_iCurrentVMDuration / 1000.0;
-        if (fCrossblendAmount >= fCrossblendTime || fCrossblendAmount <= 0.0) {
+        if (fCrossblendTime <= 0.0f || fCrossblendAmount >= fCrossblendTime || fCrossblendAmount < 0.0f) {
             // clear crossblend values
             for (i = 0; i < MAX_FRAMEINFOS; ++i) {
                 if (i != cgi.anim->g_iCurrentVMAnimSlot) {

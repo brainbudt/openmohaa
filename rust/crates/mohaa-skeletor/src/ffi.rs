@@ -71,33 +71,29 @@ pub unsafe extern "C" fn mohaa_skeletor_skin_raw(
             };
             Some(m)
         };
-        let result = skin_raw(
-            bytes,
-            render_count,
-            map,
-            Pose {
-                bones,
-                morphs: cache,
-                scale,
-            },
-            |i, p, n, t| {
-                // Offsets follow the tess layout. Copy only components initialized by RB_SkelMesh.
-                unsafe {
-                    ptr::copy_nonoverlapping(p.as_ptr(), xyz.add(i * 4), 3);
-                    if gl2 == 1 {
-                        ptr::copy_nonoverlapping(
-                            pack_normal(n).as_ptr(),
-                            normal.cast::<i16>().add(i * 4),
-                            4,
-                        );
-                        ptr::copy_nonoverlapping(t.as_ptr(), uv.add(i * 2), 2);
-                    } else {
-                        ptr::copy_nonoverlapping(n.as_ptr(), normal.cast::<f32>().add(i * 4), 3);
-                        ptr::copy_nonoverlapping(t.as_ptr(), uv.add(i * 4), 2);
-                    }
-                }
-            },
-        );
+        let pose = Pose {
+            bones,
+            morphs: cache,
+            scale,
+        };
+        // Hoist `gl2` outside the per-vertex emit loop.
+        let result = if gl2 == 1 {
+            skin_raw(bytes, render_count, map, pose, |i, p, n, t| unsafe {
+                ptr::copy_nonoverlapping(p.as_ptr(), xyz.add(i * 4), 3);
+                ptr::copy_nonoverlapping(
+                    pack_normal(n).as_ptr(),
+                    normal.cast::<i16>().add(i * 4),
+                    4,
+                );
+                ptr::copy_nonoverlapping(t.as_ptr(), uv.add(i * 2), 2);
+            })
+        } else {
+            skin_raw(bytes, render_count, map, pose, |i, p, n, t| unsafe {
+                ptr::copy_nonoverlapping(p.as_ptr(), xyz.add(i * 4), 3);
+                ptr::copy_nonoverlapping(n.as_ptr(), normal.cast::<f32>().add(i * 4), 3);
+                ptr::copy_nonoverlapping(t.as_ptr(), uv.add(i * 4), 2);
+            })
+        };
         i32::from(result.is_ok())
     }))
     .unwrap_or(0)

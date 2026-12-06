@@ -84,6 +84,7 @@ public:
     bool         CheckRange();
     bool         CheckRay();
     bool         ScreenCalc();
+    void         DrawFlares();
     virtual void Try();
     virtual void Init(const char *which);
     void         ScreenBlend();
@@ -217,32 +218,22 @@ bool lens_flare::ScreenCalc()
     return retval;
 }
 
-void lens_flare::Try()
+void lens_flare::DrawFlares()
 {
     vec2_t diff;
     vec2_t point;
-    float  alpha;
+    float  flareAlpha;
     int    i;
 
-    if (!ScreenCalc()) {
-        return;
-    }
-    if (!CheckRange()) {
-        return;
-    }
-    if (!CheckRay()) {
-        return;
-    }
-
     VectorScale2D(screen, -2.0, diff);
-    alpha = (dot - dot_min) / (1.0 - dot_min);
+    flareAlpha = (dot - dot_min) / (1.0 - dot_min);
 
     for (i = 0; i < num_flares; i++) {
         flare_s *flare = &flares[i];
 
         VectorMA2D(screen, flare->where, diff, point);
 
-        RB_Color4f(color[0], color[1], color[2], alpha * this->alpha * flare->alphascale);
+        RB_Color4f(color[0], color[1], color[2], flareAlpha * this->alpha * flare->alphascale);
         RB_StreamBegin(flare->shader);
         RB_Texcoord2f(0.0, 0.0);
 
@@ -261,22 +252,49 @@ void lens_flare::Try()
 
     lasttime     = backEnd.refdef.time;
     blend_active = true;
-    lastbright   = Square(alpha) * Square(alpha) * this->fullscale;
+    lastbright   = Square(flareAlpha) * Square(flareAlpha) * this->fullscale;
+}
+
+void lens_flare::Try()
+{
+    if (!ScreenCalc()) {
+        return;
+    }
+    if (!CheckRange()) {
+        return;
+    }
+    if (!CheckRay()) {
+        return;
+    }
+
+    DrawFlares();
 }
 
 void dlight_lens_flare::Try()
 {
     float size;
+    bool  onScreen;
+    bool  inRange;
+    bool  rayChecked = false;
+    bool  rayVisible = false;
 
-    size = r_lightcoronasize->value;
-    lens_flare::Try();
-    lens_flare::CheckRange();
+    size     = r_lightcoronasize->value;
+    onScreen = ScreenCalc();
+    inRange  = CheckRange();
+
+    if (onScreen && inRange) {
+        rayChecked = true;
+        rayVisible = CheckRay();
+        if (rayVisible) {
+            DrawFlares();
+        }
+    }
 
     if (dot <= 0) {
         return;
     }
 
-    if (!CheckRay()) {
+    if (rayChecked ? !rayVisible : !CheckRay()) {
         return;
     }
 
@@ -523,7 +541,47 @@ static void R_DrawSunFlareBlend()
 
 void R_DrawLensFlares()
 {
-    int i;
+    int      i;
+    qboolean hasWork = qfalse;
+
+    if (s_sun.exists) {
+        if (!sunFlare.initted) {
+            if (s_sun.szFlareName[0]) {
+                hasWork = qtrue;
+            }
+        } else if (sunFlare.num_flares > 0 || (sunFlare.fullscreen && sunFlare.blend_active)) {
+            hasWork = qtrue;
+        }
+    }
+
+    if (!hasWork) {
+        for (i = 0; i < backEnd.refdef.num_entities; i++) {
+            const int rfx = backEnd.refdef.entities[i].e.renderfx;
+            if ((rfx & (RF_LENSFLARE | RF_VIEWLENSFLARE)) == 0) {
+                continue;
+            }
+            if ((backEnd.viewParms.isPortalSky && !(rfx & RF_SKYENTITY))
+                || (!backEnd.viewParms.isPortalSky && (rfx & RF_SKYENTITY))) {
+                continue;
+            }
+            hasWork = qtrue;
+            break;
+        }
+    }
+
+    if (!hasWork) {
+        for (i = 0; i < backEnd.refdef.num_dlights; i++) {
+            if ((backEnd.refdef.dlights[i].type & dlighttype_t::lensflare)
+                || (backEnd.refdef.dlights[i].type & dlighttype_t::additive)) {
+                hasWork = qtrue;
+                break;
+            }
+        }
+    }
+
+    if (!hasWork) {
+        return;
+    }
 
     R_RotateForViewer();
 
@@ -538,15 +596,19 @@ void R_DrawLensFlares()
     R_DrawSunFlare();
 
     for (i = 0; i < backEnd.refdef.num_entities; i++) {
-        if ((backEnd.viewParms.isPortalSky && !(backEnd.refdef.entities[i].e.renderfx & RF_SKYENTITY))
-            || (!backEnd.viewParms.isPortalSky && (backEnd.refdef.entities[i].e.renderfx & RF_SKYENTITY))) {
+        const int rfx = backEnd.refdef.entities[i].e.renderfx;
+        if ((rfx & (RF_LENSFLARE | RF_VIEWLENSFLARE)) == 0) {
+            continue;
+        }
+        if ((backEnd.viewParms.isPortalSky && !(rfx & RF_SKYENTITY))
+            || (!backEnd.viewParms.isPortalSky && (rfx & RF_SKYENTITY))) {
             continue;
         }
 
-        if (backEnd.refdef.entities[i].e.renderfx & RF_LENSFLARE) {
+        if (rfx & RF_LENSFLARE) {
             vec3_t rgb;
 
-            if (backEnd.refdef.entities[i].e.renderfx & RF_SKYENTITY) {
+            if (rfx & RF_SKYENTITY) {
                 dlights.InPortalSky();
             } else {
                 dlights.NotInPortalSky();
@@ -566,10 +628,10 @@ void R_DrawLensFlares()
             dlights.Try();
         }
 
-        if (backEnd.refdef.entities[i].e.renderfx & RF_VIEWLENSFLARE) {
+        if (rfx & RF_VIEWLENSFLARE) {
             vec3_t rgb;
 
-            if (backEnd.refdef.entities[i].e.renderfx & RF_SKYENTITY) {
+            if (rfx & RF_SKYENTITY) {
                 torches.InPortalSky();
             } else {
                 torches.NotInPortalSky();

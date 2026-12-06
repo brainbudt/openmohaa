@@ -23,13 +23,15 @@ impl<K, V> Default for Fifo<K, V> {
     }
 }
 
+const FIFO_CAPACITY: usize = 2048;
+
 impl<K: Copy + Eq + Hash, V> Fifo<K, V> {
     fn insert(&mut self, key: K, value: V) {
         if let Some(slot) = self.entries.get_mut(&key) {
             *slot = value;
             return;
         }
-        if self.order.len() == 256 {
+        if self.order.len() == FIFO_CAPACITY {
             self.entries.remove(&self.order.pop_front().unwrap());
         }
         self.order.push_back(key);
@@ -83,12 +85,45 @@ fn hash(value: impl Hash) -> u64 {
     h.finish()
 }
 
-// Sample real values for the lookup. A content-based hit still compares both full
-// inputs before replaying output, including when a frame arena reuses an address.
-fn sample<T: Hash>(values: &[T]) -> u64 {
-    let n = values.len();
-    let edge = n.min(16);
-    hash((n, &values[..edge], &values[n - edge..]))
+// Fast 2-lane 64-bit hash over the full bone byte slice so interior bones never
+// collide on PoseKey (unlike edge-only sampling). Content hits still verify full
+// byte equality before replaying cached vertices.
+fn hash_bone_bytes(bytes: &[u8]) -> u64 {
+    const K1: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K2: u64 = 0xBF58_476D_1CE4_E5B9;
+    let mut h1 = (bytes.len() as u64).wrapping_mul(K1);
+    let mut h2 = K2;
+    let (chunks, rem) = bytes.as_chunks::<16>();
+    for c in chunks {
+        let a = u64::from_ne_bytes(c[0..8].try_into().unwrap());
+        let b = u64::from_ne_bytes(c[8..16].try_into().unwrap());
+        h1 = h1.wrapping_add(a).wrapping_mul(K1);
+        h1 ^= h1 >> 31;
+        h2 = h2.wrapping_add(b).wrapping_mul(K2);
+        h2 ^= h2 >> 29;
+    }
+    let mut h = h1 ^ h2.rotate_left(17);
+    for &b in rem {
+        h = (h ^ u64::from(b)).wrapping_mul(K1);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    h
+}
+
+fn hash_morphs(values: &[i32]) -> u64 {
+    const K1: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K2: u64 = 0xBF58_476D_1CE4_E5B9;
+    let mut h = (values.len() as u64).wrapping_mul(K1);
+    for &v in values {
+        h = (h ^ (v as u32 as u64)).wrapping_mul(K2);
+        h ^= h >> 27;
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    h ^= h >> 33;
+    h
 }
 
 fn bone_bytes(bones: &[Bone]) -> &[u8] {
@@ -175,7 +210,10 @@ impl SkinCaches {
             count,
             map,
             pose,
-            PoseIdentity::Contents(sample(bone_bytes(pose.bones)), pose.morphs.map(sample)),
+            PoseIdentity::Contents(
+                hash_bone_bytes(bone_bytes(pose.bones)),
+                pose.morphs.map(hash_morphs),
+            ),
             emit,
         )
     }
@@ -345,11 +383,32 @@ mod tests {
         let original = stored().unwrap();
         draw(1.);
         assert!(Arc::ptr_eq(&original, &stored().unwrap()));
-        for scale in 2..=257 {
+        for scale in 2..=(FIFO_CAPACITY + 1) {
             draw(scale as f32);
         }
         assert!(stored().is_none());
-        assert_eq!(cache.0.lock().unwrap().poses.entries.len(), 256);
+        assert_eq!(cache.0.lock().unwrap().poses.entries.len(), FIFO_CAPACITY);
+    }
+
+    #[test]
+    fn interior_bone_and_morph_changes_produce_distinct_pose_hashes() {
+        let mut bones_a = [Bone::default(); 42];
+        let mut bones_b = bones_a;
+        bones_b[20].offset[1] = 3.5;
+        assert_ne!(
+            hash_bone_bytes(bone_bytes(&bones_a)),
+            hash_bone_bytes(bone_bytes(&bones_b))
+        );
+        bones_a[20].offset[1] = 3.5;
+        assert_eq!(
+            hash_bone_bytes(bone_bytes(&bones_a)),
+            hash_bone_bytes(bone_bytes(&bones_b))
+        );
+
+        let morphs_a = [0_i32; 64];
+        let mut morphs_b = morphs_a;
+        morphs_b[31] = 7;
+        assert_ne!(hash_morphs(&morphs_a), hash_morphs(&morphs_b));
     }
     #[test]
     fn revision_replays_shared_output_without_storing_pose_inputs() {

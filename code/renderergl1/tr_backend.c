@@ -73,6 +73,165 @@ void GL_Bind( image_t *image ) {
 }
 
 /*
+** GL_BindUnit
+**
+** Bind texture to a specific texture unit, avoiding glActiveTextureARB if unchanged.
+*/
+void GL_BindUnit( int unit, image_t *image ) {
+	int texnum;
+
+	if ( !image ) {
+		ri.Printf( PRINT_WARNING, "GL_Bind: NULL image\n" );
+		texnum = tr.defaultImage->texnum;
+	} else {
+		texnum = image->texnum;
+		image->UseCount++;
+	}
+
+	if ( r_nobind->integer && tr.dlightImage ) {
+		texnum = tr.dlightImage->texnum;
+	}
+
+	if ( glState.currenttextures[unit] != texnum ) {
+		if ( qglActiveTextureARB ) {
+			GL_SelectTexture( unit );
+		}
+		if ( image ) {
+			image->frameUsed = tr.frameCount;
+		}
+		glState.currenttextures[unit] = texnum;
+		qglBindTexture( GL_TEXTURE_2D, texnum );
+	}
+}
+
+void GL_SetVertexPointer( GLint size, GLsizei stride, const void *ptr ) {
+	if ( glState.vertexPtr != ptr || glState.vertexSize != size || glState.vertexStride != stride ) {
+		glState.vertexPtr = ptr;
+		glState.vertexSize = size;
+		glState.vertexStride = stride;
+		qglVertexPointer( size, GL_FLOAT, stride, ptr );
+	}
+}
+
+void GL_SetColorArrayEnabled( qboolean enable ) {
+	if ( enable ) {
+		// Drawing with GL_COLOR_ARRAY leaves GL_CURRENT_COLOR undefined per GL spec.
+		glState.colorIsWhite = qfalse;
+	}
+	if ( glState.colorArrayEnabled != enable ) {
+		glState.colorArrayEnabled = enable;
+		if ( enable ) {
+			qglEnableClientState( GL_COLOR_ARRAY );
+		} else {
+			qglDisableClientState( GL_COLOR_ARRAY );
+		}
+	}
+}
+
+void GL_SetColorPointer( const void *ptr ) {
+	GL_SetColorArrayEnabled( qtrue );
+	if ( glState.colorPtr != ptr ) {
+		glState.colorPtr = ptr;
+		qglColorPointer( 4, GL_UNSIGNED_BYTE, 0, ptr );
+	}
+}
+
+void GL_DisableColorArrayWhite( void ) {
+	GL_SetColorArrayEnabled( qfalse );
+	if ( !glState.colorIsWhite ) {
+		qglColor4f( 1.0f, 1.0f, 1.0f, 1.0f );
+		glState.colorIsWhite = qtrue;
+	}
+}
+
+void GL_DisableColorArray4ub( const byte rgba[4] ) {
+	GL_SetColorArrayEnabled( qfalse );
+	if ( rgba[0] == 255 && rgba[1] == 255 && rgba[2] == 255 && rgba[3] == 255 ) {
+		if ( !glState.colorIsWhite ) {
+			qglColor4f( 1.0f, 1.0f, 1.0f, 1.0f );
+			glState.colorIsWhite = qtrue;
+		}
+	} else {
+		qglColor4ubv( rgba );
+		glState.colorIsWhite = qfalse;
+	}
+}
+
+void GL_SetTexCoordArrayEnabled( int unit, qboolean enable ) {
+	if ( glState.texCoordArrayEnabled[unit] != enable ) {
+		if ( qglActiveTextureARB ) {
+			GL_SelectTexture( unit );
+		}
+		glState.texCoordArrayEnabled[unit] = enable;
+		if ( enable ) {
+			qglEnableClientState( GL_TEXTURE_COORD_ARRAY );
+		} else {
+			qglDisableClientState( GL_TEXTURE_COORD_ARRAY );
+		}
+	}
+}
+
+void GL_SetTexCoordPointer( int unit, GLsizei stride, const void *ptr ) {
+	qboolean needEnable = !glState.texCoordArrayEnabled[unit];
+	qboolean needPtr = ( glState.texCoordPtr[unit] != ptr || glState.texCoordStride[unit] != stride );
+
+	if ( needEnable || needPtr ) {
+		if ( qglActiveTextureARB ) {
+			GL_SelectTexture( unit );
+		}
+		if ( needEnable ) {
+			glState.texCoordArrayEnabled[unit] = qtrue;
+			qglEnableClientState( GL_TEXTURE_COORD_ARRAY );
+		}
+		if ( needPtr ) {
+			glState.texCoordPtr[unit] = ptr;
+			glState.texCoordStride[unit] = stride;
+			qglTexCoordPointer( 2, GL_FLOAT, stride, ptr );
+		}
+	}
+}
+
+void GL_SetTexture2DEnabled( int unit, qboolean enable ) {
+	if ( glState.texture2DEnabled[unit] != enable ) {
+		if ( qglActiveTextureARB ) {
+			GL_SelectTexture( unit );
+		}
+		glState.texture2DEnabled[unit] = enable;
+		if ( enable ) {
+			qglEnable( GL_TEXTURE_2D );
+		} else {
+			qglDisable( GL_TEXTURE_2D );
+		}
+	}
+}
+
+void GL_DisableMultitexture( void ) {
+	if ( glState.tmu1Active ) {
+		GL_SelectTexture( 1 );
+		if ( glState.texture2DEnabled[1] ) {
+			glState.texture2DEnabled[1] = qfalse;
+			qglDisable( GL_TEXTURE_2D );
+		}
+		if ( glState.texCoordArrayEnabled[1] ) {
+			glState.texCoordArrayEnabled[1] = qfalse;
+			qglDisableClientState( GL_TEXTURE_COORD_ARRAY );
+		}
+		glState.tmu1Active = qfalse;
+		GL_SelectTexture( 0 );
+	} else if ( qglActiveTextureARB && glState.currenttmu != 0 ) {
+		GL_SelectTexture( 0 );
+	}
+}
+
+void GL_DepthRange( double nearVal, double farVal ) {
+	if ( glState.depthRangeNear != nearVal || glState.depthRangeFar != farVal ) {
+		glState.depthRangeNear = nearVal;
+		glState.depthRangeFar = farVal;
+		qglDepthRange( nearVal, farVal );
+	}
+}
+
+/*
 ** GL_SelectTexture
 */
 void GL_SelectTexture( int unit )
@@ -209,6 +368,19 @@ void GL_TexEnv( int env )
 		ri.Error( ERR_DROP, "GL_TexEnv: invalid env '%d' passed\n", env );
 		break;
 	}
+}
+
+void GL_TexEnvUnit( int unit, int env )
+{
+	if ( env == glState.texEnv[unit] )
+	{
+		return;
+	}
+	if ( qglActiveTextureARB )
+	{
+		GL_SelectTexture( unit );
+	}
+	GL_TexEnv( env );
 }
 
 /*
@@ -373,6 +545,10 @@ void GL_State( unsigned long stateBits )
 
 	if ((diff & GLS_MULTITEXTURE_ENV) || (diff & GLS_MULTITEXTURE))
 	{
+		if (qglActiveTextureARB && glState.currenttmu != 0)
+		{
+			GL_SelectTexture(0);
+		}
 		if (stateBits & GLS_MULTITEXTURE_ENV)
 		{
 			GL_TexEnv(GL_COMBINE4_NV);
@@ -612,6 +788,7 @@ void RB_BeginDrawingView (void) {
 	// we will need to change the projection matrix before drawing
 	// 2D images again
 	backEnd.in2D = qfalse;
+	GL_DisableMultitexture();
 
 	//
 	// set the modelview matrix for the viewer
@@ -701,6 +878,10 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 	drawSurf_t		*drawSurf;
 	int				oldSort;
 	float			originalTime;
+	const int		fastDlights = r_fastdlights->integer;
+	const int		drawSphereLights = r_drawspherelights->integer;
+	const int		fastEntLight = r_fastentlight->integer;
+	const qboolean	hasDlights = backEnd.refdef.num_dlights > 0;
 
 	// save original time for entity shader offsets
 	originalTime = backEnd.refdef.floatTime;
@@ -776,7 +957,7 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 					R_RotateForEntity(backEnd.currentEntity, &backEnd.viewParms, &backEnd.ori);
 
 					// set up the dynamic lighting if needed
-					if (backEnd.currentEntity->needDlights) {
+					if (hasDlights && backEnd.currentEntity->needDlights) {
 						R_TransformDlights(backEnd.refdef.num_dlights, backEnd.refdef.dlights, &backEnd.ori);
 					}
 
@@ -789,7 +970,9 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 					backEnd.currentEntity = &tr.worldEntity;
 					backEnd.ori = backEnd.viewParms.world;
 					backEnd.shaderStartTime = 0.0;
-					R_TransformDlights(backEnd.refdef.num_dlights, backEnd.refdef.dlights, &backEnd.ori);
+					if (hasDlights) {
+						R_TransformDlights(backEnd.refdef.num_dlights, backEnd.refdef.dlights, &backEnd.ori);
+					}
 				}
 			}
 
@@ -800,9 +983,9 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 			//
 			if ( oldDepthRange != depthRange ) {
 				if ( depthRange ) {
-					qglDepthRange (0, 0.3);
+					GL_DepthRange (0.0, 0.3);
 				} else {
-					qglDepthRange (0, 1.0);
+					GL_DepthRange (0.0, 1.0);
 				}
 				oldDepthRange = depthRange;
 			}
@@ -811,15 +994,17 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 			oldbStaticModel = bStaticModel;
 		}
 
-		tess.dlightMap = dlightMap;
-		if (r_fastdlights->integer) {
-			tess.dlightMap = 0;
-		}
+		tess.dlightMap = fastDlights ? 0 : dlightMap;
 
 		if (bStaticModel)
 		{
-			if (r_drawspherelights->integer) {
-				RB_Static_BuildDLights();
+			if (drawSphereLights) {
+				if (hasDlights) {
+					RB_Static_BuildDLights();
+				} else {
+					backEnd.currentStaticModel->useSpecialLighting = qfalse;
+					backEnd.currentStaticModel->numdlights = 0;
+				}
 			}
 
 			if (!backEnd.currentStaticModel->bLightGridCalculated) {
@@ -829,8 +1014,8 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 		else if (backEnd.currentEntity->e.tiki)
 		{
 			if (shader->needsLGrid
-				|| shader->needsLSpherical && r_fastentlight->integer
-				|| !r_drawspherelights->integer)
+				|| (shader->needsLSpherical && fastEntLight)
+				|| !drawSphereLights)
 			{
 				backEnd.currentSphere->TessFunction = RB_CalcLightGridColor;
 				RB_Grid_SetupEntity();
@@ -880,10 +1065,14 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 		RB_EndSurface();
 	}
 
-	// go back to the world modelview matrix
-	qglLoadMatrixf( backEnd.viewParms.world.modelMatrix );
-	if ( depthRange ) {
-		qglDepthRange (0, 1.0);
+	GL_DisableMultitexture();
+
+	// go back to the world modelview matrix if not already active
+	if (oldEntityNum != ENTITYNUM_WORLD || oldbStaticModel) {
+		qglLoadMatrixf( backEnd.viewParms.world.modelMatrix );
+	}
+	if ( oldDepthRange ) {
+		GL_DepthRange (0.0, 1.0);
 	}
 
 	RB_ShadowFinish();
@@ -901,11 +1090,6 @@ void RB_RenderDrawSurfList( drawSurf_t *drawSurfs, int numDrawSurfs ) {
 #if 0
 	RB_DrawSun();
 #endif
-	// darken down any stencil shadows
-	RB_ShadowFinish();		
-
-	// add light flares on lights that aren't obscured
-	RB_RenderFlares();
 }
 
 /*
@@ -921,6 +1105,10 @@ void RB_RenderSpriteSurfList(drawSurf_t* drawSurfs, int numDrawSurfs) {
 	int			i;
 	drawSurf_t	*drawSurf;
 
+	if (numDrawSurfs <= 0) {
+		return;
+	}
+
     backEnd.currentEntity = &tr.worldEntity;
     backEnd.currentStaticModel = 0;
 
@@ -930,6 +1118,8 @@ void RB_RenderSpriteSurfList(drawSurf_t* drawSurfs, int numDrawSurfs) {
 	oldShader = NULL;
     depthRange = qfalse;
     oldDepthRange = qfalse;
+
+    qglLoadMatrixf(backEnd.ori.modelMatrix);
 
     for (i = 0, drawSurf = drawSurfs; i < numDrawSurfs; i++, drawSurf++) {
 		shader = tr.sortedShaders[((refSprite_t*)drawSurf->surface)->shaderNum];
@@ -945,14 +1135,12 @@ void RB_RenderSpriteSurfList(drawSurf_t* drawSurfs, int numDrawSurfs) {
             oldShader = shader;
         }
 
-        qglLoadMatrixf(backEnd.ori.modelMatrix);
-
         if (oldDepthRange != depthRange)
         {
 			if (depthRange) {
-				qglDepthRange(0.0, 0.3);
+				GL_DepthRange(0.0, 0.3);
 			} else {
-                qglDepthRange(0.0, 1.0);
+                GL_DepthRange(0.0, 1.0);
 			}
 
             oldDepthRange = depthRange;
@@ -968,11 +1156,11 @@ void RB_RenderSpriteSurfList(drawSurf_t* drawSurfs, int numDrawSurfs) {
 		RB_EndSurface();
 	}
 
-    // go back to the world modelview matrix
-    qglLoadMatrixf(backEnd.viewParms.world.modelMatrix);
+	GL_DisableMultitexture();
+
 	// go back to the previous depth range
-	if (depthRange) {
-		qglDepthRange(0.0, 1.0);
+	if (oldDepthRange) {
+		GL_DepthRange(0.0, 1.0);
 	}
 }
 
@@ -1055,8 +1243,11 @@ void RE_StretchRaw (int x, int y, int w, int h, int cols, int rows, int componen
 	}
 
 	RB_SetGL2D();
+	GL_DisableMultitexture();
+	GL_SetTexture2DEnabled(0, qtrue);
 
 	qglColor3f( tr.identityLight, tr.identityLight, tr.identityLight );
+	glState.colorIsWhite = qfalse;
 
 	qglBegin (GL_QUADS);
 	qglTexCoord2f ( 0.5f / cols,  0.5f / rows );
@@ -1126,6 +1317,9 @@ const void *RB_StretchPic ( const void *data ) {
 	if ( !backEnd.in2D ) {
 		RB_SetGL2D();
 	}
+	GL_DisableMultitexture();
+	GL_SetTexture2DEnabled(0, qtrue);
+	GL_DisableColorArrayWhite();
 
 	shader = cmd->shader;
 	if ( shader != tess.shader ) {
@@ -1225,6 +1419,7 @@ const void	*RB_DrawSurfs( const void *data ) {
 	if ( tess.numIndexes ) {
 		RB_EndSurface();
 	}
+	GL_DisableMultitexture();
 
 	cmd = (const drawSurfsCommand_t *)data;
 
@@ -1252,7 +1447,11 @@ const void* RB_SpriteSurfs(const void* data) {
         RB_EndSurface();
     }
 
-    cmd = (const drawSurfsCommand_t*)data;
+	cmd = (const drawSurfsCommand_t*)data;
+
+	if (cmd->numDrawSurfs <= 0) {
+		return (const void*)(cmd + 1);
+	}
 
     backEnd.refdef = cmd->refdef;
     backEnd.viewParms = cmd->viewParms;
@@ -1305,6 +1504,9 @@ void RB_ShowImages( qboolean quiet ) {
 	if ( !backEnd.in2D ) {
 		RB_SetGL2D();
 	}
+	GL_DisableMultitexture();
+	GL_SetTexture2DEnabled(0, qtrue);
+	GL_DisableColorArrayWhite();
 
 	qglClear( GL_COLOR_BUFFER_BIT );
 
@@ -1399,6 +1601,7 @@ const void	*RB_SwapBuffers( const void *data ) {
 	if ( tess.numIndexes ) {
 		RB_EndSurface();
 	}
+	GL_DisableMultitexture();
 
 	// texture swapping test
 	if ( r_showImages->integer ) {
@@ -1449,6 +1652,8 @@ smp extensions, or asynchronously by another thread.
 */
 void RB_ExecuteRenderCommands( const void *data ) {
 	int		t1, t2;
+
+	RB_Flush2DBoxes();
 
 	t1 = ri.Milliseconds ();
 

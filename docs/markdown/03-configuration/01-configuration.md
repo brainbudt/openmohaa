@@ -71,25 +71,10 @@ You can configure the primary renderer settings in-game through the **Renderer /
 | `r_wgpu_sharpen`    | `0.35`                                          | `0.0`–`1.0`             | Live    | FidelityFX CAS sharpening strength (`0` disables sharpening). |
 | `r_gamma`           | `1.0`                                           | `0.5`–`3.0`             | Live    | Live GPU presentation gamma/brightness curve. |
 
-### Experimental Hybrid Raytracing
-
-> [!NOTE]
-> Hybrid GPU BVH raytracing is **experimental** and disabled by default (`r_wgpu_rt 0`). Expect higher GPU load when enabled, especially at high resolutions or with `r_wgpu_rt 2`.
-
-| Cvar                    | Default | Range / Values | Mode | Description |
-|-------------------------|---------|----------------|------|-------------|
-| `r_wgpu_rt`             | `0`     | `0`, `1`, `2`  | Live | `0` = off, `1` = enabled (GPU BVH shadows, AO, reflections, and GI), `2` = enhanced intensity (stronger sun shadow contrast and boosted RT lighting/reflections). |
-| `r_wgpu_rt_scale`       | `1.0`   | `0.5`–`4.0`    | Live | Resolution scale for screen-space hybrid raytracing lighting passes (scales the base `320×180` cap, clamped to half the viewport resolution); lower values reduce GPU frame time, while higher values sharpen RT lighting at high display resolutions. |
-| `r_wgpu_rt_shadows`     | `0.75`  | `0.0`–`1.0`    | Live | Strength of raytraced sun and direct shadow occlusion. |
-| `r_wgpu_rt_ao`          | `0.65`  | `0.0`–`1.0`    | Live | Strength of raytraced ambient occlusion. |
-| `r_wgpu_rt_reflections` | `0.95`  | `0.0`–`1.0`    | Live | Strength of raytraced reflections on reflective surfaces (water, glass, metal). |
-| `r_wgpu_rt_gi`          | `0.65`  | `0.0`–`1.0`    | Live | Strength of raytraced indirect global illumination bounce. |
-| `r_wgpu_rt_bump`        | `0.65`  | `0.0`–`1.0`    | Live | Strength of procedural bump/normal perturbation used by RT shading and reflections. |
-
-Example launch with custom quality settings and experimental raytracing:
+Example launch with custom quality settings:
 
 ```sh
-openmohaa +set cl_renderer wgpu +set r_wgpu_msaa 4 +set r_wgpu_anisotropy 16 +set r_wgpu_bloom 0.25 +set r_wgpu_sharpen 0.35 +set r_wgpu_rt 1
+openmohaa +set cl_renderer wgpu +set r_wgpu_msaa 4 +set r_wgpu_anisotropy 16 +set r_wgpu_bloom 0.25 +set r_wgpu_sharpen 0.35
 ```
 
 ## Server configuration

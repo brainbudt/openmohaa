@@ -139,6 +139,74 @@ extern "C" {
     /* Packs wgt_lighting and entity shaderRGBA into a GPU storage-buffer struct. */
     void wgt_pack_lighting(const wgt_lighting *src, const uint8_t rgba[4], wgt_gpu_lighting *dst);
 
+    /* Per-frame pose cache and static rest-pose cache lifecycle. */
+    void wgt_set_frame_number(int frame_number);
+    void wgt_invalidate_pose_cache(void);
+
+    typedef struct {
+        float    offset[3];
+        uint32_t slot; /* compact model-local morph slot 0..num_model_morphs */
+    } wgt_morph_delta;
+
+    typedef struct {
+        float    offset[3];
+        float    weight;
+        uint32_t bone;
+        uint32_t pad[3];
+    } wgt_extra_weight;
+
+    typedef struct {
+        float    offsets[4][4];     /* weights 0..4: { offset.x, offset.y, offset.z, boneWeight } */
+        uint32_t bones[4];          /* remapped local channel indices (0..num_channels) */
+        float    normal[3];
+        float    uv[2];
+        uint32_t morph_span;        /* (start << 8) | count into morph_deltas */
+        uint32_t extra_weight_span; /* (start << 8) | count into extra_weights */
+    } wgt_skinned_vertex_full;
+
+    typedef struct {
+        wgt_counts base;
+        uint32_t   morph_deltas;
+        uint32_t   extra_weights;
+        uint32_t   morph_slots;
+    } wgt_skinned_counts;
+
+    typedef struct {
+        wgt_skinned_vertex_full *vertices;
+        uint32_t                *indices;
+        wgt_skinned_surface     *surfaces;
+        wgt_morph_delta         *morph_deltas;
+        wgt_extra_weight        *extra_weights;
+        uint16_t                *morph_slots;
+        wgt_skinned_counts       capacity;
+        wgt_skinned_counts       used;
+        float                    load_scale;
+        uint32_t                 bone_count;
+        uint8_t                  all_gpu_skinnable;
+        uint8_t                  has_any_morphs;
+        uint8_t                  has_extra_weights;
+        uint8_t                  _pad;
+    } wgt_skinned_full_output;
+
+    /* Measures exact upper bounds for full GPU-skinning extraction including morphs and >4 weights. */
+    int wgt_measure_skinned_full(const refimport_t *ri, dtiki_t *tiki, wgt_skinned_counts *out);
+    /* Extracts ALL TIKI vertices for GPU skinning regardless of numWeights > 4 or morphs. */
+    int wgt_extract_skinned_full(const refimport_t *ri, dtiki_t *tiki, wgt_skinned_full_output *out);
+    /* Evaluates bone palette and optionally queries compact model-local morph weights.
+     * When !query_morphs, SKEL_GetMorphWeightFrame is skipped completely. */
+    int wgt_eval_pose_ex(
+        const refimport_t *ri,
+        const refEntity_t *entity,
+        wgt_bone_mat      *bones_out,
+        uint32_t           bones_capacity,
+        wgt_pose_result   *result,
+        int                query_morphs,
+        const uint16_t    *morph_indices,
+        int                num_morph_indices,
+        float             *morph_weights_out,
+        int               *has_active_morphs_out
+    );
+
 #ifdef __cplusplus
 }
 #endif

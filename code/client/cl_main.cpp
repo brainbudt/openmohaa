@@ -176,6 +176,7 @@ void CL_ServerStatusResponse( netadr_t from, msg_t *msg );
 
 static qboolean cl_bCLSystemStarted = qfalse;
 static qboolean cl_updateNotified = qfalse;
+extern int64_t cl_timeDemoStartUs;
 
 /*
 ===============
@@ -532,6 +533,9 @@ static float CL_DemoFrameDurationSDev( void )
 	else
 		numFrames = clc.timeDemoFrames - 1;
 
+	if( numFrames <= 0 )
+		return 0.0f;
+
 	for( i = 0; i < numFrames; i++ )
 		mean += clc.timeDemoDurations[ i ];
 	mean /= numFrames;
@@ -558,20 +562,32 @@ void CL_DemoCompleted( void )
 
 	if( cl_timedemo && cl_timedemo->integer )
 	{
-		int	time;
+		int64_t elapsedUs = 0;
 
-		time = Sys_Milliseconds() - clc.timeDemoStart;
-		if( time > 0 )
+		if ( cl_timeDemoStartUs > 0 )
 		{
+			elapsedUs = Sys_Microseconds() - cl_timeDemoStartUs;
+		}
+		else if ( clc.timeDemoStart )
+		{
+			elapsedUs = (int64_t)( Sys_Milliseconds() - clc.timeDemoStart ) * 1000;
+		}
+
+		if( elapsedUs > 0 && clc.timeDemoFrames > 0 )
+		{
+			double elapsedSec = (double)elapsedUs / 1000000.0;
+			double elapsedMs = (double)elapsedUs / 1000.0;
+			int minDuration = clc.timeDemoMinDuration == INT_MAX ? 0 : clc.timeDemoMinDuration;
+
 			// Millisecond times are frame durations:
 			// minimum/average/maximum/std deviation
 			Com_sprintf( buffer, sizeof( buffer ),
 					"%i frames %3.1f seconds %3.1f fps %d.0/%.1f/%d.0/%.1f ms\n",
 					clc.timeDemoFrames,
-					time/1000.0,
-					clc.timeDemoFrames*1000.0 / time,
-					clc.timeDemoMinDuration,
-					time / (float)clc.timeDemoFrames,
+					elapsedSec,
+					(double)clc.timeDemoFrames / elapsedSec,
+					minDuration,
+					elapsedMs / (double)clc.timeDemoFrames,
 					clc.timeDemoMaxDuration,
 					CL_DemoFrameDurationSDev( ) );
 			Com_Printf( "%s", buffer );
@@ -1024,6 +1040,7 @@ void CL_Disconnect() {
 
 	// wipe the client connection
 	Com_Memset( &clc, 0, sizeof( clientConnection_t ) );
+	cl_timeDemoStartUs = 0;
 
 	clc.state = CA_DISCONNECTED;
 
@@ -2535,7 +2552,7 @@ void CL_CheckTimeout( void ) {
 				}
 			}
 		}
-	} else {
+	} else if (cl.timeoutcount) {
 		cl.timeoutcount = 0;
 	}
 }
@@ -2568,6 +2585,10 @@ CL_CheckUserinfo
 void CL_CheckUserinfo( void ) {
 	char szSanitizedName[MAX_NAME_LENGTH];
 
+	if ( !( cvar_modifiedFlags & CVAR_USERINFO ) ) {
+		return;
+	}
+
 	// don't add reliable commands when not yet connected
 	if(clc.state < CA_CHALLENGING)
 		return;
@@ -2577,15 +2598,12 @@ void CL_CheckUserinfo( void ) {
 		return;
 
 	// send a reliable userinfo update if needed
-	if(cvar_modifiedFlags & CVAR_USERINFO)
-	{
-		if (Com_SanitizeName(name->string, szSanitizedName, sizeof(szSanitizedName))) {
-			Cvar_Set("name", szSanitizedName);
-		}
-
-		cvar_modifiedFlags &= ~CVAR_USERINFO;
-		CL_AddReliableCommand( va("userinfo \"%s\"", Cvar_InfoString( CVAR_USERINFO ) ), qfalse );
+	if (Com_SanitizeName(name->string, szSanitizedName, sizeof(szSanitizedName))) {
+		Cvar_Set("name", szSanitizedName);
 	}
+
+	cvar_modifiedFlags &= ~CVAR_USERINFO;
+	CL_AddReliableCommand( va("userinfo \"%s\"", Cvar_InfoString( CVAR_USERINFO ) ), qfalse );
 }
 
 void CL_SetFrameNumber(int frameNumber) {
@@ -2633,12 +2651,22 @@ CL_Frame
 ==================
 */
 void CL_Frame ( int msec ) {
+	static struct {
+		int realtime;
+		int serverTime;
+		int timeDelta;
+		int snapMessageNum;
+		int snapServerTime;
+		int snapFlags;
+		int timeNudge;
+		qboolean valid;
+	} s_cgameTimeCache;
 
 	if ( !com_cl_running->integer ) {
 		return;
 	}
 
-	if (CL_FinishedIntro()) {
+	if ( ( clc.state == CA_DISCONNECTED || clc.state == CA_CINEMATIC ) && CL_FinishedIntro() ) {
 		if (clc.state == CA_DISCONNECTED) {
 			if (!UI_MenuActive() && !com_sv_running->integer) {
 				// if disconnected, bring up the menu
@@ -2648,13 +2676,13 @@ void CL_Frame ( int msec ) {
 			}
 
             CL_VerifyUpdate();
-		} else if (clc.state == CA_CINEMATIC) {
+		} else {
 			UI_ForceMenuOff(qtrue);
 		}
 	}
 
 	// if recording an avi, lock to a fixed fps
-	if ( CL_VideoRecording( ) && cl_aviFrameRate->integer && msec) {
+	if ( msec && CL_VideoRecording( ) && cl_aviFrameRate->integer ) {
 		// save the current screen
 		if ( clc.state == CA_ACTIVE || cl_forceavidemo->integer) {
 			CL_TakeVideoFrame( );
@@ -2740,25 +2768,55 @@ void CL_Frame ( int msec ) {
 
 		cls.netprofile.downstream.updateTime = Com_Milliseconds();
 		cls.netprofile.upstream.updateTime = cls.netprofile.downstream.updateTime;
-	} else {
+	} else if (cls.netprofile.initialized) {
 		cls.netprofile.initialized = qfalse;
 	}
 
 	// see if we need to update any userinfo
-	CL_CheckUserinfo();
+	if ( cvar_modifiedFlags & CVAR_USERINFO ) {
+		CL_CheckUserinfo();
+	}
 
 	// if we haven't gotten a packet in a long time,
 	// drop the connection
-	CL_CheckTimeout();
+	if ( !com_sv_running->integer && ( msec || cl.timeoutcount ) ) {
+		CL_CheckTimeout();
+	}
 
 	// send intentions now
 	CL_SendCmd();
 
 	// resend a connection request if necessary
-	CL_CheckForResend();
+	if ( !clc.demoplaying && ( clc.state == CA_CONNECTING || clc.state == CA_CHALLENGING ) ) {
+		CL_CheckForResend();
+	}
 
 	// decide on the serverTime to render
-	CL_SetCGameTime();
+	if ( !s_cgameTimeCache.valid || msec != 0 || clc.state != CA_ACTIVE || clc.demoplaying ||
+		!cl.snap.valid || cl.newSnapshots || paused->integer ||
+		cls.realtime != s_cgameTimeCache.realtime ||
+		cl.serverTime != s_cgameTimeCache.serverTime ||
+		cl.serverTime < cl.oldServerTime ||
+		cl.serverTimeDelta != s_cgameTimeCache.timeDelta ||
+		cl.snap.messageNum != s_cgameTimeCache.snapMessageNum ||
+		cl.snap.serverTime != s_cgameTimeCache.snapServerTime ||
+		cl.snap.snapFlags != s_cgameTimeCache.snapFlags ||
+		cl_timeNudge->integer != s_cgameTimeCache.timeNudge )
+	{
+		CL_SetCGameTime();
+		if ( clc.state == CA_ACTIVE && !clc.demoplaying && cl.snap.valid && !paused->integer ) {
+			s_cgameTimeCache.realtime = cls.realtime;
+			s_cgameTimeCache.serverTime = cl.serverTime;
+			s_cgameTimeCache.timeDelta = cl.serverTimeDelta;
+			s_cgameTimeCache.snapMessageNum = cl.snap.messageNum;
+			s_cgameTimeCache.snapServerTime = cl.snap.serverTime;
+			s_cgameTimeCache.snapFlags = cl.snap.snapFlags;
+			s_cgameTimeCache.timeNudge = cl_timeNudge->integer;
+			s_cgameTimeCache.valid = qtrue;
+		} else {
+			s_cgameTimeCache.valid = qfalse;
+		}
+	}
 
 	// set the time if we loaded a save
 	if( SV_DoSaveGame() )
@@ -2768,10 +2826,15 @@ void CL_Frame ( int msec ) {
 		}
 	}
 
-	L_ProcessPendingEvents();
+	if ( Event::EventQueue.next && Event::EventQueue.next != &Event::EventQueue &&
+		Event::EventQueue.next->inttime <= cls.realtime ) {
+		L_ProcessPendingEvents();
+	}
 
     // Added in OPM
-    CL_UpdateMouse();
+    if ( !Sys_IsHeadless() && ( cls.keyCatchers & KEYCATCH_UI ) ) {
+        CL_UpdateMouse();
+    }
 
 	// update the screen
 	SCR_UpdateScreen();
@@ -2780,7 +2843,9 @@ void CL_Frame ( int msec ) {
 	S_Update();
 
 	// advance local effects for next frame
-	SCR_RunCinematic();
+	if ( clc.state == CA_CINEMATIC ) {
+		SCR_RunCinematic();
+	}
 
 	cls.framecount++;
 }
@@ -3033,6 +3098,9 @@ CL_CG_EndTiki
 */
 extern "C"
 int CL_ScaledMilliseconds(void) {
+	if ( com_timescale->value == 1.0f ) {
+		return Sys_Milliseconds();
+	}
 	return Sys_Milliseconds()*com_timescale->value;
 }
 

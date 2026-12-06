@@ -75,6 +75,7 @@ void (APIENTRYP qglMultiTexCoord2fARB) (GLenum target, GLfloat s, GLfloat t);
 
 void (APIENTRYP qglLockArraysEXT) (GLint first, GLsizei count);
 void (APIENTRYP qglUnlockArraysEXT) (void);
+void (APIENTRYP qglDrawRangeElements) (GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const GLvoid *indices);
 
 #define GLE(ret, name, ...) name##proc * qgl##name = NULL;
 QGL_1_1_PROCS;
@@ -335,6 +336,9 @@ static qboolean GLimp_GetProcAddresses( qboolean fixedFunction ) {
 		if ( QGL_VERSION_ATLEAST( 1, 3 ) ) {
 			QGL_1_3_PROCS;
 		}
+		if ( QGL_VERSION_ATLEAST( 1, 2 ) ) {
+			qglDrawRangeElements = (void (APIENTRYP)(GLenum, GLuint, GLuint, GLsizei, GLenum, const GLvoid *)) SDL_GL_GetProcAddress( "glDrawRangeElements" );
+		}
 	} else {
 		if ( QGL_VERSION_ATLEAST( 2, 0 ) ) {
 			QGL_1_1_PROCS;
@@ -403,6 +407,7 @@ static void GLimp_ClearProcAddresses( void ) {
 
 	qglLockArraysEXT = NULL;
 	qglUnlockArraysEXT = NULL;
+	qglDrawRangeElements = NULL;
 
 #undef GLE
 }
@@ -439,15 +444,19 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 	int samples;
 	int i = 0;
 	SDL_Surface *icon = NULL;
-	Uint32 flags = SDL_WINDOW_HIDDEN | SDL_WINDOW_OPENGL | SDL_WINDOW_ALLOW_HIGHDPI;
+	const qboolean headless = GLimp_IsHeadless();
+	Uint32 flags = SDL_WINDOW_HIDDEN | SDL_WINDOW_OPENGL;
 	SDL_DisplayMode desktopMode;
 	int display = 0;
 	int x = SDL_WINDOWPOS_UNDEFINED, y = SDL_WINDOWPOS_UNDEFINED;
 
 	ri.Printf( PRINT_ALL, "Initializing OpenGL display\n");
 
-	if ( GLimp_IsHeadless() )
+	if ( headless ) {
 		fullscreen = qfalse;
+	} else {
+		flags |= SDL_WINDOW_ALLOW_HIGHDPI;
+	}
 
 	if ( r_allowResize->integer )
 		flags |= SDL_WINDOW_RESIZABLE;
@@ -818,7 +827,7 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 		qglClear( GL_COLOR_BUFFER_BIT );
 		SDL_GL_SwapWindow( SDL_window );
 
-		if( SDL_GL_SetSwapInterval( r_swapInterval->integer ) == -1 )
+		if( SDL_GL_SetSwapInterval( headless ? 0 : r_swapInterval->integer ) == -1 )
 		{
 			ri.Printf( PRINT_DEVELOPER, "SDL_GL_SetSwapInterval failed: %s\n", SDL_GetError( ) );
 		}
@@ -844,7 +853,7 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 		return RSERR_INVALID_MODE;
 	}
 
-	if( !GLimp_IsHeadless() )
+	if( !headless )
 	{
 		SDL_ShowWindow( SDL_window );
 	}
@@ -892,10 +901,13 @@ static qboolean GLimp_StartDriverAndSetMode(int mode, qboolean fullscreen, qbool
 		ri.Cvar_Set( "r_sdlDriver", driverName );
 	}
 
-	if (GLimp_IsHeadless() && fullscreen)
+	if (GLimp_IsHeadless())
 	{
-		ri.Cvar_Set( "r_fullscreen", "0" );
-		r_fullscreen->modified = qfalse;
+		if (r_fullscreen->integer)
+		{
+			ri.Cvar_Set( "r_fullscreen", "0" );
+			r_fullscreen->modified = qfalse;
+		}
 		fullscreen = qfalse;
 	}
 
@@ -1066,6 +1078,12 @@ static void GLimp_InitExtensions( qboolean fixedFunction )
 		else
 		{
 			ri.Printf( PRINT_ALL, "...GL_EXT_compiled_vertex_array not found\n" );
+		}
+
+		// GL_EXT_draw_range_elements fallback if core 1.2 symbol wasn't loaded
+		if ( !qglDrawRangeElements && SDL_GL_ExtensionSupported( "GL_EXT_draw_range_elements" ) )
+		{
+			qglDrawRangeElements = (void (APIENTRYP)(GLenum, GLuint, GLuint, GLsizei, GLenum, const GLvoid *)) SDL_GL_GetProcAddress( "glDrawRangeElementsEXT" );
 		}
 	}
 

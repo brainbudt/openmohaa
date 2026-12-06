@@ -71,6 +71,7 @@ pub unsafe extern "C" fn GetGraphicsInfo() -> *const c_char {
     const INFO: &std::ffi::CStr = c"wgpu (DX12)";
     guard(INFO.as_ptr(), || INFO.as_ptr())
 }
+#[allow(dead_code)]
 pub unsafe extern "C" fn SetFrameNumber(_: i32) {
     guard_void(|| {});
 }

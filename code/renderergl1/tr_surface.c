@@ -361,11 +361,13 @@ void RB_SurfaceBeam( void )
 		VectorAdd( start_points[i], direction, end_points[i] );
 	}
 
-	GL_Bind( tr.whiteImage );
+	GL_DisableMultitexture();
+	GL_BindUnit( 0, tr.whiteImage );
 
 	GL_State( GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE );
 
 	qglColor3f( 1, 0, 0 );
+	glState.colorIsWhite = qfalse;
 
 	qglBegin( GL_TRIANGLE_STRIP );
 	for ( i = 0; i <= NUM_BEAM_SEGS; i++ ) {
@@ -404,57 +406,58 @@ void RB_SurfaceFace( srfSurfaceFace_t *surf ) {
 
 	Bob = tess.numVertexes;
 	tessIndexes = tess.indexes + tess.numIndexes;
-	for ( i = surf->numIndices-1 ; i >= 0  ; i-- ) {
-		tessIndexes[i] = indices[i] + Bob;
+	{
+		const int numIndices = surf->numIndices;
+		for ( i = 0; i < numIndices; i++ ) {
+			tessIndexes[i] = indices[i] + Bob;
+		}
+		tess.numIndexes += numIndices;
 	}
-
-	tess.numIndexes += surf->numIndices;
 
 	numPoints = surf->numPoints;
 
-	needsNormal = qfalse;
-	if (tess.shader->needsNormal || tess.shader->needsLSpherical || tr.refdef.num_dlights) {
-		needsNormal = qtrue;
-	}
-
-	v = surf->points[0];
+	needsNormal = (tess.shader->needsNormal || tess.shader->needsLSpherical || tr.refdef.num_dlights) ? qtrue : qfalse;
 
 	ndx = tess.numVertexes;
 
 	if (needsNormal) {
 		normal = surf->plane.normal;
-		for ( i = 0, ndx = tess.numVertexes; i < numPoints; i++, ndx++ ) {
-			VectorCopy( normal, tess.normal[ndx] );
+		for ( i = 0; i < numPoints; i++ ) {
+			VectorCopy( normal, tess.normal[ndx + i] );
 		}
 	}
 
+	v = surf->points[0];
 	if (tess.dlightMap)
 	{
-		for (i = 0, v = surf->points[0], ndx = tess.numVertexes; i < numPoints; i++, v += VERTEXSIZE, ndx++) {
-			VectorCopy(v, tess.xyz[ndx]);
+		const float lmOff0 = surf->lightmapOffset[0];
+		const float lmOff1 = surf->lightmapOffset[1];
+		for (i = 0; i < numPoints; i++, v += VERTEXSIZE, ndx++) {
+			tess.xyz[ndx][0] = v[0];
+			tess.xyz[ndx][1] = v[1];
+			tess.xyz[ndx][2] = v[2];
 			tess.texCoords[ndx][0][0] = v[3];
 			tess.texCoords[ndx][0][1] = v[4];
-			tess.texCoords[ndx][1][0] = v[5] + surf->lightmapOffset[0];
-			tess.texCoords[ndx][1][1] = v[6] + surf->lightmapOffset[1];
+			tess.texCoords[ndx][1][0] = v[5] + lmOff0;
+			tess.texCoords[ndx][1][1] = v[6] + lmOff1;
 			*(unsigned int*)&tess.vertexColors[ndx] = *(unsigned int*)&v[7];
-			tess.vertexDlightBits[ndx] = dlightBits;
 		}
 	}
 	else
 	{
-		for (i = 0, v = surf->points[0], ndx = tess.numVertexes; i < numPoints; i++, v += VERTEXSIZE, ndx++) {
-			VectorCopy(v, tess.xyz[ndx]);
+		for (i = 0; i < numPoints; i++, v += VERTEXSIZE, ndx++) {
+			tess.xyz[ndx][0] = v[0];
+			tess.xyz[ndx][1] = v[1];
+			tess.xyz[ndx][2] = v[2];
 			tess.texCoords[ndx][0][0] = v[3];
 			tess.texCoords[ndx][0][1] = v[4];
 			tess.texCoords[ndx][1][0] = v[5];
 			tess.texCoords[ndx][1][1] = v[6];
 			*(unsigned int*)&tess.vertexColors[ndx] = *(unsigned int*)&v[7];
-			tess.vertexDlightBits[ndx] = dlightBits;
 		}
 	}
 
-
-	tess.numVertexes += surf->numPoints;
+	tess.numVertexes += numPoints;
 }
 
 
@@ -695,7 +698,8 @@ Draws x/y/z lines from the origin for orientation debugging
 ===================
 */
 void RB_SurfaceAxis( void ) {
-	GL_Bind( tr.whiteImage );
+	GL_DisableMultitexture();
+	GL_BindUnit( 0, tr.whiteImage );
 	qglLineWidth( 3 );
 	qglBegin( GL_LINES );
 	qglColor3f( 1,0,0 );
@@ -708,6 +712,7 @@ void RB_SurfaceAxis( void ) {
 	qglVertex3f( 0,0,0 );
 	qglVertex3f( 0,0,16 );
 	qglEnd();
+	glState.colorIsWhite = qfalse;
 	qglLineWidth( 1 );
 }
 

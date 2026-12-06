@@ -3912,7 +3912,7 @@ void ClientGameCommandManager::PlaySound(
     // TODO: Alias enhancement
 
     // Get the real sound to play
-    if (current_tiki && current_tiki->a->alias_list) {
+    if (current_tiki && current_tiki->a && current_tiki->a->alias_list) {
         name = cgi.Alias_ListFindRandom((AliasList_t *)current_tiki->a->alias_list, sound_name.c_str(), &soundAlias);
     }
 
@@ -4006,12 +4006,17 @@ void ClientGameCommandManager::PlaySound(
         channel      = aliaschannel;
     }
 
+    sfxHandle_t sfx = cgi.S_RegisterSound(name, soundAlias->streamed);
+    if (!sfx) {
+        return;
+    }
+
     if (current_entity_number == -1) {
         cgi.S_StartSound(
             origin,
             ENTITYNUM_NONE,
             channel,
-            cgi.S_RegisterSound(name, soundAlias->streamed),
+            sfx,
             volume,
             min_distance,
             pitch,
@@ -4023,7 +4028,7 @@ void ClientGameCommandManager::PlaySound(
             origin,
             current_entity_number,
             channel,
-            cgi.S_RegisterSound(name, soundAlias->streamed),
+            sfx,
             volume,
             min_distance,
             pitch,
@@ -5017,15 +5022,35 @@ void ClientGameCommandManager::UpdateEmitter(
 
         if (m_spawnthing->cgd.flags & T_BEAMTHING) {
             if (m_spawnthing->cgd.flags & T_ANGLES) {
-                vec3_t axis[3];
+                vec3_t beamAxis[3];
 
-                AnglesToAxis(m_spawnthing->cgd.angles, axis);
-                AxisCopy(axis, m_spawnthing->axis);
+                AnglesToAxis(m_spawnthing->cgd.angles, beamAxis);
+                AxisCopy(beamAxis, m_spawnthing->axis);
             }
 
             UpdateBeam(tiki, entity_number, m_spawnthing);
             continue;
         }
+
+        // For non-dlight emitters in steady-state emission, check whether an interval is due
+        // BEFORE paying for skeletal TIKI_Orientation in GetOrientation().
+        bool   hasDueEmission = false;
+        int    dueCount       = 0;
+        double dueElapsed     = 0.0;
+        double dueInterval    = 0.0;
+        double dueWindow      = 0.0;
+
+        if (!(m_spawnthing->cgd.flags & T_DLIGHT) && !paused->integer && et->last_emit_time != 0
+            && et->last_emit_time <= cg.time && m_spawnthing->spawnRate > 0 && cg_effectdetail->value > 0) {
+            dueElapsed  = std::fmin(double(cg.time) - et->last_emit_time, double(INT_MAX));
+            dueInterval = double(m_spawnthing->spawnRate) / cg_effectdetail->value;
+            dueCount    = DueEmitterIntervals(dueElapsed, dueInterval, dueWindow);
+            if (!dueCount) {
+                continue;
+            }
+            hasDueEmission = true;
+        }
+
         if (m_spawnthing->tagnum != -1) {
             // Set the axis and origin based on the tag's axis and origin
             GetOrientation(m_spawnthing->tagnum, m_spawnthing);
@@ -5082,23 +5107,16 @@ void ClientGameCommandManager::UpdateEmitter(
         int count = 0;
         if (paused->integer) {
             et->last_emit_time = 0;
-        } else if (et->last_emit_time != 0 && et->last_emit_time <= cg.time
-                   && m_spawnthing->spawnRate > 0 && cg_effectdetail->value > 0) {
-            const double elapsed = std::fmin(double(cg.time) - et->last_emit_time, double(INT_MAX));
-            const double interval = double(m_spawnthing->spawnRate) / cg_effectdetail->value;
-            double window;
-            count = DueEmitterIntervals(elapsed, interval, window);
-            if (!count) {
-                continue;
-            }
+        } else if (hasDueEmission) {
+            count = dueCount;
 
             for (int n = 0; n < count; ++n) {
                 if (count > 1 && et->lerp_emitter) {
                     // Discard the corresponding part of the movement path when catch-up is capped.
-                    const double fraction = 1.0 - (window / elapsed) * (1.0 - double(n) / count);
+                    const double fraction    = 1.0 - (dueWindow / dueElapsed) * (1.0 - double(n) / count);
                     m_spawnthing->cgd.origin = et->oldorigin + delta * float(fraction);
                 }
-                const int age = static_cast<int>(window - (n + 1) * interval);
+                const int age      = static_cast<int>(dueWindow - (n + 1) * dueInterval);
                 et->last_emit_time = cg.time - age;
                 SpawnEffect(1, age);
 
@@ -5367,6 +5385,7 @@ void CG_EndTiki(dtiki_t *tiki)
 {
     if (tiki) {
         s_cacheInitProcessedTikis.erase(tiki);
+        CG_InvalidateTikiCache(tiki);
     }
     CG_DeleteEmitters(tiki);
 }
@@ -5493,24 +5512,26 @@ void CG_ClientCommands(refEntity_t *ent, centity_t *cent, int slot)
     int      iEntNumber;
     float    time, lastTime;
     int      lastAnim;
+    qboolean hasCommands;
+    qboolean updateSwipe;
 
     if (paused->integer) {
         return;
     }
 
-    iAnim = ent->frameInfo[slot].index;
+    iAnim       = ent->frameInfo[slot].index;
+    time        = ent->frameInfo[slot].time;
+    hasCommands = cgi.Anim_HasCommands(tiki, iAnim);
+    updateSwipe = (cent->clientFlags & CF_UPDATESWIPE) ? qtrue : qfalse;
 
-    fAnimLength    = cgi.Anim_Time(tiki, iAnim);
-    iAnimFrames    = cgi.Anim_NumFrames(tiki, iAnim);
-    fAnimFrameMult = cgi.Anim_Frametime(tiki, iAnim);
-    iEntNumber     = cent->currentState.number;
+    if (time < 0 || (!hasCommands && !updateSwipe)) {
+        return;
+    }
 
-    time     = ent->frameInfo[slot].time;
-    lastTime = cent->animLastTimes[slot];
-    lastAnim = cent->animLast[slot];
-    cgi.Anim_NameForNum(tiki, iAnim);
+    fAnimLength = cgi.Anim_Time(tiki, iAnim);
+    lastTime    = cent->animLastTimes[slot];
 
-    if (time < 0 || time > fAnimLength) {
+    if (time > fAnimLength) {
         return;
     }
 
@@ -5518,35 +5539,53 @@ void CG_ClientCommands(refEntity_t *ent, centity_t *cent, int slot)
         return;
     }
 
-    if (cgi.Anim_HasCommands(tiki, iAnim)) {
-        if (iAnim == lastAnim && time < lastTime) {
-            iStartFrame = (lastTime + 0.01) / fAnimFrameMult + 1.0;
-            iEndFrame   = (time + 0.01) / fAnimFrameMult + 1.0;
+    iEntNumber = cent->currentState.number;
 
-            for (i = iStartFrame; i < iAnimFrames; i++) {
-                CG_ProcessEntityCommands(i, iAnim, iEntNumber, ent, cent);
-            }
+    if (hasCommands) {
+        iAnimFrames    = cgi.Anim_NumFrames(tiki, iAnim);
+        fAnimFrameMult = cgi.Anim_Frametime(tiki, iAnim);
+        lastAnim       = cent->animLast[slot];
 
-            for (i = 0; i < iEndFrame; i++) {
-                CG_ProcessEntityCommands(i, iAnim, iEntNumber, ent, cent);
-            }
-        } else if (time >= 0.01) {
-            if (iAnim == lastAnim) {
+        if (fAnimFrameMult > 0.0f) {
+            if (iAnim == lastAnim && time < lastTime) {
                 iStartFrame = (lastTime + 0.01) / fAnimFrameMult + 1.0;
-            } else {
-                iStartFrame = 0;
-            }
-            iEndFrame = (time + 0.01) / fAnimFrameMult + 1.0;
+                iEndFrame   = (time + 0.01) / fAnimFrameMult + 1.0;
 
-            for (i = iStartFrame; i < iEndFrame; i++) {
-                CG_ProcessEntityCommands(i, iAnim, iEntNumber, ent, cent);
+                for (i = iStartFrame; i < iAnimFrames; i++) {
+                    CG_ProcessEntityCommands(i, iAnim, iEntNumber, ent, cent);
+                }
+
+                for (i = 0; i < iEndFrame; i++) {
+                    CG_ProcessEntityCommands(i, iAnim, iEntNumber, ent, cent);
+                }
+
+                if (time < 0.01f && iEndFrame > 0) {
+                    cent->animFirstFiredMask |= (1 << slot);
+                } else if (time >= 0.01f) {
+                    cent->animFirstFiredMask &= ~(1 << slot);
+                }
+            } else if (time >= 0.01f) {
+                cent->animFirstFiredMask &= ~(1 << slot);
+                if (iAnim == lastAnim) {
+                    iStartFrame = (lastTime + 0.01) / fAnimFrameMult + 1.0;
+                } else {
+                    iStartFrame = 0;
+                }
+                iEndFrame = (time + 0.01) / fAnimFrameMult + 1.0;
+
+                for (i = iStartFrame; i < iEndFrame; i++) {
+                    CG_ProcessEntityCommands(i, iAnim, iEntNumber, ent, cent);
+                }
+            } else {
+                if (iAnim != lastAnim || !(cent->animFirstFiredMask & (1 << slot))) {
+                    cent->animFirstFiredMask |= (1 << slot);
+                    CG_ProcessEntityCommands(TIKI_FRAME_FIRST, iAnim, iEntNumber, ent, cent);
+                }
             }
-        } else {
-            CG_ProcessEntityCommands(TIKI_FRAME_FIRST, iAnim, iEntNumber, ent, cent);
         }
     }
 
-    if (cent->clientFlags & CF_UPDATESWIPE) {
+    if (updateSwipe) {
         refEntity_t *old_entity = current_entity;
         dtiki_t     *old_tiki   = current_tiki;
         int          oldnum     = current_entity_number;
@@ -5990,7 +6029,6 @@ void CG_Emitter(centity_t *cent)
     emitter = commandManager.GetEmitterByName(CG_ConfigString(CS_IMAGES + cent->currentState.tag_num));
 
     if (emitter && emitter->spawnRate > 0 && std::isfinite(emitter->spawnRate)) {
-        vec3_t axis[3];
         cgi.R_ModelBounds(cgs.inlineDrawModel[cent->currentState.modelindex], mins, maxs);
 
         emitter->cgd.origin[0]       = cent->lerpOrigin[0] + mins[0] + (random() * (maxs[0] - mins[0]));
@@ -6000,8 +6038,6 @@ void CG_Emitter(centity_t *cent)
         emitter->cgd.parentOrigin[2] = cent->lerpOrigin[2] + maxs[2];
         emitter->cgd.parentMins      = mins;
         emitter->cgd.parentMaxs      = maxs;
-
-        AnglesToAxis(cent->lerpAngles, axis);
 
         // Update the emitter time and spawn the tempmodels
         et = emitter->GetEmitTime(cent->currentState.number);
@@ -6362,6 +6398,14 @@ void ClientGameCommandManager::ArchiveToMemory(MemArchiver& archiver)
 
     for (i = 0; i < MAX_TEMPMODELS; i++) {
         m_tempmodels[i].ArchiveToMemory(archiver);
+    }
+
+    if (archiver.IsReading()) {
+        m_num_active_tempmodels = 0;
+        for (ctempmodel_t *tm = m_active_tempmodels.prev; tm != &m_active_tempmodels; tm = tm->prev) {
+            m_num_active_tempmodels++;
+            tm->lastSwarmTime = cg.time;
+        }
     }
 
     if (archiver.IsReading()) {

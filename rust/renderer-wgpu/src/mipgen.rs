@@ -37,7 +37,14 @@ impl MipGenerator {
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
-        let shader = device.create_shader_module(w::include_wgsl!("mipgen.wgsl"));
+        // SAFETY: mipgen.wgsl is a static, trusted internal shader whose textureLoad
+        // coordinates are strictly bounded by textureDimensions(src_tex, 0).
+        let shader = unsafe {
+            device.create_shader_module_trusted(
+                w::include_wgsl!("mipgen.wgsl"),
+                w::ShaderRuntimeChecks::unchecked(),
+            )
+        };
         let pipeline = |label, entry| {
             device.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: Some(label),
@@ -136,7 +143,6 @@ impl MipGenerator {
 }
 
 /// Returns `true` if any RGBA8 pixel has alpha `< 255`.
-#[allow(dead_code)]
 pub fn has_transparency(rgba: &[u8]) -> bool {
     rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255)
 }
@@ -152,7 +158,6 @@ pub struct CpuMipChain {
     pub mip_offsets: Vec<u32>,
     /// Contiguous RGBA8 pixels for mip levels `0..mip_count`.
     pub data: Vec<u8>,
-    pub average_rgb: [f32; 3],
     pub has_transparency: bool,
 }
 
@@ -317,8 +322,9 @@ pub fn downsample_rgba_into(
     }
 }
 
-/// Generate a contiguous CPU mipmap chain (or single level if `mipmaps == false`)
-/// plus alpha-weighted average RGB and transparency flag in a single pass.
+/// Generate a contiguous CPU mipmap chain (or single level if `mipmaps == false`).
+///
+/// When `mipmaps == false`, skips the transparency pixel scan.
 pub fn generate_cpu_chain(
     rgba: &[u8],
     width: u32,
@@ -334,12 +340,83 @@ pub fn generate_cpu_chain(
     if rgba.len() != level0_len {
         return None;
     }
-    let (average_rgb, has_transparency) = crate::rt_bvh::analyze_rgba(rgba);
-    let mip_count = if mipmaps {
-        width.max(height).ilog2() + 1
-    } else {
-        1
-    };
+    let has_transparency = mipmaps && has_transparency(rgba);
+    if !mipmaps {
+        let level0_u32 = u32::try_from(level0_len).ok()?;
+        return Some(CpuMipChain {
+            width,
+            height,
+            mip_count: 1,
+            mip_offsets: vec![0, level0_u32],
+            data: rgba.to_vec(),
+            has_transparency,
+        });
+    }
+    let (mip_count, mip_offsets, total) = compute_mip_layout(width, height)?;
+    let mut data = Vec::with_capacity(total);
+    data.extend_from_slice(rgba);
+    data.resize(total, 0);
+    fill_mip_levels(&mut data, width, height, &mip_offsets, has_transparency);
+
+    Some(CpuMipChain {
+        width,
+        height,
+        mip_count,
+        mip_offsets,
+        data,
+        has_transparency,
+    })
+}
+
+/// Zero-copy owned variant of [`generate_cpu_chain`].
+///
+/// When `mipmaps == false`, moves `rgba` directly into [`CpuMipChain::data`] with
+/// zero extra copies or heap allocations.
+#[allow(dead_code)]
+pub fn generate_cpu_chain_owned(
+    mut rgba: Vec<u8>,
+    width: u32,
+    height: u32,
+    mipmaps: bool,
+) -> Option<CpuMipChain> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let level0_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if rgba.len() != level0_len {
+        return None;
+    }
+    let has_transparency = mipmaps && has_transparency(&rgba);
+    if !mipmaps {
+        let level0_u32 = u32::try_from(level0_len).ok()?;
+        return Some(CpuMipChain {
+            width,
+            height,
+            mip_count: 1,
+            mip_offsets: vec![0, level0_u32],
+            data: rgba,
+            has_transparency,
+        });
+    }
+    let (mip_count, mip_offsets, total) = compute_mip_layout(width, height)?;
+    rgba.reserve_exact(total - level0_len);
+    rgba.resize(total, 0);
+    fill_mip_levels(&mut rgba, width, height, &mip_offsets, has_transparency);
+
+    Some(CpuMipChain {
+        width,
+        height,
+        mip_count,
+        mip_offsets,
+        data: rgba,
+        has_transparency,
+    })
+}
+
+fn compute_mip_layout(width: u32, height: u32) -> Option<(u32, Vec<u32>, usize)> {
+    let mip_count = width.max(height).ilog2() + 1;
     let mut mip_offsets = Vec::with_capacity(mip_count as usize + 1);
     let mut total = 0usize;
     let mut w = width;
@@ -352,13 +429,20 @@ pub fn generate_cpu_chain(
         h = (h / 2).max(1);
     }
     mip_offsets.push(u32::try_from(total).ok()?);
+    Some((mip_count, mip_offsets, total))
+}
 
-    let mut data = vec![0u8; total];
-    data[..level0_len].copy_from_slice(rgba);
-
+fn fill_mip_levels(
+    data: &mut [u8],
+    width: u32,
+    height: u32,
+    mip_offsets: &[u32],
+    has_transparency: bool,
+) {
+    let mip_count = mip_offsets.len().saturating_sub(1);
     let mut prev_w = width;
     let mut prev_h = height;
-    for level in 1..mip_count as usize {
+    for level in 1..mip_count {
         let cur_w = (prev_w / 2).max(1);
         let cur_h = (prev_h / 2).max(1);
         let src_start = mip_offsets[level - 1] as usize;
@@ -379,16 +463,6 @@ pub fn generate_cpu_chain(
         prev_w = cur_w;
         prev_h = cur_h;
     }
-
-    Some(CpuMipChain {
-        width,
-        height,
-        mip_count,
-        mip_offsets,
-        data,
-        average_rgb,
-        has_transparency,
-    })
 }
 
 #[cfg(test)]
@@ -719,5 +793,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn single_mip_chain_skips_transparency_scan_and_owned_moves_buffer() {
+        let px = vec![255, 0, 0, 128, 255, 0, 0, 128];
+        let skipped = generate_cpu_chain(&px, 2, 1, false).unwrap();
+        assert_eq!(skipped.mip_count, 1);
+        assert_eq!(skipped.mip_offsets, vec![0, 8]);
+        assert_eq!(skipped.data, px);
+        assert!(!skipped.has_transparency);
+
+        let with_mips = generate_cpu_chain(&px, 2, 1, true).unwrap();
+        assert_eq!(with_mips.mip_count, 2);
+        assert!(with_mips.has_transparency);
+
+        let ptr_before = px.as_ptr();
+        let owned = generate_cpu_chain_owned(px, 2, 1, false).unwrap();
+        assert_eq!(owned.data.as_ptr(), ptr_before);
+        assert_eq!(owned.mip_count, 1);
+        assert!(!owned.has_transparency);
     }
 }

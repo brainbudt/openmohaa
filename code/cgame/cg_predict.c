@@ -35,7 +35,39 @@ static pmove_t cg_pmove;
 
 static int        cg_numSolidEntities;
 static centity_t *cg_solidEntities[MAX_ENTITIES_IN_SNAPSHOT];
+static int        cg_numBModelEntities;
+static centity_t *cg_bmodelEntities[MAX_ENTITIES_IN_SNAPSHOT];
 static int        cg_numTriggerEntities;
+
+typedef struct {
+    qboolean      valid;
+    snapshot_t   *snap;
+    int           snapServerTime;
+    snapshot_t   *nextSnap;
+    int           nextSnapServerTime;
+    int           processedSnapshotNum;
+    int           currentCmd;
+    usercmd_t     latestCmd;
+    qboolean      thisFrameTeleport;
+    qboolean      nextFrameTeleport;
+    int           pmoveFixed;
+    int           pmoveMsec;
+    int           dmflags;
+    gametype_t    gametype;
+    int           snapNoPredFlags;
+    int           nextSnapNoPredFlags;
+    qboolean      moved;
+    int           totalTouch;
+    playerState_t predictedState;
+    int           physicsTime;
+} cgPredictCache_t;
+
+static cgPredictCache_t s_predCache;
+
+void CG_ResetPredictCache(void)
+{
+    s_predCache.valid = qfalse;
+}
 
 // static	centity_t	*cg_triggerEntities[MAX_ENTITIES_IN_SNAPSHOT];
 
@@ -56,7 +88,9 @@ void CG_BuildSolidList(void)
     entityState_t *ent;
 
     cg_numSolidEntities   = 0;
+    cg_numBModelEntities  = 0;
     cg_numTriggerEntities = 0;
+    s_predCache.valid     = qfalse;
 
     if (cg.nextSnap && !cg.nextFrameTeleport && !cg.thisFrameTeleport) {
         snap = cg.nextSnap;
@@ -79,6 +113,10 @@ void CG_BuildSolidList(void)
         if (cent->nextState.solid) {
             cg_solidEntities[cg_numSolidEntities] = cent;
             cg_numSolidEntities++;
+            if (ent->solid == SOLID_BMODEL) {
+                cg_bmodelEntities[cg_numBModelEntities] = cent;
+                cg_numBModelEntities++;
+            }
             continue;
         }
     }
@@ -93,11 +131,8 @@ int CG_GetBrushEntitiesInBounds(int iMaxEnts, centity_t** pEntList, const vec3_t
     centity_t* cent;
 
     iEntCount = 0;
-    for (i = 0; i < cg_numSolidEntities; i++) {
-        cent = cg_solidEntities[i];
-        if (cent->currentState.solid != SOLID_BMODEL) {
-            continue;
-        }
+    for (i = 0; i < cg_numBModelEntities; i++) {
+        cent = cg_bmodelEntities[i];
 
         cmodel = cgi.CM_InlineModel(cent->currentState.modelindex);
         cgi.R_GetInlineModelBounds(cmodel, vEntMins, vEntMaxs);
@@ -138,15 +173,33 @@ void CG_ClipMoveToEntities(
     qboolean     cylinder
 )
 {
-    int            i;
+    int            i, j;
     trace_t        trace;
     entityState_t *ent;
     clipHandle_t   cmodel;
     vec3_t         bmins, bmaxs;
     vec3_t         origin, angles;
+    vec3_t         traceMins, traceMaxs;
+    const vec_t   *tMins;
+    const vec_t   *tMaxs;
     centity_t     *cent;
 
+    tMins = mins ? mins : vec3_origin;
+    tMaxs = maxs ? maxs : vec3_origin;
+
+    for (j = 0; j < 3; j++) {
+        if (end[j] > start[j]) {
+            traceMins[j] = start[j] + tMins[j] - 1.0f;
+            traceMaxs[j] = end[j] + tMaxs[j] + 1.0f;
+        } else {
+            traceMins[j] = end[j] + tMins[j] - 1.0f;
+            traceMaxs[j] = start[j] + tMaxs[j] + 1.0f;
+        }
+    }
+
     for (i = 0; i < cg_numSolidEntities; i++) {
+        qboolean hasAngles;
+
         cent = cg_solidEntities[i];
         ent  = &cent->currentState;
 
@@ -154,22 +207,64 @@ void CG_ClipMoveToEntities(
             continue;
         }
 
+        VectorCopy(cent->lerpOrigin, origin);
+        if ((ent->eFlags & EF_LINKANGLES)
+            && (cent->lerpAngles[0] != 0.0f || cent->lerpAngles[1] != 0.0f || cent->lerpAngles[2] != 0.0f)) {
+            VectorCopy(cent->lerpAngles, angles);
+            hasAngles = qtrue;
+        } else {
+            VectorClear(angles);
+            hasAngles = qfalse;
+        }
+
         if (ent->solid == SOLID_BMODEL) {
+            if (ent->modelindex > 0 && ent->modelindex < cgs.numInlineModels) {
+                if (hasAngles) {
+                    float r = cgs.inlineModelRadius[ent->modelindex];
+                    if (origin[0] - r > traceMaxs[0] || origin[0] + r < traceMins[0]
+                        || origin[1] - r > traceMaxs[1] || origin[1] + r < traceMins[1]
+                        || origin[2] - r > traceMaxs[2] || origin[2] + r < traceMins[2]) {
+                        continue;
+                    }
+                } else {
+                    const vec_t *imMins = cgs.inlineModelMins[ent->modelindex];
+                    const vec_t *imMaxs = cgs.inlineModelMaxs[ent->modelindex];
+                    if (origin[0] + imMins[0] > traceMaxs[0] || origin[0] + imMaxs[0] < traceMins[0]
+                        || origin[1] + imMins[1] > traceMaxs[1] || origin[1] + imMaxs[1] < traceMins[1]
+                        || origin[2] + imMins[2] > traceMaxs[2] || origin[2] + imMaxs[2] < traceMins[2]) {
+                        continue;
+                    }
+                }
+            }
+
             // special value for bmodel
             cmodel = cgi.CM_InlineModel(ent->modelindex);
             if (!cmodel) {
                 continue;
             }
         } else {
-            IntegerToBoundingBox(ent->solid, bmins, bmaxs);
-            cmodel = cgi.CM_TempBoxModel(bmins, bmaxs, CONTENTS_BBOX);
-        }
+            if (!(mask & CONTENTS_BBOX)) {
+                continue;
+            }
 
-        VectorCopy(cent->lerpOrigin, origin);
-        if (ent->eFlags & EF_LINKANGLES) {
-            VectorCopy(cent->lerpAngles, angles);
-        } else {
-            VectorClear(angles);
+            IntegerToBoundingBox(ent->solid, bmins, bmaxs);
+
+            if (hasAngles) {
+                float r = RadiusFromBounds(bmins, bmaxs);
+                if (origin[0] - r > traceMaxs[0] || origin[0] + r < traceMins[0]
+                    || origin[1] - r > traceMaxs[1] || origin[1] + r < traceMins[1]
+                    || origin[2] - r > traceMaxs[2] || origin[2] + r < traceMins[2]) {
+                    continue;
+                }
+            } else {
+                if (origin[0] + bmins[0] > traceMaxs[0] || origin[0] + bmaxs[0] < traceMins[0]
+                    || origin[1] + bmins[1] > traceMaxs[1] || origin[1] + bmaxs[1] < traceMins[1]
+                    || origin[2] + bmins[2] > traceMaxs[2] || origin[2] + bmaxs[2] < traceMins[2]) {
+                    continue;
+                }
+            }
+
+            cmodel = cgi.CM_TempBoxModel(bmins, bmaxs, CONTENTS_BBOX);
         }
 
         cgi.CM_TransformedBoxTrace(&trace, start, end, mins, maxs, cmodel, mask, origin, angles, cylinder);
@@ -284,16 +379,12 @@ int CG_PointContents(const vec3_t point, int passEntityNum)
 
     contents = cgi.CM_PointContents(point, 0);
 
-    for (i = 0; i < cg_numSolidEntities; i++) {
-        cent = cg_solidEntities[i];
+    for (i = 0; i < cg_numBModelEntities; i++) {
+        cent = cg_bmodelEntities[i];
 
         ent = &cent->currentState;
 
         if (ent->number == passEntityNum) {
-            continue;
-        }
-
-        if (ent->solid != SOLID_BMODEL) { // special value for bmodel
             continue;
         }
 
@@ -464,9 +555,14 @@ to ease the jerk.
 void CG_PredictPlayerState(void)
 {
     int           cmdNum, current;
+    int           oldestCmd, numPending, idx;
+    int           pmFixed, pmMsec;
+    int           snapNoPred, nextSnapNoPred;
+    int           totalTouch;
     playerState_t oldPlayerState;
     qboolean      moved;
     usercmd_t     latestCmd;
+    usercmd_t     pendingCmds[CMD_BACKUP];
 
     cg.hyperspace = qfalse; // will be set if touching a trigger_teleport
 
@@ -476,10 +572,12 @@ void CG_PredictPlayerState(void)
     if (!cg.validPPS) {
         cg.validPPS               = qtrue;
         cg.predicted_player_state = cg.snap->ps;
+        s_predCache.valid         = qfalse;
     }
 
     // demo playback just copies the moves
     if (cg.demoPlayback || (cg.snap->ps.pm_flags & PMF_NO_PREDICTION) || (cg.snap->ps.pm_flags & PMF_FROZEN)) {
+        s_predCache.valid = qfalse;
         CG_InterpolatePlayerState(qfalse);
         return;
     }
@@ -489,7 +587,53 @@ void CG_PredictPlayerState(void)
     //  Noclip is jittery for some reason, so I'm disabling prediction while
     //  noclipping
     if (cg_nopredict->integer || cg_synchronousClients->integer || (cg.snap->ps.pm_type == PM_NOCLIP)) {
+        s_predCache.valid = qfalse;
         CG_InterpolatePlayerState(qtrue);
+        return;
+    }
+
+    // save the state before the pmove so we can detect transitions
+    oldPlayerState = cg.predicted_player_state;
+
+    current = cgi.GetCurrentCmdNumber();
+
+    // get the latest command so we can know which commands are from previous
+    // map_restarts
+    cgi.GetUserCmd(current, &latestCmd);
+
+    pmFixed        = pmove_fixed->integer;
+    pmMsec         = Q_clamp_int(pmove_msec->integer, 8, 33);
+    snapNoPred     = cg.snap->ps.pm_flags & PMF_NO_PREDICTION;
+    nextSnapNoPred = cg.nextSnap ? (cg.nextSnap->ps.pm_flags & PMF_NO_PREDICTION) : 0;
+
+    if (s_predCache.valid && !cg.thisFrameTeleport && !cg.nextFrameTeleport && !s_predCache.thisFrameTeleport
+        && !s_predCache.nextFrameTeleport && s_predCache.snap == cg.snap
+        && s_predCache.snapServerTime == cg.snap->serverTime && s_predCache.nextSnap == cg.nextSnap
+        && s_predCache.nextSnapServerTime == (cg.nextSnap ? cg.nextSnap->serverTime : 0)
+        && s_predCache.processedSnapshotNum == cgs.processedSnapshotNum && s_predCache.currentCmd == current
+        && s_predCache.latestCmd.serverTime == latestCmd.serverTime
+        && memcmp(&s_predCache.latestCmd, &latestCmd, sizeof(usercmd_t)) == 0 && s_predCache.pmoveFixed == pmFixed
+        && s_predCache.pmoveMsec == pmMsec && s_predCache.dmflags == cgs.dmflags
+        && s_predCache.gametype == cgs.gametype && s_predCache.snapNoPredFlags == snapNoPred
+        && s_predCache.nextSnapNoPredFlags == nextSnapNoPred
+        && s_predCache.predictedState.groundEntityNum == ENTITYNUM_WORLD && s_predCache.totalTouch == 0) {
+        cg.predicted_player_state = s_predCache.predictedState;
+        cg.physicsTime            = s_predCache.physicsTime;
+
+        if (cg_showmiss->integer > 1) {
+            cgi.Printf("[%i : %i] ", latestCmd.serverTime, cg.time);
+        }
+
+        CG_InterpolatePlayerStateCamera();
+
+        if (!s_predCache.moved) {
+            if (cg_showmiss->integer) {
+                cgi.Printf("not moved\n");
+            }
+            return;
+        }
+
+        CG_TransitionPlayerState(&cg.predicted_player_state, &oldPlayerState);
         return;
     }
 
@@ -509,10 +653,10 @@ void CG_PredictPlayerState(void)
         // The expansions only honor the moving-lean flag in multiplayer.
         cg_pmove.alwaysAllowLean = cgs.gametype != GT_SINGLE_PLAYER && (cgs.dmflags & DF_ALLOW_LEAN_MOVEMENT);
 
-        cg_pmove.leanMax = 45.f;
-        cg_pmove.leanAdd = 6.f;
+        cg_pmove.leanMax          = 45.f;
+        cg_pmove.leanAdd          = 6.f;
         cg_pmove.leanRecoverSpeed = 8.5f;
-        cg_pmove.leanSpeed = 2.f;
+        cg_pmove.leanSpeed        = 2.f;
     } else {
         cg_pmove.alwaysAllowLean = qtrue;
         if (cgs.gametype != GT_SINGLE_PLAYER) {
@@ -522,21 +666,12 @@ void CG_PredictPlayerState(void)
             cg_pmove.leanMax = 0;
         }
 
-        cg_pmove.leanAdd = 10.f;
+        cg_pmove.leanAdd          = 10.f;
         cg_pmove.leanRecoverSpeed = 15.f;
-        cg_pmove.leanSpeed = 4.f;
+        cg_pmove.leanSpeed        = 4.f;
     }
 
     cg_pmove.protocol = cg_protocol;
-
-    // save the state before the pmove so we can detect transitions
-    oldPlayerState = cg.predicted_player_state;
-
-    current = cgi.GetCurrentCmdNumber();
-
-    // get the latest command so we can know which commands are from previous
-    // map_restarts
-    cgi.GetUserCmd(current, &latestCmd);
 
     // get the most recent information we have, even if
     // the server time is beyond our current cg.time,
@@ -554,24 +689,42 @@ void CG_PredictPlayerState(void)
         cg.physicsTime            = cg.snap->serverTime;
     }
 
-    cg_pmove.pmove_fixed = pmove_fixed->integer;
-    cg_pmove.pmove_msec  = Q_clamp_int(pmove_msec->integer, 8, 33);
+    cg_pmove.pmove_fixed = pmFixed;
+    cg_pmove.pmove_msec  = pmMsec;
+    cg_pmove.cmd         = latestCmd;
 
-    // run cmds
-    moved = qfalse;
-    for (cmdNum = current - CMD_BACKUP + 1; cmdNum <= current; cmdNum++) {
-        // get the command
-        cgi.GetUserCmd(cmdNum, &cg_pmove.cmd);
+    // Scan backward from current to collect only usercmds newer than snapshot commandTime
+    numPending = 0;
+    if (latestCmd.serverTime > cg.predicted_player_state.commandTime) {
+        oldestCmd = current - CMD_BACKUP + 1;
+        for (cmdNum = current; cmdNum >= oldestCmd; cmdNum--) {
+            usercmd_t probeCmd;
 
-        // don't do anything if the time is before the snapshot player time
-        if (cg_pmove.cmd.serverTime <= cg.predicted_player_state.commandTime) {
-            continue;
+            if (cmdNum == current) {
+                probeCmd = latestCmd;
+            } else {
+                cgi.GetUserCmd(cmdNum, &probeCmd);
+            }
+
+            // stop once we reach commands at or before the snapshot player time
+            if (probeCmd.serverTime <= cg.predicted_player_state.commandTime) {
+                break;
+            }
+
+            // stop if we hit commands from a previous map_restart
+            if (probeCmd.serverTime > latestCmd.serverTime) {
+                break;
+            }
+
+            pendingCmds[numPending++] = probeCmd;
         }
+    }
 
-        // don't do anything if the command was from a previous map_restart
-        if (cg_pmove.cmd.serverTime > latestCmd.serverTime) {
-            continue;
-        }
+    // run cmds in chronological order
+    moved      = qfalse;
+    totalTouch = 0;
+    for (idx = numPending - 1; idx >= 0; idx--) {
+        cg_pmove.cmd = pendingCmds[idx];
 
         // check for a prediction error from last frame
         // on a lan, this will often be the exact value
@@ -595,7 +748,9 @@ void CG_PredictPlayerState(void)
             cg_pmove.cmd.rightmove   = 0;
         }
 
+        cg_pmove.numtouch = 0;
         Pmove(&cg_pmove);
+        totalTouch += cg_pmove.numtouch;
 
         moved = qtrue;
 
@@ -605,6 +760,32 @@ void CG_PredictPlayerState(void)
 
     if (cg_showmiss->integer > 1) {
         cgi.Printf("[%i : %i] ", cg_pmove.cmd.serverTime, cg.time);
+    }
+
+    if (!cg.thisFrameTeleport && !cg.nextFrameTeleport && cg.predicted_player_state.groundEntityNum == ENTITYNUM_WORLD
+        && totalTouch == 0) {
+        s_predCache.valid                = qtrue;
+        s_predCache.snap                 = cg.snap;
+        s_predCache.snapServerTime       = cg.snap->serverTime;
+        s_predCache.nextSnap             = cg.nextSnap;
+        s_predCache.nextSnapServerTime   = cg.nextSnap ? cg.nextSnap->serverTime : 0;
+        s_predCache.processedSnapshotNum = cgs.processedSnapshotNum;
+        s_predCache.currentCmd           = current;
+        s_predCache.latestCmd            = latestCmd;
+        s_predCache.thisFrameTeleport    = cg.thisFrameTeleport;
+        s_predCache.nextFrameTeleport    = cg.nextFrameTeleport;
+        s_predCache.pmoveFixed           = pmFixed;
+        s_predCache.pmoveMsec            = pmMsec;
+        s_predCache.dmflags              = cgs.dmflags;
+        s_predCache.gametype             = cgs.gametype;
+        s_predCache.snapNoPredFlags      = snapNoPred;
+        s_predCache.nextSnapNoPredFlags  = nextSnapNoPred;
+        s_predCache.moved                = moved;
+        s_predCache.totalTouch           = totalTouch;
+        s_predCache.predictedState       = cg.predicted_player_state;
+        s_predCache.physicsTime          = cg.physicsTime;
+    } else {
+        s_predCache.valid = qfalse;
     }
 
     // interpolate the camera if necessary

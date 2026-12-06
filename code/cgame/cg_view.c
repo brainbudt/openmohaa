@@ -23,6 +23,147 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "cg_local.h"
 #include "cg_parsemsg.h"
 
+void CG_ResetViewCaches(void);
+
+typedef struct {
+    qboolean     valid;
+    unsigned int viewGen;
+    unsigned int entitiesGen;
+    int          processedSnapNum;
+    snapshot_t  *snap;
+    int          snapServerTime;
+    snapshot_t  *nextSnap;
+    int          nextSnapServerTime;
+    qboolean     thisTeleport;
+    qboolean     nextTeleport;
+    int          clientNum;
+    int          mask;
+    vec3_t       start;
+    vec3_t       end;
+    vec3_t       endpos;
+} cgFpTraceCache_t;
+
+static unsigned int     s_viewCacheGen                   = 1;
+static unsigned int     s_entitiesEvalGen                = 1;
+static qboolean         s_entitiesEvalValid              = qfalse;
+static int              s_lastEntitiesProcessedSnapNum   = 0;
+static snapshot_t      *s_lastEntitiesSnap               = NULL;
+static int              s_lastEntitiesSnapServerTime     = 0;
+static snapshot_t      *s_lastEntitiesNextSnap           = NULL;
+static int              s_lastEntitiesNextSnapServerTime = 0;
+static int              s_lastEntitiesTime               = 0;
+static float            s_lastEntitiesInterp             = 0.0f;
+static cgFpTraceCache_t s_fpHeightTraceCache;
+static cgFpTraceCache_t s_fpLateralTraceCache;
+
+static qboolean s_fovCacheValid     = qfalse;
+static int      s_fovCacheWidth     = 0;
+static int      s_fovCacheHeight    = 0;
+static float    s_fovCacheCameraFov = 0.0f;
+static float    s_fovCacheFovX      = 0.0f;
+static float    s_fovCacheFovY      = 0.0f;
+static float    s_fovCacheCosX      = 0.0f;
+static float    s_fovCacheSinX      = 0.0f;
+static float    s_fovCacheCosY      = 0.0f;
+static float    s_fovCacheSinY      = 0.0f;
+static float    s_fovCacheZoomSens  = 0.0f;
+
+static qboolean     s_pointContentsCacheValid         = qfalse;
+static unsigned int s_pointContentsCacheGen           = 0;
+static int          s_pointContentsProcessedSnapNum   = 0;
+static snapshot_t  *s_pointContentsSnap               = NULL;
+static int          s_pointContentsSnapServerTime     = 0;
+static snapshot_t  *s_pointContentsNextSnap           = NULL;
+static int          s_pointContentsNextSnapServerTime = 0;
+static qboolean     s_pointContentsThisTeleport       = qfalse;
+static qboolean     s_pointContentsNextTeleport       = qfalse;
+static vec3_t       s_pointContentsOrg;
+static int          s_pointContentsVal = 0;
+
+static qboolean s_viewAxisCacheValid = qfalse;
+static vec3_t   s_viewAxisCacheAngles;
+static vec3_t   s_viewAxisCacheAxis[3];
+
+static qboolean s_vmAxisCacheValid = qfalse;
+static vec3_t   s_vmAxisCacheAngles;
+static vec3_t   s_vmAxisCacheAxis[3];
+
+void CG_ResetViewCaches(void)
+{
+    s_viewCacheGen++;
+    s_entitiesEvalGen++;
+    s_entitiesEvalValid        = qfalse;
+    s_fpHeightTraceCache.valid = qfalse;
+    s_fpLateralTraceCache.valid = qfalse;
+    s_fovCacheValid            = qfalse;
+    s_pointContentsCacheValid  = qfalse;
+    s_viewAxisCacheValid       = qfalse;
+    s_vmAxisCacheValid         = qfalse;
+}
+
+static ID_INLINE void CG_CachedAnglesToAxis(const vec3_t angles, vec3_t axis[3])
+{
+    if (!s_viewAxisCacheValid || !VectorCompare(angles, s_viewAxisCacheAngles)) {
+        AnglesToAxis(angles, s_viewAxisCacheAxis);
+        VectorCopy(angles, s_viewAxisCacheAngles);
+        s_viewAxisCacheValid = qtrue;
+    }
+    AxisCopy(s_viewAxisCacheAxis, axis);
+}
+
+static void CG_FirstPersonTraceCached(
+    cgFpTraceCache_t *cache,
+    const vec3_t      start,
+    const vec3_t      mins,
+    const vec3_t      maxs,
+    const vec3_t      end,
+    int               skipNumber,
+    int               mask,
+    const char       *description,
+    vec3_t            outEndpos
+)
+{
+    trace_t   trace;
+    const int snapServerTime     = cg.snap->serverTime;
+    const int nextSnapServerTime = cg.nextSnap ? cg.nextSnap->serverTime : 0;
+
+    if (!cg_traceinfo->integer) {
+        if (VectorCompare(start, end)) {
+            VectorCopy(start, outEndpos);
+            return;
+        }
+
+        if (cache->valid && cache->viewGen == s_viewCacheGen && cache->entitiesGen == s_entitiesEvalGen
+            && cache->processedSnapNum == cgs.processedSnapshotNum && cache->snap == cg.snap
+            && cache->snapServerTime == snapServerTime && cache->nextSnap == cg.nextSnap
+            && cache->nextSnapServerTime == nextSnapServerTime && cache->thisTeleport == cg.thisFrameTeleport
+            && cache->nextTeleport == cg.nextFrameTeleport && cache->clientNum == skipNumber && cache->mask == mask
+            && VectorCompare(cache->start, start) && VectorCompare(cache->end, end)) {
+            VectorCopy(cache->endpos, outEndpos);
+            return;
+        }
+    }
+
+    CG_Trace(&trace, start, mins, maxs, end, skipNumber, mask, qfalse, qtrue, description);
+    VectorCopy(trace.endpos, outEndpos);
+
+    cache->valid              = qtrue;
+    cache->viewGen            = s_viewCacheGen;
+    cache->entitiesGen        = s_entitiesEvalGen;
+    cache->processedSnapNum   = cgs.processedSnapshotNum;
+    cache->snap               = cg.snap;
+    cache->snapServerTime     = snapServerTime;
+    cache->nextSnap           = cg.nextSnap;
+    cache->nextSnapServerTime = nextSnapServerTime;
+    cache->thisTeleport       = cg.thisFrameTeleport;
+    cache->nextTeleport       = cg.nextFrameTeleport;
+    cache->clientNum          = skipNumber;
+    cache->mask               = mask;
+    VectorCopy(start, cache->start);
+    VectorCopy(end, cache->end);
+    VectorCopy(trace.endpos, cache->endpos);
+}
+
 //============================================================================
 
 /*
@@ -243,7 +384,7 @@ void CG_OffsetFirstPersonView(refEntity_t *pREnt, qboolean bUseWorldPosition)
     vec3_t     vOldOrigin;
     vec3_t     vStart, vEnd, vMins, vMaxs;
     vec3_t     vVelocity;
-    trace_t    trace;
+    vec3_t     vTraceEnd;
 
     VectorSet(vMins, -6, -6, -6);
     VectorSet(vMaxs, 6, 6, 6);
@@ -257,7 +398,7 @@ void CG_OffsetFirstPersonView(refEntity_t *pREnt, qboolean bUseWorldPosition)
     pCent = &cg_entities[cg.predicted_player_state.clientNum];
 
     tiki = cgi.R_Model_GetHandle(cgs.model_draw[pCent->currentState.modelindex]);
-    iTag = cgi.Tag_NumForName(tiki, "eyes bone");
+    iTag = CG_GetCachedEyesBoneTag(tiki);
     if (iTag != -1) {
         if (bUseWorldPosition) {
             orientation_t oHead;
@@ -279,11 +420,9 @@ void CG_OffsetFirstPersonView(refEntity_t *pREnt, qboolean bUseWorldPosition)
             VectorCopy(vHeadAng, cg.refdefViewAngles);
         } else {
             orientation_t oHead;
-            vec3_t        vHeadAng;
 
             VectorCopy(pCent->lerpOrigin, origin);
             AxisCopy(pREnt->axis, mat);
-            MatrixToEulerAngles(mat, vHeadAng);
             oHead = cgi.TIKI_Orientation(pREnt, iTag);
 
             for (i = 0; i < 3; i++) {
@@ -316,12 +455,13 @@ void CG_OffsetFirstPersonView(refEntity_t *pREnt, qboolean bUseWorldPosition)
     if (bUseWorldPosition) {
         iMask = MASK_VIEWSOLID;
     } else {
-        float  fTargHeight;
-        float  fHeightDelta, fHeightChange;
-        float  fPhase, fVel;
-        vec3_t vDelta;
-        vec3_t vPivotPoint;
-        vec3_t vForward, vLeft;
+        float    fTargHeight;
+        float    fHeightDelta, fHeightChange;
+        float    fPhase, fVel;
+        vec3_t   vLocalDelta;
+        vec3_t   vPivotPoint;
+        vec3_t   vForward, vLeft;
+        qboolean havePivotVectors = qfalse;
 
         origin[0]    = cg.predicted_player_state.origin[0];
         origin[1]    = cg.predicted_player_state.origin[1];
@@ -339,68 +479,95 @@ void CG_OffsetFirstPersonView(refEntity_t *pREnt, qboolean bUseWorldPosition)
                 cg.fCurrentViewHeight = fTargHeight + 32.0;
             }
 
-            fHeightChange = cg.frametime / 1000.0 * fHeightDelta * 12.5;
-            if (!cg.predicted_player_state.walking) {
-                fHeightChange += fHeightChange;
-            }
+            if (cg.frametime) {
+                fHeightChange = cg.frametime / 1000.0 * fHeightDelta * 12.5;
+                if (!cg.predicted_player_state.walking) {
+                    fHeightChange += fHeightChange;
+                }
 
-            if (fabs(fHeightDelta) < fabs(fHeightChange)) {
-                fHeightChange = fHeightDelta;
-            }
+                if (fabs(fHeightDelta) < fabs(fHeightChange)) {
+                    fHeightChange = fHeightDelta;
+                }
 
-            cg.fCurrentViewHeight += fHeightChange;
+                cg.fCurrentViewHeight += fHeightChange;
+            }
         }
 
-        origin[2]      = cg.fCurrentViewHeight;
-        vPivotPoint[0] = cg.refdefViewAngles[0];
-        vPivotPoint[1] = cg.refdefViewAngles[1];
-        vPivotPoint[2] = 0.0;
-        AngleVectorsLeft(vPivotPoint, vForward, vLeft, NULL);
+        origin[2] = cg.fCurrentViewHeight;
 
-        VectorCopy(origin, vStart);
+        if (cg.refdefViewAngles[0] != 0.0f) {
+            vPivotPoint[0] = cg.refdefViewAngles[0];
+            vPivotPoint[1] = cg.refdefViewAngles[1];
+            vPivotPoint[2] = 0.0;
+            AngleVectorsLeft(vPivotPoint, vForward, vLeft, NULL);
+            havePivotVectors = qtrue;
 
-        if (cg.predicted_player_state.pm_type != PM_CLIMBWALL) {
-            if (cg.refdefViewAngles[0] > 0.0) {
-                vStart[2] -= (cg.fCurrentViewHeight - cg.predicted_player_state.origin[2]) * 0.4;
+            VectorCopy(origin, vStart);
+
+            if (cg.predicted_player_state.pm_type != PM_CLIMBWALL) {
+                if (cg.refdefViewAngles[0] > 0.0) {
+                    vStart[2] -= (cg.fCurrentViewHeight - cg.predicted_player_state.origin[2]) * 0.4;
+                } else {
+                    vStart[2] -= (cg.fCurrentViewHeight - cg.predicted_player_state.origin[2]) * 0.2;
+                }
             } else {
-                vStart[2] -= (cg.fCurrentViewHeight - cg.predicted_player_state.origin[2]) * 0.2;
+                vStart[2] -= (cg.fCurrentViewHeight - cg.predicted_player_state.origin[2]) * 0.15;
             }
-        } else {
-            vStart[2] -= (cg.fCurrentViewHeight - cg.predicted_player_state.origin[2]) * 0.15;
-        }
 
-        VectorSubtract(origin, vStart, vDelta);
-        RotatePointAroundVector(vEnd, vLeft, vDelta, cg.refdefViewAngles[0] * 0.4);
-        VectorAdd(vStart, vEnd, origin);
+            VectorSubtract(origin, vStart, vLocalDelta);
+            RotatePointAroundVector(vEnd, vLeft, vLocalDelta, cg.refdefViewAngles[0] * 0.4);
+            VectorAdd(vStart, vEnd, origin);
+        }
 
         if (cg.predicted_player_state.fLeanAngle) {
+            if (!havePivotVectors) {
+                vPivotPoint[0] = cg.refdefViewAngles[0];
+                vPivotPoint[1] = cg.refdefViewAngles[1];
+                vPivotPoint[2] = 0.0;
+                AngleVectorsLeft(vPivotPoint, vForward, vLeft, NULL);
+                havePivotVectors = qtrue;
+            }
+
             VectorCopy(origin, vStart);
             vStart[2] -= 28.7f;
 
-            VectorSubtract(origin, vStart, vDelta);
-            RotatePointAroundVector(vEnd, vForward, vDelta, cg.predicted_player_state.fLeanAngle);
+            VectorSubtract(origin, vStart, vLocalDelta);
+            RotatePointAroundVector(vEnd, vForward, vLocalDelta, cg.predicted_player_state.fLeanAngle);
             VectorAdd(vStart, vEnd, origin);
         }
 
         if (cg.predicted_player_state.walking) {
-            fVel   = VectorLength(vVelocity);
-            fPhase = fVel * 0.0015 + 0.9;
-            cg.fCurrentViewBobPhase += (cg.frametime / 1000.0 + cg.frametime / 1000.0) * M_PI * fPhase;
-
-            if (cg.fCurrentViewBobAmp) {
-                cg.fCurrentViewBobAmp = fVel;
+            if (vVelocity[0] != 0.0f || vVelocity[1] != 0.0f || vVelocity[2] != 0.0f) {
+                fVel = VectorLength(vVelocity);
             } else {
-                cg.fCurrentViewBobAmp = fVel * 0.5;
+                fVel = 0.0f;
             }
 
-            if (cg.predicted_player_state.fLeanAngle != 0.0) {
-                cg.fCurrentViewBobAmp *= 0.75;
+            if (cg.frametime) {
+                fPhase = fVel * 0.0015 + 0.9;
+                cg.fCurrentViewBobPhase += (cg.frametime / 1000.0 + cg.frametime / 1000.0) * M_PI * fPhase;
             }
 
-            cg.fCurrentViewBobAmp *= (1.0 - fabs(cg.refdefViewAngles[0]) * (1.0 / 90.0) * 0.5) * 0.5;
+            if (fVel != 0.0f) {
+                if (cg.fCurrentViewBobAmp) {
+                    cg.fCurrentViewBobAmp = fVel;
+                } else {
+                    cg.fCurrentViewBobAmp = fVel * 0.5;
+                }
+
+                if (cg.predicted_player_state.fLeanAngle != 0.0) {
+                    cg.fCurrentViewBobAmp *= 0.75;
+                }
+
+                cg.fCurrentViewBobAmp *= (1.0 - fabs(cg.refdefViewAngles[0]) * (1.0 / 90.0) * 0.5) * 0.5;
+            } else {
+                cg.fCurrentViewBobAmp = 0.0f;
+            }
         } else if (cg.fCurrentViewBobAmp > 0.0) {
-            cg.fCurrentViewBobAmp -=
-                (cg.frametime / 1000.0 * cg.fCurrentViewBobAmp) + (cg.frametime / 1000.0 * cg.fCurrentViewBobAmp);
+            if (cg.frametime) {
+                cg.fCurrentViewBobAmp -=
+                    (cg.frametime / 1000.0 * cg.fCurrentViewBobAmp) + (cg.frametime / 1000.0 * cg.fCurrentViewBobAmp);
+            }
 
             if (cg.fCurrentViewBobAmp < 0.1) {
                 cg.fCurrentViewBobAmp = 0.0;
@@ -408,6 +575,14 @@ void CG_OffsetFirstPersonView(refEntity_t *pREnt, qboolean bUseWorldPosition)
         }
 
         if (cg.fCurrentViewBobAmp > 0.0) {
+            if (!havePivotVectors) {
+                vPivotPoint[0] = cg.refdefViewAngles[0];
+                vPivotPoint[1] = cg.refdefViewAngles[1];
+                vPivotPoint[2] = 0.0;
+                AngleVectorsLeft(vPivotPoint, vForward, vLeft, NULL);
+                havePivotVectors = qtrue;
+            }
+
             fPhase = sin(cg.fCurrentViewBobPhase) * cg.fCurrentViewBobAmp * 0.03;
 
             if (fPhase > 16.0) {
@@ -440,34 +615,47 @@ void CG_OffsetFirstPersonView(refEntity_t *pREnt, qboolean bUseWorldPosition)
     vEnd[1]   = cg.predicted_player_state.origin[1];
     vEnd[2]   = origin[2];
 
-    CG_Trace(
-        &trace, vStart, vMins, vMaxs, vEnd, cg.snap->ps.clientNum, iMask, qfalse, qtrue, "FirstPerson Height Check"
+    CG_FirstPersonTraceCached(
+        &s_fpHeightTraceCache, vStart, vMins, vMaxs, vEnd, cg.snap->ps.clientNum, iMask, "FirstPerson Height Check",
+        vTraceEnd
     );
 
-    VectorCopy(trace.endpos, vStart);
+    VectorCopy(vTraceEnd, vStart);
     vEnd[0] = origin[0];
     vEnd[1] = origin[1];
-    vEnd[2] = trace.endpos[2];
-    CG_Trace(&trace, vStart, vMins, vMaxs, vEnd, cg.snap->ps.clientNum, iMask, 0, 1, "FirstPerson Lateral Check");
+    vEnd[2] = vTraceEnd[2];
+    CG_FirstPersonTraceCached(
+        &s_fpLateralTraceCache, vStart, vMins, vMaxs, vEnd, cg.snap->ps.clientNum, iMask, "FirstPerson Lateral Check",
+        vTraceEnd
+    );
 
-    VectorCopy(trace.endpos, origin);
+    VectorCopy(vTraceEnd, origin);
     VectorSubtract(origin, vOldOrigin, vDelta);
     VectorAdd(pREnt->origin, vDelta, pREnt->origin);
 
     if (!bUseWorldPosition) {
-        VectorCopy(cg.refdefViewAngles, vDelta);
-        vDelta[0] *= 0.5;
-        vDelta[2] *= 0.75;
-
-        AngleVectorsLeft(vDelta, mat[0], mat[1], mat[2]);
+        vec3_t vMove;
+        vec3_t vVmAngles;
 
         CG_CalcViewModelMovement(
-            cg.fCurrentViewBobPhase, cg.fCurrentViewBobAmp, vVelocity, vDelta
+            cg.fCurrentViewBobPhase, cg.fCurrentViewBobAmp, vVelocity, vMove
         );
 
-        VectorMA(pREnt->origin, vDelta[0], mat[0], pREnt->origin);
-        VectorMA(pREnt->origin, vDelta[1], mat[1], pREnt->origin);
-        VectorMA(pREnt->origin, vDelta[2], mat[2], pREnt->origin);
+        if (vMove[0] != 0.0f || vMove[1] != 0.0f || vMove[2] != 0.0f) {
+            vVmAngles[0] = cg.refdefViewAngles[0] * 0.5f;
+            vVmAngles[1] = cg.refdefViewAngles[1];
+            vVmAngles[2] = cg.refdefViewAngles[2] * 0.75f;
+
+            if (!s_vmAxisCacheValid || !VectorCompare(vVmAngles, s_vmAxisCacheAngles)) {
+                AngleVectorsLeft(vVmAngles, s_vmAxisCacheAxis[0], s_vmAxisCacheAxis[1], s_vmAxisCacheAxis[2]);
+                VectorCopy(vVmAngles, s_vmAxisCacheAngles);
+                s_vmAxisCacheValid = qtrue;
+            }
+
+            VectorMA(pREnt->origin, vMove[0], s_vmAxisCacheAxis[0], pREnt->origin);
+            VectorMA(pREnt->origin, vMove[1], s_vmAxisCacheAxis[1], pREnt->origin);
+            VectorMA(pREnt->origin, vMove[2], s_vmAxisCacheAxis[2], pREnt->origin);
+        }
     }
 
     VectorCopy(origin, cg.playerHeadPos);
@@ -485,45 +673,91 @@ Fixed fov at intermissions, otherwise account for fov variable and zooms.
 
 static int CG_CalcFov(void)
 {
-    float x;
-    float phase;
-    float v;
-    int   contents;
-    float fov_x, fov_y;
-    int   inwater;
-    float fov_ratio;
+    float     x;
+    float     phase;
+    float     v;
+    int       contents;
+    float     fov_x, fov_y;
+    int       inwater;
+    float     fov_ratio;
+    const int snapServerTime     = cg.snap->serverTime;
+    const int nextSnapServerTime = cg.nextSnap ? cg.nextSnap->serverTime : 0;
 
-    fov_ratio = (float)cg.refdef.width / (float)cg.refdef.height * (3.0 / 4.0);
-    if (fov_ratio == 1) {
-        fov_x = cg.camera_fov;
-    } else {
-        fov_x = RAD2DEG(atan(tan(DEG2RAD(cg.camera_fov / 2.0)) * fov_ratio)) * 2.0;
+    if (!s_fovCacheValid || s_fovCacheWidth != cg.refdef.width || s_fovCacheHeight != cg.refdef.height
+        || s_fovCacheCameraFov != cg.camera_fov) {
+        fov_ratio = (float)cg.refdef.width / (float)cg.refdef.height * (3.0 / 4.0);
+        if (fov_ratio == 1) {
+            fov_x = cg.camera_fov;
+        } else {
+            fov_x = RAD2DEG(atan(tan(DEG2RAD(cg.camera_fov / 2.0)) * fov_ratio)) * 2.0;
+        }
+
+        x     = cg.refdef.width / tan(fov_x / 360 * M_PI);
+        fov_y = atan2(cg.refdef.height, x);
+        fov_y = fov_y * 360 / M_PI;
+
+        s_fovCacheValid     = qtrue;
+        s_fovCacheWidth     = cg.refdef.width;
+        s_fovCacheHeight    = cg.refdef.height;
+        s_fovCacheCameraFov = cg.camera_fov;
+        s_fovCacheFovX      = fov_x;
+        s_fovCacheFovY      = fov_y;
+        s_fovCacheCosX      = cos(fov_x / 114.0f);
+        s_fovCacheSinX      = sin(fov_x / 114.0f);
+        s_fovCacheCosY      = cos(fov_y / 114.0f);
+        s_fovCacheSinY      = sin(fov_y / 114.0f);
+        s_fovCacheZoomSens  = fov_y / 75.0f;
     }
 
-    x = cg.refdef.width / tan(fov_x / 360 * M_PI);
-    fov_y = atan2(cg.refdef.height, x);
-    fov_y = fov_y * 360 / M_PI;
+    if (s_pointContentsCacheValid && s_pointContentsCacheGen == s_viewCacheGen
+        && s_pointContentsProcessedSnapNum == cgs.processedSnapshotNum && s_pointContentsSnap == cg.snap
+        && s_pointContentsSnapServerTime == snapServerTime && s_pointContentsNextSnap == cg.nextSnap
+        && s_pointContentsNextSnapServerTime == nextSnapServerTime
+        && s_pointContentsThisTeleport == cg.thisFrameTeleport
+        && s_pointContentsNextTeleport == cg.nextFrameTeleport
+        && VectorCompare(s_pointContentsOrg, cg.refdef.vieworg)) {
+        contents = s_pointContentsVal;
+    } else {
+        contents                          = CG_PointContents(cg.refdef.vieworg, -1);
+        s_pointContentsCacheValid         = qtrue;
+        s_pointContentsCacheGen           = s_viewCacheGen;
+        s_pointContentsProcessedSnapNum   = cgs.processedSnapshotNum;
+        s_pointContentsSnap               = cg.snap;
+        s_pointContentsSnapServerTime     = snapServerTime;
+        s_pointContentsNextSnap           = cg.nextSnap;
+        s_pointContentsNextSnapServerTime = nextSnapServerTime;
+        s_pointContentsThisTeleport       = cg.thisFrameTeleport;
+        s_pointContentsNextTeleport       = cg.nextFrameTeleport;
+        VectorCopy(cg.refdef.vieworg, s_pointContentsOrg);
+        s_pointContentsVal = contents;
+    }
 
     // warp if underwater
-    contents = CG_PointContents(cg.refdef.vieworg, -1);
     if (contents & (CONTENTS_WATER | CONTENTS_SLIME | CONTENTS_LAVA)) {
         phase = cg.time / 1000.0 * WAVE_FREQUENCY * M_PI * 2;
         v     = WAVE_AMPLITUDE * sin(phase);
-        fov_x += v;
-        fov_y -= v;
+        fov_x = s_fovCacheFovX + v;
+        fov_y = s_fovCacheFovY - v;
         inwater = qtrue;
+
+        cg.refdef.fov_x    = fov_x;
+        cg.refdef.fov_y    = fov_y;
+        cg.fRefFovXCos     = cos(fov_x / 114.0f);
+        cg.fRefFovXSin     = sin(fov_x / 114.0f);
+        cg.fRefFovYCos     = cos(fov_y / 114.0f);
+        cg.fRefFovYSin     = sin(fov_y / 114.0f);
+        cg.zoomSensitivity = cg.refdef.fov_y / 75.0;
     } else {
-        inwater = qfalse;
+        inwater            = qfalse;
+        cg.refdef.fov_x    = s_fovCacheFovX;
+        cg.refdef.fov_y    = s_fovCacheFovY;
+        cg.fRefFovXCos     = s_fovCacheCosX;
+        cg.fRefFovXSin     = s_fovCacheSinX;
+        cg.fRefFovYCos     = s_fovCacheCosY;
+        cg.fRefFovYSin     = s_fovCacheSinY;
+        cg.zoomSensitivity = s_fovCacheZoomSens;
     }
 
-    // set it
-    cg.refdef.fov_x    = fov_x;
-    cg.refdef.fov_y    = fov_y;
-    cg.fRefFovXCos     = cos(fov_x / 114.0f);
-    cg.fRefFovXSin     = sin(fov_x / 114.0f);
-    cg.fRefFovYCos     = cos(fov_y / 114.0f);
-    cg.fRefFovYSin     = sin(fov_y / 114.0f);
-    cg.zoomSensitivity = cg.refdef.fov_y / 75.0;
     return inwater;
 }
 
@@ -575,9 +809,8 @@ Sets cg.refdef view values
 static int CG_CalcViewValues(void)
 {
     playerState_t *ps;
-    float          SoundAngles[3];
 
-    memset(&cg.refdef, 0, sizeof(cg.refdef));
+    cg.refdef.rdflags = 0;
 
     // calculate size of 3D view
     CG_CalcVrect();
@@ -633,7 +866,7 @@ static int CG_CalcViewValues(void)
     // FIXME: fffx screen shake on win32 builds?
 
     // add error decay
-    if (cg_errorDecay->value > 0) {
+    if (cg.predictedErrorTime && cg_errorDecay->value > 0) {
         int   t;
         float f;
 
@@ -651,27 +884,14 @@ static int CG_CalcViewValues(void)
     // save off the position of the player's head
     VectorCopy(cg.refdef.vieworg, cg.playerHeadPos);
 
-    // Set the aural position of the player
-    VectorCopy(cg.playerHeadPos, cg.SoundOrg);
-
-    // Set the aural axis of the player
-    VectorCopy(cg.refdefViewAngles, SoundAngles);
-    // yaw is purposely inverted because of the miles sound system
-    // Commented out in OPM
-    //  Useless as SDL audio/AL is used
-    //SoundAngles[YAW] = -SoundAngles[YAW];
-    AnglesToAxis(SoundAngles, cg.SoundAxis);
-
     // decide on third person view
     cg.renderingThirdPerson = cg_3rd_person->integer;
 
-    if (cg.renderingThirdPerson) {
-        // back away from character
-        CG_OffsetThirdPersonView();
-    }
-
-    // if we are in a camera view, we take our audio cues directly from the camera
     if (ps->pm_flags & PMF_CAMERA_VIEW) {
+        if (cg.renderingThirdPerson) {
+            CG_OffsetThirdPersonView();
+        }
+
         // Set the aural position to that of the camera
         VectorCopy(cg.camera_origin, cg.refdef.vieworg);
 
@@ -683,10 +903,11 @@ static int CG_CalcViewValues(void)
             VectorSubtract(cg.refdefViewAngles, cg.predicted_player_state.damage_angles, cg.refdefViewAngles);
         }
 
+        CG_CachedAnglesToAxis(cg.refdefViewAngles, cg.SoundAxis);
+
         if (ps->camera_posofs[0] || ps->camera_posofs[1] || ps->camera_posofs[2]) {
-            vec3_t vAxis[3], vOrg;
-            AnglesToAxis(cg.refdefViewAngles, vAxis);
-            MatrixTransformVector(ps->camera_posofs, vAxis, vOrg);
+            vec3_t vOrg;
+            MatrixTransformVector(ps->camera_posofs, cg.SoundAxis, vOrg);
             VectorAdd(cg.refdef.vieworg, vOrg, cg.refdef.vieworg);
         }
 
@@ -696,11 +917,22 @@ static int CG_CalcViewValues(void)
         // Added in 2.0
         //  Also copy location data for sound
         VectorCopy(cg.refdef.vieworg, cg.SoundOrg);
-        AnglesToAxis(cg.refdefViewAngles, cg.SoundAxis);
-    }
+        AxisCopy(cg.SoundAxis, cg.refdef.viewaxis);
+    } else {
+        // Set the aural position of the player
+        VectorCopy(cg.playerHeadPos, cg.SoundOrg);
 
-    // position eye reletive to origin
-    AnglesToAxis(cg.refdefViewAngles, cg.refdef.viewaxis);
+        // Set the aural axis of the player
+        CG_CachedAnglesToAxis(cg.refdefViewAngles, cg.SoundAxis);
+
+        if (cg.renderingThirdPerson) {
+            // back away from character
+            CG_OffsetThirdPersonView();
+            CG_CachedAnglesToAxis(cg.refdefViewAngles, cg.refdef.viewaxis);
+        } else {
+            AxisCopy(cg.SoundAxis, cg.refdef.viewaxis);
+        }
+    }
 
     if (cg.hyperspace) {
         cg.refdef.rdflags |= RDF_NOWORLDMODEL | RDF_HYPERSPACE;
@@ -885,11 +1117,19 @@ void CG_DrawActiveFrame(int serverTime, int frameTime, stereoFrame_t stereoView,
             CG_ScoresDown_f();
         } else if (cg.bIntermissionDisplay) {
             if (cg.nextSnap) {
-                if (cg_protocol >= PROTOCOL_MOHTA_MIN) {
-                    cvar_t* pMission = cgi.Cvar_Get("g_mission", "", CVAR_ARCHIVE);
+                static cvar_t *s_g_success = NULL;
+                if (!s_g_success || !s_g_success->name) {
+                    s_g_success = cgi.Cvar_Get("g_success", "", 0);
+                }
 
-                    if (cgi.Cvar_Get("g_success", "", 0)->integer) {
-                        switch (pMission->integer)
+                if (cg_protocol >= PROTOCOL_MOHTA_MIN) {
+                    static cvar_t *s_g_mission = NULL;
+                    if (!s_g_mission || !s_g_mission->name) {
+                        s_g_mission = cgi.Cvar_Get("g_mission", "", CVAR_ARCHIVE);
+                    }
+
+                    if (s_g_success->integer) {
+                        switch (s_g_mission->integer)
                         {
                         default:
                         case 0:
@@ -905,7 +1145,7 @@ void CG_DrawActiveFrame(int serverTime, int frameTime, stereoFrame_t stereoView,
                             break;
                         }
                     } else {
-                        switch (pMission->integer)
+                        switch (s_g_mission->integer)
                         {
                         default:
                         case 0:
@@ -920,7 +1160,7 @@ void CG_DrawActiveFrame(int serverTime, int frameTime, stereoFrame_t stereoView,
                         }
                     }
                 } else {
-                    if (cgi.Cvar_Get("g_success", "", 0)->integer) {
+                    if (s_g_success->integer) {
                         cgi.UI_ShowMenu("StatsScreen_Success", qfalse);
                     } else {
                         cgi.UI_ShowMenu("StatsScreen_Failed", qfalse);
@@ -936,11 +1176,19 @@ void CG_DrawActiveFrame(int serverTime, int frameTime, stereoFrame_t stereoView,
         if (cgs.gametype != GT_SINGLE_PLAYER) {
             CG_ScoresUp_f();
         } else {
-            if (cg_protocol >= PROTOCOL_MOHTA_MIN) {
-                cvar_t* pMission = cgi.Cvar_Get("g_mission", "", CVAR_ARCHIVE);
+            static cvar_t *s_g_success_hide = NULL;
+            if (!s_g_success_hide || !s_g_success_hide->name) {
+                s_g_success_hide = cgi.Cvar_Get("g_success", "", 0);
+            }
 
-                if (cgi.Cvar_Get("g_success", "", 0)->integer) {
-                    switch (pMission->integer)
+            if (cg_protocol >= PROTOCOL_MOHTA_MIN) {
+                static cvar_t *s_g_mission_hide = NULL;
+                if (!s_g_mission_hide || !s_g_mission_hide->name) {
+                    s_g_mission_hide = cgi.Cvar_Get("g_mission", "", CVAR_ARCHIVE);
+                }
+
+                if (s_g_success_hide->integer) {
+                    switch (s_g_mission_hide->integer)
                     {
                     default:
                     case 0:
@@ -954,7 +1202,7 @@ void CG_DrawActiveFrame(int serverTime, int frameTime, stereoFrame_t stereoView,
                         break;
                     }
                 } else {
-                    switch (pMission->integer)
+                    switch (s_g_mission_hide->integer)
                     {
                     default:
                     case 0:
@@ -969,7 +1217,7 @@ void CG_DrawActiveFrame(int serverTime, int frameTime, stereoFrame_t stereoView,
                     }
                 }
             } else {
-                if (cgi.Cvar_Get("g_success", "", 0)->integer) {
+                if (s_g_success_hide->integer) {
                     cgi.UI_HideMenu("StatsScreen_Success", qtrue);
                 } else {
                     cgi.UI_HideMenu("StatsScreen_Failed", qtrue);
@@ -993,7 +1241,26 @@ void CG_DrawActiveFrame(int serverTime, int frameTime, stereoFrame_t stereoView,
 
     // build the render lists
     if (!cg.hyperspace) {
+        const int snapSrvTime     = cg.snap->serverTime;
+        const int nextSnapSrvTime = cg.nextSnap ? cg.nextSnap->serverTime : 0;
+
         CG_AddPacketEntities(); // after calcViewValues, so predicted player state is correct
+
+        if (!s_entitiesEvalValid || s_lastEntitiesProcessedSnapNum != cgs.processedSnapshotNum
+            || s_lastEntitiesSnap != cg.snap || s_lastEntitiesSnapServerTime != snapSrvTime
+            || s_lastEntitiesNextSnap != cg.nextSnap || s_lastEntitiesNextSnapServerTime != nextSnapSrvTime
+            || s_lastEntitiesTime != cg.time || s_lastEntitiesInterp != cg.frameInterpolation) {
+            s_entitiesEvalValid              = qtrue;
+            s_lastEntitiesProcessedSnapNum   = cgs.processedSnapshotNum;
+            s_lastEntitiesSnap               = cg.snap;
+            s_lastEntitiesSnapServerTime     = snapSrvTime;
+            s_lastEntitiesNextSnap           = cg.nextSnap;
+            s_lastEntitiesNextSnapServerTime = nextSnapSrvTime;
+            s_lastEntitiesTime               = cg.time;
+            s_lastEntitiesInterp             = cg.frameInterpolation;
+            s_entitiesEvalGen++;
+        }
+
         CG_AddMarks();
     }
 

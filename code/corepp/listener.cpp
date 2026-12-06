@@ -58,9 +58,6 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include <algorithm>
 #include <climits>
 #include <cmath>
-#ifdef USE_RUST_CORE
-#include "mohaa_rust_sim.h"
-#endif
 
 DataNode                          *Event::DataNodeList = NULL;
 con_map<Event *, EventDef>         Event::eventDefList;
@@ -76,6 +73,144 @@ con_map<const_str, unsigned int> Event::setterCommandList;
 #endif
 
 EventQueueNode Event::EventQueue;
+MEM_BlockAlloc<EventQueueNode> EventQueueNode_allocator;
+
+static bool s_listenerEventListsDirty = false;
+
+#ifndef _DEBUG_MEM
+void *EventQueueNode::operator new(size_t size)
+{
+    return EventQueueNode_allocator.Alloc();
+}
+
+void EventQueueNode::operator delete(void *ptr)
+{
+    EventQueueNode_allocator.Free(ptr);
+}
+#endif
+
+static void UnlinkFromListener(EventQueueNode *node)
+{
+    Listener *owner = node->listenerOwner;
+    if (!owner) {
+        return;
+    }
+
+    if (node->listenerPrev) {
+        node->listenerPrev->listenerNext = node->listenerNext;
+    } else if (owner->m_pendingEventsHead == node) {
+        owner->m_pendingEventsHead = node->listenerNext;
+    }
+
+    if (node->listenerNext) {
+        node->listenerNext->listenerPrev = node->listenerPrev;
+    } else if (owner->m_pendingEventsTail == node) {
+        owner->m_pendingEventsTail = node->listenerPrev;
+    }
+
+    node->listenerPrev  = NULL;
+    node->listenerNext  = NULL;
+    node->listenerOwner = NULL;
+}
+
+static void LinkToListenerTail(Listener *owner, EventQueueNode *node)
+{
+    node->listenerOwner = owner;
+    node->listenerPrev  = owner->m_pendingEventsTail;
+    node->listenerNext  = NULL;
+
+    if (owner->m_pendingEventsTail) {
+        owner->m_pendingEventsTail->listenerNext = node;
+    } else {
+        owner->m_pendingEventsHead = node;
+    }
+    owner->m_pendingEventsTail = node;
+}
+
+static void LinkToListenerBeforeEqual(Listener *owner, EventQueueNode *node)
+{
+    if (!owner->m_pendingEventsTail || node->inttime > owner->m_pendingEventsTail->inttime) {
+        LinkToListenerTail(owner, node);
+        return;
+    }
+
+    EventQueueNode *cur = owner->m_pendingEventsHead;
+    while (cur && node->inttime > cur->inttime) {
+        cur = cur->listenerNext;
+    }
+
+    if (!cur) {
+        LinkToListenerTail(owner, node);
+        return;
+    }
+
+    node->listenerOwner = owner;
+    node->listenerNext  = cur;
+    node->listenerPrev  = cur->listenerPrev;
+    if (cur->listenerPrev) {
+        cur->listenerPrev->listenerNext = node;
+    } else {
+        owner->m_pendingEventsHead = node;
+    }
+    cur->listenerPrev = node;
+}
+
+static void LinkToListenerAfterEqual(Listener *owner, EventQueueNode *node)
+{
+    if (!owner->m_pendingEventsTail || node->inttime >= owner->m_pendingEventsTail->inttime) {
+        LinkToListenerTail(owner, node);
+        return;
+    }
+
+    EventQueueNode *prev = owner->m_pendingEventsTail;
+    while (prev && prev->inttime > node->inttime) {
+        prev = prev->listenerPrev;
+    }
+
+    node->listenerOwner = owner;
+    node->listenerPrev  = prev;
+    if (prev) {
+        node->listenerNext = prev->listenerNext;
+        if (prev->listenerNext) {
+            prev->listenerNext->listenerPrev = node;
+        } else {
+            owner->m_pendingEventsTail = node;
+        }
+        prev->listenerNext = node;
+    } else {
+        node->listenerNext = owner->m_pendingEventsHead;
+        if (owner->m_pendingEventsHead) {
+            owner->m_pendingEventsHead->listenerPrev = node;
+        } else {
+            owner->m_pendingEventsTail = node;
+        }
+        owner->m_pendingEventsHead = node;
+    }
+}
+
+void L_RebuildListenerEventLists(void)
+{
+    s_listenerEventListsDirty = false;
+    for (EventQueueNode *node = Event::EventQueue.next; node != &Event::EventQueue; node = node->next) {
+        if (!node->listenerOwner) {
+            Listener *obj = node->GetSourceObject();
+            if (obj) {
+                LinkToListenerTail(obj, node);
+            }
+        }
+    }
+}
+
+static inline void EnsureListenerEventLists(void)
+{
+    if (s_listenerEventListsDirty
+#if defined(GAME_DLL)
+        && !LoadingSavegame
+#endif
+    ) {
+        L_RebuildListenerEventLists();
+    }
+}
 
 int DisableListenerNotify = 0;
 
@@ -467,8 +602,9 @@ void Event::Archive(Archiver& arc)
     arc.ArchiveUnsignedShort(&dataSize);
 
     if (arc.Loading()) {
-        data = new ScriptVariable[dataSize + 1];
+        data        = new ScriptVariable[dataSize + 1];
         maxDataSize = dataSize;
+        ownsData    = true;
     }
 
     for (int i = dataSize; i > 0; i--) {
@@ -560,6 +696,7 @@ void L_UnarchiveEvents(Archiver& arc)
             break;
         }
         InsertByDeadline(node);
+        s_listenerEventListsDirty = true;
     }
 }
 #endif
@@ -571,6 +708,7 @@ void L_ClearEventList()
     while (node != &Event::EventQueue) {
         tmp = node->next;
 
+        UnlinkFromListener(node);
         delete node->event;
         delete node;
 
@@ -578,8 +716,10 @@ void L_ClearEventList()
     }
 
     LL_Reset(&Event::EventQueue, next, prev);
+    s_listenerEventListsDirty = false;
 
     Event_allocator.FreeAll();
+    EventQueueNode_allocator.FreeAll();
 
 #if defined(GAME_DLL)
     AnimationEvent_allocator.FreeAll();
@@ -613,6 +753,8 @@ void L_ProcessPendingEvents()
 {
     EventQueueNode *node;
 
+    EnsureListenerEventLists();
+
     Listener::ProcessingEvents = true;
 
     int t = EVENT_msec;
@@ -631,7 +773,8 @@ void L_ProcessPendingEvents()
             break;
         }
 
-        // the event is removed from its list
+        // the event is removed from its lists
+        UnlinkFromListener(node);
         LL_Remove(node, next, prev);
         //gi.DPrintf2("Event: %s\n", node->event->getName().c_str());
 
@@ -2216,6 +2359,7 @@ Event::Event()
     data        = NULL;
     dataSize    = 0;
     maxDataSize = 0;
+    ownsData    = false;
 
 #ifdef _DEBUG
     name = NULL;
@@ -2253,6 +2397,7 @@ Event::Event(
     fromScript  = false;
     dataSize    = 0;
     maxDataSize = 0;
+    ownsData    = false;
     data        = NULL;
     eventnum    = 0;
 
@@ -2274,14 +2419,16 @@ Event::Event(const Event& ev)
     maxDataSize = ev.maxDataSize;
 
     if (dataSize) {
-        data = new ScriptVariable[maxDataSize];
+        data     = new ScriptVariable[maxDataSize];
+        ownsData = true;
 
         for (int i = 0; i < dataSize; i++) {
             data[i] = ev.data[i];
         }
     } else {
-        data = NULL;
+        data        = NULL;
         maxDataSize = 0;
+        ownsData    = false;
     }
 
 #ifdef _DEBUG
@@ -2297,7 +2444,8 @@ Event::Event(const Event& ev, int numArgs)
     maxDataSize = ev.maxDataSize;
 
     if (dataSize) {
-        data = new ScriptVariable[maxDataSize];
+        data     = new ScriptVariable[maxDataSize];
+        ownsData = true;
 
         for (int i = 0; i < dataSize; i++) {
             data[i] = ev.data[i];
@@ -2306,6 +2454,7 @@ Event::Event(const Event& ev, int numArgs)
         data        = new ScriptVariable[numArgs];
         dataSize    = 0;
         maxDataSize = numArgs;
+        ownsData    = true;
     }
 
 #ifdef _DEBUG
@@ -2314,11 +2463,9 @@ Event::Event(const Event& ev, int numArgs)
 }
 
 #ifdef USE_RUST_CORE
-static bool UsesInlineArgs(const Event& ev)
+static inline bool UsesInlineArgs(const Event& ev)
 {
-    if (!ev.fromScript || !ev.data) return false;
-    auto *command = dynamic_cast<const MohaaScriptInlineArgs *>(&ev);
-    return command && command->inlineStorage == ev.data;
+    return ev.fromScript && ev.data && !ev.ownsData && ev.maxDataSize <= 4;
 }
 
 static ScriptVariable *TakeEventArgs(Event& ev)
@@ -2343,6 +2490,7 @@ Event::Event(Event&& ev)
 #else
     data        = ev.data;
 #endif
+    ownsData    = (data != NULL);
 
 #ifdef _DEBUG
     name = ev.name;
@@ -2351,6 +2499,7 @@ Event::Event(Event&& ev)
     ev.data        = NULL;
     ev.dataSize    = 0;
     ev.maxDataSize = 0;
+    ev.ownsData    = false;
     ev.eventnum    = 0;
 
 #ifdef _DEBUG
@@ -2372,6 +2521,7 @@ Event::Event(int index)
     data        = NULL;
     dataSize    = 0;
     maxDataSize = 0;
+    ownsData    = false;
 
 #ifdef _DEBUG
     name = GetEventName(index);
@@ -2392,6 +2542,7 @@ Event::Event(int index, int numArgs)
     data        = new ScriptVariable[numArgs];
     dataSize    = 0;
     maxDataSize = numArgs;
+    ownsData    = true;
 
 #ifdef _DEBUG
     name = GetEventName(index);
@@ -2415,6 +2566,7 @@ Event::Event(const char *command)
     fromScript  = qfalse;
     maxDataSize = 0;
     dataSize    = 0;
+    ownsData    = false;
     data        = NULL;
 
 #ifdef _DEBUG
@@ -2442,8 +2594,10 @@ Event::Event(const char *command, int numArgs)
     if (numArgs) {
         data     = new ScriptVariable[numArgs];
         dataSize = 0;
+        ownsData = true;
     } else {
         dataSize = 0;
+        ownsData = false;
         data     = NULL;
     }
 
@@ -2471,14 +2625,16 @@ Event& Event::operator=(const Event& ev)
     maxDataSize = ev.maxDataSize;
 
     if (dataSize) {
-        data = new ScriptVariable[maxDataSize];
+        data     = new ScriptVariable[maxDataSize];
+        ownsData = true;
 
         for (int i = 0; i < dataSize; i++) {
             data[i] = ev.data[i];
         }
     } else {
-        data = NULL;
+        data        = NULL;
         maxDataSize = 0;
+        ownsData    = false;
     }
 
 #ifdef _DEBUG
@@ -2501,6 +2657,7 @@ Event& Event::operator=(Event&& ev)
 #else
     data        = ev.data;
 #endif
+    ownsData    = (data != NULL);
 
 #ifdef _DEBUG
     name = ev.name;
@@ -2509,6 +2666,7 @@ Event& Event::operator=(Event&& ev)
     ev.data        = NULL;
     ev.dataSize    = 0;
     ev.maxDataSize = 0;
+    ev.ownsData    = false;
     ev.eventnum    = 0;
 
 #ifdef _DEBUG
@@ -2709,6 +2867,7 @@ void Event::Clear(void)
         data        = NULL;
         dataSize    = 0;
         maxDataSize = 0;
+        ownsData    = false;
     }
 }
 
@@ -2874,6 +3033,7 @@ ScriptVariable& Event::GetValue(void)
             data        = new ScriptVariable[1];
             dataSize    = 1;
             maxDataSize = 1;
+            ownsData    = true;
         }
 #ifdef USE_RUST_CORE
         if (!dataSize && UsesInlineArgs(*this)) dataSize = 1;
@@ -2885,7 +3045,8 @@ ScriptVariable& Event::GetValue(void)
         tmp = data;
 
         maxDataSize += 3;
-        data = new ScriptVariable[maxDataSize];
+        data     = new ScriptVariable[maxDataSize];
+        ownsData = true;
 
         if (tmp != NULL) {
             for (i = 0; i < dataSize; i++) {
@@ -3092,6 +3253,9 @@ Listener::Listener()
     vars = NULL;
 
 #endif
+
+    m_pendingEventsHead = NULL;
+    m_pendingEventsTail = NULL;
 }
 
 /*
@@ -3202,12 +3366,14 @@ void Listener::CancelEventsOfType(Event *ev)
     EventQueueNode *next;
     int             eventnum;
 
-    node = Event::EventQueue.next;
+    EnsureListenerEventLists();
 
+    node     = m_pendingEventsHead;
     eventnum = ev->eventnum;
-    while (node != &Event::EventQueue) {
-        next = node->next;
-        if ((node->GetSourceObject() == this) && (node->event->eventnum == eventnum)) {
+    while (node != NULL) {
+        next = node->listenerNext;
+        if (node->event->eventnum == eventnum) {
+            UnlinkFromListener(node);
             LL_Remove(node, next, prev);
             delete node->event;
             delete node;
@@ -3236,11 +3402,13 @@ void Listener::CancelFlaggedEvents(int flags)
     EventQueueNode *node;
     EventQueueNode *next;
 
-    node = Event::EventQueue.next;
+    EnsureListenerEventLists();
 
-    while (node != &Event::EventQueue) {
-        next = node->next;
-        if ((node->GetSourceObject() == this) && (node->flags & flags)) {
+    node = m_pendingEventsHead;
+    while (node != NULL) {
+        next = node->listenerNext;
+        if (node->flags & flags) {
+            UnlinkFromListener(node);
             LL_Remove(node, next, prev);
             // Added in OPM
             //  Original doesn't delete the posted Event
@@ -3263,15 +3431,15 @@ void Listener::CancelPendingEvents(void)
     EventQueueNode *node;
     EventQueueNode *next;
 
-    node = Event::EventQueue.next;
+    EnsureListenerEventLists();
 
-    while (node != &Event::EventQueue) {
-        next = node->next;
-        if (node->GetSourceObject() == this) {
-            LL_Remove(node, next, prev);
-            delete node->event;
-            delete node;
-        }
+    node = m_pendingEventsHead;
+    while (node != NULL) {
+        next = node->listenerNext;
+        UnlinkFromListener(node);
+        LL_Remove(node, next, prev);
+        delete node->event;
+        delete node;
         node = next;
     }
 }
@@ -3286,16 +3454,17 @@ qboolean Listener::EventPending(Event& ev)
     EventQueueNode *event;
     int             eventnum;
 
-    event = Event::EventQueue.next;
+    EnsureListenerEventLists();
 
+    event    = m_pendingEventsHead;
     eventnum = ev.eventnum;
 
-    while (event != &Event::EventQueue) {
-        if ((event->GetSourceObject() == this) && (event->event->eventnum == ev.eventnum)) {
+    while (event != NULL) {
+        if (event->event->eventnum == eventnum) {
             return true;
         }
 
-        event = event->next;
+        event = event->listenerNext;
     }
 
     return false;
@@ -3318,6 +3487,8 @@ EventQueueNode *Listener::PostEventInternal(Event *ev, float delay, int flags)
     }
 #endif
 
+    EnsureListenerEventLists();
+
     if (!classinfo()->responseLookup[ev->eventnum]) {
         if (!ev->eventnum) {
 #ifdef _DEBUG
@@ -3336,13 +3507,9 @@ EventQueueNode *Listener::PostEventInternal(Event *ev, float delay, int flags)
     i       = Event::EventQueue.next;
     inttime = EVENT_msec + (delay * 1000.0f + 0.5f);
 
-#ifdef USE_RUST_CORE
-    if (i != &Event::EventQueue && MOHAA_SIM_AVAILABLE()
-        && mohaa_sim_listener_after_tail(inttime, Event::EventQueue.prev->inttime)) {
+    if (i != &Event::EventQueue && inttime > Event::EventQueue.prev->inttime) {
         i = &Event::EventQueue;
-    } else
-#endif
-    {
+    } else {
         while (i != &Event::EventQueue && inttime > i->inttime) i = i->next;
     }
 
@@ -3356,6 +3523,7 @@ EventQueueNode *Listener::PostEventInternal(Event *ev, float delay, int flags)
 #endif
 
     LL_Add(i, node, next, prev);
+    LinkToListenerBeforeEqual(this, node);
 
     return node;
 }
@@ -3398,19 +3566,18 @@ PostponeAllEvents
 */
 qboolean Listener::PostponeAllEvents(float time)
 {
-    EventQueueNode postponed;
-    const double delay = std::round(static_cast<double>(time) * 1000.0);
-    for (EventQueueNode *event = Event::EventQueue.next, *next; event != &Event::EventQueue; event = next) {
-        next = event->next;
-        if (event->GetSourceObject() == this) {
-            LL_Remove(event, next, prev);
-            event->inttime = PostponedDeadline(event->inttime, delay);
-            LL_Add(&postponed, event, next, prev);
-        }
+    EnsureListenerEventLists();
+
+    if (!m_pendingEventsHead) {
+        return false;
     }
 
-    if (postponed.next == &postponed) {
-        return false;
+    EventQueueNode postponed;
+    const double   delay = std::round(static_cast<double>(time) * 1000.0);
+    for (EventQueueNode *event = m_pendingEventsHead; event != NULL; event = event->listenerNext) {
+        LL_Remove(event, next, prev);
+        event->inttime = PostponedDeadline(event->inttime, delay);
+        LL_Add(&postponed, event, next, prev);
     }
 
     // Both lists remain sorted because every postponed deadline moved equally.
@@ -3436,18 +3603,22 @@ qboolean Listener::PostponeEvent(Event& ev, float time)
     EventQueueNode *event;
     int             eventnum;
 
+    EnsureListenerEventLists();
+
     eventnum = ev.eventnum;
 
-    event = Event::EventQueue.next;
-    while (event != &Event::EventQueue) {
-        if ((event->GetSourceObject() == this) && (event->event->eventnum == eventnum)) {
+    event = m_pendingEventsHead;
+    while (event != NULL) {
+        if (event->event->eventnum == eventnum) {
+            UnlinkFromListener(event);
             LL_Remove(event, next, prev);
             event->inttime = PostponedDeadline(event->inttime, std::round(static_cast<double>(time) * 1000.0));
             InsertByDeadline(event);
+            LinkToListenerAfterEqual(this, event);
 
             return true;
         }
-        event = event->next;
+        event = event->listenerNext;
     }
 
     return false;
@@ -3627,44 +3798,37 @@ qboolean Listener::ProcessPendingEvents(void)
 {
     EventQueueNode *event;
     qboolean        processedEvents;
-    float           t;
+    int             t;
+
+    EnsureListenerEventLists();
 
     processedEvents = false;
+    t               = EVENT_msec;
 
-    t = EVENT_msec;
+    if (!m_pendingEventsHead || m_pendingEventsHead->inttime > t) {
+        Listener::ProcessingEvents = false;
+        return false;
+    }
 
+    SafePtr<Listener> self(this);
     Listener::ProcessingEvents = true;
 
-    event = Event::EventQueue.next;
-    while (event != &Event::EventQueue) {
-        Listener *obj;
-
-        assert(event);
-
-        obj = event->GetSourceObject();
-
+    while (self && (event = m_pendingEventsHead) != NULL) {
         if (event->inttime > t) {
             break;
         }
 
-        if (obj != this) {
-            // traverse normally
-            event = event->next;
-        } else {
-            // the event is removed from its list and temporarily added to the active list
-            LL_Remove(event, next, prev);
+        // the event is removed from both lists
+        UnlinkFromListener(event);
+        LL_Remove(event, next, prev);
 
-            // ProcessEvent will dispose of this event when it is done
-            obj->ProcessEvent(event->event);
+        // ProcessEvent will dispose of this event when it is done
+        ProcessEvent(event->event);
 
-            // free up the node
-            delete event;
+        // free up the node
+        delete event;
 
-            // start over, since can't guarantee that we didn't process any previous or following events
-            event = Event::EventQueue.next;
-
-            processedEvents = true;
-        }
+        processedEvents = true;
     }
 
     Listener::ProcessingEvents = false;

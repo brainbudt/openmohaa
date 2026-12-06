@@ -338,6 +338,11 @@ void R_AddStaticModelSurfaces(void)
     vec3_t                  tiki_localorigin;
     vec3_t                  tiki_worldorigin;
 
+    const int               nocull           = r_nocull->integer;
+    const int               showcull         = r_showcull->integer;
+    const int               showstaticlod    = r_showstaticlod->integer;
+    const int               showstaticbboxes = r_showstaticbboxes->integer;
+
     if (!tr.world->numStaticModels) {
         return;
     }
@@ -354,31 +359,33 @@ void R_AddStaticModelSurfaces(void)
 #endif
         SM = &tr.world->staticModels[i];
 
-        //if( SM->visCount != tr.visCounts[ tr.visIndex ] ) {
-        //	continue;
-        //}
-
         tiki = SM->tiki;
 
         if (!tiki) {
             continue;
         }
 
-        tr.currentEntityNum = i;
-        tr.shiftedEntityNum = i << QSORT_ENTITYNUM_SHIFT;
-
-        R_RotateForStaticModel(SM, &tr.viewParms, &tr.ori);
-
-        ofsStaticData = 0;
-
-        // get the world position
+        // Compute world origin directly without building a 4x4 modelMatrix (unused in frontend)
         tiki_scale = tiki->load_scale * SM->scale;
-        VectorScale(tiki->load_origin, tiki_scale, tiki_localorigin);
-        R_LocalPointToWorld(tiki_localorigin, tiki_worldorigin);
+        if (tiki->load_origin[0] == 0.0f && tiki->load_origin[1] == 0.0f && tiki->load_origin[2] == 0.0f) {
+            VectorClear(tiki_localorigin);
+            VectorCopy(SM->origin, tiki_worldorigin);
+        } else {
+            VectorScale(tiki->load_origin, tiki_scale, tiki_localorigin);
+            tiki_worldorigin[0] = tiki_localorigin[0] * SM->axis[0][0]
+                + tiki_localorigin[1] * SM->axis[1][0]
+                + tiki_localorigin[2] * SM->axis[2][0] + SM->origin[0];
+            tiki_worldorigin[1] = tiki_localorigin[0] * SM->axis[0][1]
+                + tiki_localorigin[1] * SM->axis[1][1]
+                + tiki_localorigin[2] * SM->axis[2][1] + SM->origin[1];
+            tiki_worldorigin[2] = tiki_localorigin[0] * SM->axis[0][2]
+                + tiki_localorigin[1] * SM->axis[1][2]
+                + tiki_localorigin[2] * SM->axis[2][2] + SM->origin[2];
+        }
 
         iRadiusCull = R_CullPointAndRadius(tiki_worldorigin, SM->cull_radius);
 
-        if (r_showcull->integer & 8) {
+        if (showcull & 8) {
             switch (iRadiusCull) {
             case CULL_IN:
                 R_DebugCircle(tiki_worldorigin, SM->cull_radius * 1.2, 0.0, 1.0, 0.0, 0.5, 0);
@@ -389,8 +396,25 @@ void R_AddStaticModelSurfaces(void)
             }
         }
 
-        if (iRadiusCull != CULL_OUT
-            && (iRadiusCull != CULL_CLIP || R_CullStaticModel(SM->tiki, tiki_scale, tiki_localorigin) != CULL_OUT)) {
+        if (iRadiusCull == CULL_OUT) {
+            continue;
+        }
+
+        if (iRadiusCull == CULL_CLIP) {
+            VectorCopy(SM->origin, tr.ori.origin);
+            VectorCopy(SM->axis[0], tr.ori.axis[0]);
+            VectorCopy(SM->axis[1], tr.ori.axis[1]);
+            VectorCopy(SM->axis[2], tr.ori.axis[2]);
+            if (R_CullStaticModel(tiki, tiki_scale, tiki_localorigin) == CULL_OUT) {
+                continue;
+            }
+        }
+
+        tr.currentEntityNum = i;
+        tr.shiftedEntityNum = i << QSORT_ENTITYNUM_SHIFT;
+        ofsStaticData = 0;
+
+        {
             dtikisurface_t *dsurf;
 
             if (tr.viewParms.isPortal) {
@@ -423,7 +447,7 @@ void R_AddStaticModelSurfaces(void)
                      j++, ofsStaticData += surface->numVerts, surface = surface->pNext, dsurf++) {
                     shader = tr.shaders[dsurf->hShader[0]];
 
-                    if (shader->numUnfoggedPasses == 1 && !r_nocull->integer) {
+                    if (shader->numUnfoggedPasses == 1 && !nocull) {
                         switch (shader->unfoggedStages[0]->alphaGen) {
                         case AGEN_DIST_FADE:
                             if (R_DistanceCullPointAndRadius(
@@ -447,7 +471,6 @@ void R_AddStaticModelSurfaces(void)
                             }
                             break;
                         case AGEN_ONE_MINUS_TIKI_DIST_FADE:
-                            fDist = (shader->fDistNear + shader->fDistRange);
                             VectorSubtract(tiki_worldorigin, tr.viewParms.ori.origin, vDelta);
                             if (VectorLengthSquared(vDelta) <= Square(shader->fDistNear)) {
                                 continue;
@@ -474,7 +497,7 @@ void R_AddStaticModelSurfaces(void)
                     SM->bRendered = qtrue;
                     R_AddDrawSurf((surfaceType_t *)s_surface, shader, 0);
 
-                    if (r_showstaticlod->integer) {
+                    if (showstaticlod) {
                         vec3_t org;
                         int    render_count, total_tris;
 
@@ -487,7 +510,7 @@ void R_AddStaticModelSurfaces(void)
                         R_DrawDebugNumber(org, render_count, r_showstaticlod->value * 2, 1.0, 1.0, 0.0, 0);
                     }
 
-                    if (r_showstaticbboxes->integer) {
+                    if (showstaticbboxes) {
                         vec3_t vMins, vMaxs;
 
                         for (k = 0; k < 3; k++) {
@@ -524,9 +547,10 @@ void RB_Static_BuildDLights()
     for (i = 0; i < backEnd.refdef.num_dlights && backEnd.currentStaticModel->numdlights != 32; i++) {
         vec3_t lightorigin, delta;
 
+        const float maxDist = backEnd.refdef.dlights[i].radius * 2.0f;
         VectorCopy(backEnd.refdef.dlights[i].origin, lightorigin);
         VectorSubtract(lightorigin, backEnd.currentStaticModel->origin, delta);
-        if (backEnd.refdef.dlights[i].radius * 2.0 >= VectorLength(delta)) {
+        if (VectorLengthSquared(delta) <= maxDist * maxDist) {
             MatrixTransformVectorRight(
                 backEnd.currentStaticModel->axis,
                 delta,

@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::mem::MaybeUninit;
 
@@ -5,6 +6,10 @@ use crc32fast::Hasher;
 use flate2::{Decompress, FlushDecompress, Status};
 
 use crate::{StorageMethod, invalid};
+
+thread_local! {
+    static INFLATE_SCRATCH: RefCell<Option<Decompress>> = const { RefCell::new(None) };
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct EntrySpec {
@@ -167,11 +172,19 @@ pub(crate) fn read_into(
             output.write_copy_of_slice(data);
         }
         StorageMethod::Deflate => {
-            let mut decoder = Decompress::new(false);
-            let status = decoder
-                .decompress_uninit(data, output, FlushDecompress::Finish)
-                .map_err(|_| invalid("invalid PK3 deflate stream"))?;
-            verify_end(spec, data, &decoder, status)?;
+            INFLATE_SCRATCH.with_borrow_mut(|slot| -> io::Result<()> {
+                let decoder = match slot {
+                    Some(decoder) => {
+                        decoder.reset(false);
+                        decoder
+                    }
+                    None => slot.insert(Decompress::new(false)),
+                };
+                let status = decoder
+                    .decompress_uninit(data, output, FlushDecompress::Finish)
+                    .map_err(|_| invalid("invalid PK3 deflate stream"))?;
+                verify_end(spec, data, decoder, status)
+            })?;
         }
     }
     // Stored copied the entire entry, or verify_end checked total_out == output.len().

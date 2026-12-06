@@ -29,6 +29,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 static char last_mapname[ MAX_QPATH ];
 static int g_iSvsTimeFixupCount;
 static int *g_piSvsTimeFixups[ 2048 ];
+static int sv_activeNonPVSSounds = 0;
+static qboolean sv_pendingNonPVSSounds = qfalse;
 
 /*
 ===============
@@ -1309,6 +1311,8 @@ void SV_Shutdown( const char *finalmsg ) {
 		Z_Free(svs.clients);
 	}
 	Com_Memset( &svs, 0, sizeof( svs ) );
+	sv_activeNonPVSSounds = 0;
+	sv_pendingNonPVSSounds = qfalse;
 
 	Cvar_Set( "sv_running", "0" );
 	Cvar_Set("ui_singlePlayerActive", "0");
@@ -1339,6 +1343,8 @@ int SV_PVSSoundIndex( const char *name, qboolean streamed )
 		return 0;
 	}
 
+	sv_pendingNonPVSSounds = qtrue;
+
 	for( i = 1; i<max; i++ ) {
 		s = sv.configstrings[CS_SOUNDS + i ];
 
@@ -1365,6 +1371,7 @@ int SV_PVSSoundIndex( const char *name, qboolean streamed )
 				SV_SetConfigstring(CS_SOUNDS + i, NULL);
 			}
 		}
+		sv_activeNonPVSSounds = 0;
 
 		if (!found) {
 			return 0;
@@ -1373,6 +1380,9 @@ int SV_PVSSoundIndex( const char *name, qboolean streamed )
 		i = found;
 	}
 
+	if (!svs.nonpvs_sound_cache[i].inUse) {
+		sv_activeNonPVSSounds++;
+	}
 	svs.nonpvs_sound_cache[i].inUse = qtrue;
 	svs.nonpvs_sound_cache[i].deleteTime = svs.time + 200;
 
@@ -1389,6 +1399,10 @@ void SV_CleanupNonPVSSound(void)
 	nonpvs_sound_cache_t* cache;
 	int i;
 
+	if (sv_activeNonPVSSounds <= 0) {
+		return;
+	}
+
 	for (i = 1; i < MAX_SOUNDS; i++) {
 		cache = &svs.nonpvs_sound_cache[i];
 
@@ -1403,6 +1417,10 @@ void SV_CleanupNonPVSSound(void)
 		if (svs.time >= cache->deleteTime) {
 			SV_SetConfigstring(CS_SOUNDS + i, NULL);
 			cache->inUse = qfalse;
+			if (--sv_activeNonPVSSounds <= 0) {
+				sv_activeNonPVSSounds = 0;
+				break;
+			}
 		}
 	}
 }
@@ -1418,23 +1436,39 @@ void SV_HandleNonPVSSound()
 	nonpvs_sound_t* npvs;
 	int i, j;
 
-	for (i = 0; i < sv.num_entities; i++) {
-		ent = SV_GentityNum(i);
-		if (!ent->r.num_nonpvs_sounds)
-			continue;
+	if (g_gametype->integer == GT_SINGLE_PLAYER) {
+		return;
+	}
 
-		for (j = 0; j < ent->r.num_nonpvs_sounds; j++) {
-			npvs = &ent->r.nonpvs_sounds[j];
-			if (npvs->index) {
-				svs.nonpvs_sound_cache[npvs->index].inUse = qtrue;
-				svs.nonpvs_sound_cache[npvs->index].deleteTime = svs.time + 200;
+	if (!sv_pendingNonPVSSounds && sv_activeNonPVSSounds <= 0) {
+		return;
+	}
+
+	if (sv_pendingNonPVSSounds) {
+		for (i = 0; i < sv.num_entities; i++) {
+			ent = SV_GentityNum(i);
+			if (!ent->r.num_nonpvs_sounds)
+				continue;
+
+			for (j = 0; j < ent->r.num_nonpvs_sounds; j++) {
+				npvs = &ent->r.nonpvs_sounds[j];
+				if (npvs->index) {
+					if (!svs.nonpvs_sound_cache[npvs->index].inUse) {
+						sv_activeNonPVSSounds++;
+					}
+					svs.nonpvs_sound_cache[npvs->index].inUse = qtrue;
+					svs.nonpvs_sound_cache[npvs->index].deleteTime = svs.time + 200;
+				}
 			}
+			ent->r.num_nonpvs_sounds = 0;
 		}
-		ent->r.num_nonpvs_sounds = 0;
+		sv_pendingNonPVSSounds = qfalse;
 	}
 
 	// Free up sound indices
-	SV_CleanupNonPVSSound();
+	if (sv_activeNonPVSSounds > 0) {
+		SV_CleanupNonPVSSound();
+	}
 }
 
 /*

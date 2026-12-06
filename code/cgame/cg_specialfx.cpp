@@ -1093,8 +1093,6 @@ void CG_Splash(centity_t *cent)
     float   dist;
     float   time_required;
 
-    spawnthing_t m_ripple;
-
     if (!cg_shadows->integer) {
         return;
     }
@@ -1166,14 +1164,24 @@ void CG_Splash(centity_t *cent)
     }
 
     if (dist > 0) {
+        int dt = cg.frametime;
+
         vectoangles(diff, start);
         start[0] = -90.0;
 
-        dist /= cg.frametime;
-        if (dist < 0) {
+        if (dt <= 0 && cg.nextSnap && cg.snap && cg.nextSnap->serverTime > cg.snap->serverTime) {
+            dt = cg.nextSnap->serverTime - cg.snap->serverTime;
+        }
+
+        if (dt > 0) {
+            dist /= (float)dt;
+            if (dist < 0) {
+                dist = 0;
+            } else if (dist > 8192) {
+                dist = 8192;
+            }
+        } else {
             dist = 0;
-        } else if (dist > 8192) {
-            dist = 8192;
         }
 
         VectorMA(trace.endpos, dist, diff, end);

@@ -64,6 +64,7 @@ ctempmodel_t *ClientGameCommandManager::AllocateTempModel(void)
     p->prev                        = &m_active_tempmodels;
     m_active_tempmodels.next->prev = p;
     m_active_tempmodels.next       = p;
+    m_num_active_tempmodels++;
 
     return p;
 }
@@ -87,6 +88,9 @@ void ClientGameCommandManager::FreeTempModel(ctempmodel_t *p)
     // remove from the doubly linked active list
     p->prev->next = p->next;
     p->next->prev = p->prev;
+    if (m_num_active_tempmodels > 0) {
+        m_num_active_tempmodels--;
+    }
 
     // the free list is only singly linked
     p->next           = m_free_tempmodels;
@@ -131,17 +135,12 @@ void ClientGameCommandManager::FreeAllTempModels(void)
 //===============
 void ClientGameCommandManager::FreeSomeTempModels(void)
 {
-    ctempmodel_t *model;
-    int           count = 0;
-    unsigned int  i;
-    unsigned int  numToFree;
+    int          count = m_num_active_tempmodels;
+    unsigned int i;
+    unsigned int numToFree;
 
     if (!m_free_tempmodels) {
         return;
-    }
-
-    for (model = m_active_tempmodels.prev; model != &m_active_tempmodels; model = model->prev) {
-        count++;
     }
 
     if (cg_reserve_tempmodels->integer <= (cg_max_tempmodels->integer - count)) {
@@ -151,7 +150,7 @@ void ClientGameCommandManager::FreeSomeTempModels(void)
 
     numToFree = cg_reserve_tempmodels->integer - (cg_max_tempmodels->integer - count);
 
-    for (i = 0; i < numToFree; i++) {
+    for (i = 0; i < numToFree && m_active_tempmodels.prev != &m_active_tempmodels; i++) {
         FreeTempModel(m_active_tempmodels.prev);
     }
 }
@@ -217,6 +216,7 @@ void ClientGameCommandManager::InitializeTempModels(void)
 
     m_active_tempmodels.next = &m_active_tempmodels;
     m_active_tempmodels.prev = &m_active_tempmodels;
+    m_num_active_tempmodels  = 0;
 
     m_free_tempmodels = &m_tempmodels[0];
 
@@ -306,34 +306,64 @@ void ClientGameCommandManager::AnimateTempModel(ctempmodel_t *p, Vector origin, 
 //===============
 void ClientGameCommandManager::UpdateSwarm(ctempmodel_t *p)
 {
-    if (p->cgd.swarmfreq == 0) {
+    static constexpr int SWARM_STEP_MS = 16;
+    int                  elapsed;
+    int                  steps;
+    int                  s;
+
+    if (p->cgd.swarmfreq <= 0) {
         return;
     }
 
-    // If the frequency is hit, set a new velocity
-    if (!(rand() % p->cgd.swarmfreq)) {
-        p->cgd.velocity.x = crandom() * p->cgd.swarmmaxspeed;
-        p->cgd.velocity.y = crandom() * p->cgd.swarmmaxspeed;
-        p->cgd.velocity.z = crandom() * p->cgd.swarmmaxspeed;
+    if (paused->integer) {
+        p->lastSwarmTime = cg.time;
+        return;
     }
 
-    // Try to move toward the origin by the specified delta
-    if (p->cgd.origin.x < p->cgd.parentOrigin.x) {
-        p->cgd.velocity.x += p->cgd.swarmdelta;
-    } else {
-        p->cgd.velocity.x -= p->cgd.swarmdelta;
+    if (p->lastSwarmTime <= 0 || cg.time < p->lastSwarmTime) {
+        p->lastSwarmTime = cg.time;
+        return;
     }
 
-    if (p->cgd.origin.y < p->cgd.parentOrigin.y) {
-        p->cgd.velocity.y += p->cgd.swarmdelta;
-    } else {
-        p->cgd.velocity.y -= p->cgd.swarmdelta;
+    elapsed = cg.time - p->lastSwarmTime;
+    if (elapsed < SWARM_STEP_MS) {
+        return;
     }
 
-    if (p->cgd.origin.z < p->cgd.parentOrigin.z) {
-        p->cgd.velocity.z += p->cgd.swarmdelta;
+    steps = elapsed / SWARM_STEP_MS;
+    if (steps > 4) {
+        steps            = 4;
+        p->lastSwarmTime = cg.time;
     } else {
-        p->cgd.velocity.z -= p->cgd.swarmdelta;
+        p->lastSwarmTime += steps * SWARM_STEP_MS;
+    }
+
+    for (s = 0; s < steps; s++) {
+        // If the frequency is hit, set a new velocity
+        if (!(rand() % p->cgd.swarmfreq)) {
+            p->cgd.velocity.x = crandom() * p->cgd.swarmmaxspeed;
+            p->cgd.velocity.y = crandom() * p->cgd.swarmmaxspeed;
+            p->cgd.velocity.z = crandom() * p->cgd.swarmmaxspeed;
+        }
+
+        // Try to move toward the origin by the specified delta
+        if (p->cgd.origin.x < p->cgd.parentOrigin.x) {
+            p->cgd.velocity.x += p->cgd.swarmdelta;
+        } else {
+            p->cgd.velocity.x -= p->cgd.swarmdelta;
+        }
+
+        if (p->cgd.origin.y < p->cgd.parentOrigin.y) {
+            p->cgd.velocity.y += p->cgd.swarmdelta;
+        } else {
+            p->cgd.velocity.y -= p->cgd.swarmdelta;
+        }
+
+        if (p->cgd.origin.z < p->cgd.parentOrigin.z) {
+            p->cgd.velocity.z += p->cgd.swarmdelta;
+        } else {
+            p->cgd.velocity.z -= p->cgd.swarmdelta;
+        }
     }
 }
 
@@ -901,6 +931,7 @@ void ClientGameCommandManager::AddTempModels(void)
         for (; p != &m_active_tempmodels; p = next) {
             next               = p->prev;
             p->lastPhysicsTime = cg.time;
+            p->lastSwarmTime   = cg.time;
         }
         lastTempModelFrameTime = cg.time;
         return;
@@ -952,11 +983,14 @@ void ClientGameCommandManager::AddTempModels(void)
 
         TempModelRealtimeEffects(p, effectTime, scale);
 
+        // Compute physics rate safely (guarding against zero physicsRate or first-frame lastPhysicsTime == 0)
+        physics_rate = (p->cgd.physicsRate > 0) ? (1000 / p->cgd.physicsRate) : 100;
+        if (physics_rate < 1) {
+            physics_rate = 1;
+        }
+
         if (p->lastPhysicsTime) {
             mstime = cg.time - p->lastPhysicsTime;
-
-            // Check for physics
-            physics_rate = 1000 / p->cgd.physicsRate; // Physics rate in milliseconds
 
             // Avoid large jumps in time
             if (mstime > physics_rate * 2) {
@@ -1073,9 +1107,7 @@ void ClientGameCommandManager::AddTempModels(void)
                 p->cgd.lightType
             );
         } else if (p->ent.reType == RT_SPRITE) {
-            vec3_t vTestAngles;
             cgi.R_AddRefSpriteToScene(&newEnt); // Sprite
-            MatrixToEulerAngles(newEnt.axis, vTestAngles);
         } else {
             cgi.R_AddRefEntityToScene(&newEnt, ENTITYNUM_NONE); // Model
         }
@@ -1416,6 +1448,7 @@ void ClientGameCommandManager::SpawnTempModel(int mcount)
 
         p->lastAnimTime          = p->cgd.createTime;
         p->lastPhysicsTime       = p->cgd.createTime;
+        p->lastSwarmTime         = p->cgd.createTime;
         p->killTime              = cg.time + p->cgd.life; // The time the tempmodel will die
         p->seed                  = m_seed++;              // For use with randomizations
         p->cgd.velocity          = Vector(0, 0, 0);       // Zero out the velocity

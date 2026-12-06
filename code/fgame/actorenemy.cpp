@@ -77,10 +77,17 @@ float ActorEnemy::UpdateLMRF(Actor *pSelf, bool *pbInFovAndRange, bool *pbVisibl
     }
 
     // Added in 2.0.
-    //  Check for obfuscation
-    fObfuscation = G_VisualObfuscation(pSelf->VirtualEyePosition(), m_pEnemy->EyePosition());
-    if (fObfuscation >= 1.f) {
-        return 8.0;
+    //  Check for obfuscation. Actor::CanSee already evaluated the exact same
+    //  VirtualEyePosition -> EyePosition segment when m_pEnemy == pSelf->m_Enemy.
+    if (m_pEnemy == pSelf->m_Enemy) {
+        if (pSelf->m_fVisibilityAlpha <= 0.f) {
+            return 8.0;
+        }
+    } else {
+        fObfuscation = G_VisualObfuscation(pSelf->VirtualEyePosition(), m_pEnemy->EyePosition());
+        if (fObfuscation >= 1.f) {
+            return 8.0;
+        }
     }
 
     *pbVisible = true;
