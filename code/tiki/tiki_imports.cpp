@@ -31,6 +31,10 @@ void TIKI_DPrintf(const char *fmt, ...)
     char    msg[4096];
     va_list va;
 
+    if (!developer || !developer->integer) {
+        return;
+    }
+
     va_start(va, fmt);
     Q_vsnprintf(msg, sizeof(msg), fmt, va);
     va_end(va);

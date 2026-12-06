@@ -712,19 +712,6 @@ Destructor for data allocated in a client structure
 */
 void SV_FreeClient(client_t *client)
 {
-#ifdef USE_VOIP
-	int index;
-	
-	for(index = client->queuedVoipIndex; index < client->queuedVoipPackets; index++)
-	{
-		index %= ARRAY_LEN(client->voipPacket);
-		
-		Z_Free(client->voipPacket[index]);
-	}
-	
-	client->queuedVoipPackets = 0;
-#endif
-
 	SV_Netchan_FreeQueue(client);
 	SV_CloseDownload(client);
 }
@@ -1281,6 +1268,16 @@ int SV_SendQueuedMessages(void)
 		
 		if(cl->state)
 		{
+			if(cl->netchan.remoteAddress.type == NA_LOOPBACK)
+			{
+				while(cl->netchan.unsentFragments || cl->netchan_start_queue)
+				{
+					if(SV_Netchan_TransmitNextFragment(cl) < 0)
+						break;
+				}
+				continue;
+			}
+
 			nextFragT = SV_RateMsec(cl);
 
 			if(!nextFragT)
@@ -1611,18 +1608,6 @@ void SV_UserinfoChanged( client_t *cl ) {
 		cl->snapshotMsec = i;		
 	}
 	
-#ifdef USE_VOIP
-#ifdef LEGACY_PROTOCOL
-	if(cl->compat)
-		cl->hasVoip = qfalse;
-	else
-#endif
-	{
-		val = Info_ValueForKey(cl->userinfo, "cl_voipProtocol");
-		cl->hasVoip = !Q_stricmp( val, "opus" );
-	}
-#endif
-	
 	// TTimo
 	// maintain the IP information
 	// the banning code relies on this being consistently present
@@ -1659,38 +1644,6 @@ static void SV_UpdateUserinfo_f( client_t *cl ) {
 }
 
 
-#ifdef USE_VOIP
-static
-void SV_UpdateVoipIgnore(client_t *cl, const char *idstr, qboolean ignore)
-{
-	if ((*idstr >= '0') && (*idstr <= '9')) {
-		const int id = atoi(idstr);
-		if ((id >= 0) && (id < MAX_CLIENTS)) {
-			cl->ignoreVoipFromClient[id] = ignore;
-		}
-	}
-}
-
-/*
-==================
-SV_Voip_f
-==================
-*/
-static void SV_Voip_f( client_t *cl ) {
-	const char *cmd = Cmd_Argv(1);
-	if (strcmp(cmd, "ignore") == 0) {
-		SV_UpdateVoipIgnore(cl, Cmd_Argv(2), qtrue);
-	} else if (strcmp(cmd, "unignore") == 0) {
-		SV_UpdateVoipIgnore(cl, Cmd_Argv(2), qfalse);
-	} else if (strcmp(cmd, "muteall") == 0) {
-		cl->muteAllVoip = qtrue;
-	} else if (strcmp(cmd, "unmuteall") == 0) {
-		cl->muteAllVoip = qfalse;
-	}
-}
-#endif
-
-
 typedef struct {
 	char	*name;
 	void	(*func)( client_t *cl );
@@ -1705,10 +1658,6 @@ static ucmd_t ucmds[] = {
 	{"nextdl", SV_NextDownload_f},
 	{"stopdl", SV_StopDownload_f},
 	{"donedl", SV_DoneDownload_f},
-
-#ifdef USE_VOIP
-	{"voip", SV_Voip_f},
-#endif
 
 	{NULL, NULL}
 };
@@ -1969,116 +1918,6 @@ static void SV_UserMove( client_t *cl, msg_t *msg, qboolean delta ) {
 }
 
 
-#ifdef USE_VOIP
-/*
-==================
-SV_ShouldIgnoreVoipSender
-
-Blocking of voip packets based on source client
-==================
-*/
-
-static qboolean SV_ShouldIgnoreVoipSender(const client_t *cl)
-{
-	if (!sv_voip->integer)
-		return qtrue;  // VoIP disabled on this server.
-	else if (!cl->hasVoip)  // client doesn't have VoIP support?!
-		return qtrue;
-    
-	// !!! FIXME: implement player blacklist.
-
-	return qfalse;  // don't ignore.
-}
-
-static
-void SV_UserVoip(client_t *cl, msg_t *msg, qboolean ignoreData)
-{
-	int sender, generation, sequence, frames, packetsize;
-	uint8_t recips[(MAX_CLIENTS + 7) / 8];
-	int flags;
-	byte encoded[sizeof(cl->voipPacket[0]->data)];
-	client_t *client = NULL;
-	voipServerPacket_t *packet = NULL;
-	int i;
-
-	sender = cl - svs.clients;
-	generation = MSG_ReadByte(msg);
-	sequence = MSG_ReadLong(msg);
-	frames = MSG_ReadByte(msg);
-	MSG_ReadData(msg, recips, sizeof(recips));
-	flags = MSG_ReadByte(msg);
-	packetsize = MSG_ReadShort(msg);
-
-	if (msg->readcount > msg->cursize)
-		return;   // short/invalid packet, bail.
-
-	if (packetsize > sizeof (encoded)) {  // overlarge packet?
-		int bytesleft = packetsize;
-		while (bytesleft) {
-			int br = bytesleft;
-			if (br > sizeof (encoded))
-				br = sizeof (encoded);
-			MSG_ReadData(msg, encoded, br);
-			bytesleft -= br;
-		}
-		return;   // overlarge packet, bail.
-	}
-
-	MSG_ReadData(msg, encoded, packetsize);
-
-	if (ignoreData || SV_ShouldIgnoreVoipSender(cl))
-		return;   // Blacklisted, disabled, etc.
-
-	// !!! FIXME: see if we read past end of msg...
-
-	// !!! FIXME: reject if not opus data.
-	// !!! FIXME: decide if this is bogus data?
-
-	// decide who needs this VoIP packet sent to them...
-	for (i = 0, client = svs.clients; i < sv_maxclients->integer ; i++, client++) {
-		if (client->state != CS_ACTIVE)
-			continue;  // not in the game yet, don't send to this guy.
-		else if (i == sender)
-			continue;  // don't send voice packet back to original author.
-		else if (!client->hasVoip)
-			continue;  // no VoIP support, or unsupported protocol
-		else if (client->muteAllVoip)
-			continue;  // client is ignoring everyone.
-		else if (client->ignoreVoipFromClient[sender])
-			continue;  // client is ignoring this talker.
-		else if (*cl->downloadName)   // !!! FIXME: possible to DoS?
-			continue;  // no VoIP allowed if downloading, to save bandwidth.
-
-		if(Com_IsVoipTarget(recips, sizeof(recips), i))
-			flags |= VOIP_DIRECT;
-		else
-			flags &= ~VOIP_DIRECT;
-
-		if (!(flags & (VOIP_SPATIAL | VOIP_DIRECT)))
-			continue;  // not addressed to this player.
-
-		// Transmit this packet to the client.
-		if (client->queuedVoipPackets >= ARRAY_LEN(client->voipPacket)) {
-			Com_Printf("Too many VoIP packets queued for client #%d\n", i);
-			continue;  // no room for another packet right now.
-		}
-
-		packet = Z_Malloc(sizeof(*packet));
-		packet->sender = sender;
-		packet->frames = frames;
-		packet->len = packetsize;
-		packet->generation = generation;
-		packet->sequence = sequence;
-		packet->flags = flags;
-		memcpy(packet->data, encoded, packetsize);
-
-		client->voipPacket[(client->queuedVoipIndex + client->queuedVoipPackets) % ARRAY_LEN(client->voipPacket)] = packet;
-		client->queuedVoipPackets++;
-	}
-}
-#endif
-
-
 
 /*
 ===========================================================================
@@ -2164,22 +2003,6 @@ void SV_ExecuteClientMessage( client_t *cl, msg_t *msg ) {
 			return;	// disconnect command
 		}
 	} while ( 1 );
-
-	// skip legacy speex voip data
-	if ( c == clc_voipSpeex ) {
-#ifdef USE_VOIP
-		SV_UserVoip( cl, msg, qtrue );
-		c = MSG_ReadByte( msg );
-#endif
-	}
-
-	// read optional voip data
-	if ( c == clc_voipOpus ) {
-#ifdef USE_VOIP
-		SV_UserVoip( cl, msg, qfalse );
-		c = MSG_ReadByte( msg );
-#endif
-	}
 
 	// read the usercmd_t
 	if ( c == clc_move ) {

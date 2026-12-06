@@ -22,6 +22,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 // tiki_anim.cpp : TIKI Anim
 
+#include <algorithm>
 #include "q_shared.h"
 #include "qcommon.h"
 #include "../skeletor/skeletor.h"
@@ -31,22 +32,28 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 /*
 ===============
-AnimCompareFunc
-===============
-*/
-static void *context;
-
-static int AnimCompareFunc(const void *a, const void *b)
-{
-    dloaddef_t *ld = (dloaddef_t *)context;
-    return TIKI_Anim_Compare(ld->loadanims[*(int *)a]->alias, ld->loadanims[*(int *)b]->alias);
-}
-
-/*
-===============
 TIKI_GetAnimOrder
 ===============
 */
+static inline int TIKI_AnimCompareInline(const char *s1, const char *s2)
+{
+    int c1, c2;
+
+    do {
+        c1 = *s1++;
+        c2 = *s2++;
+
+        if (c1 >= 'A' && c1 <= 'Z') {
+            c1 += ('a' - 'A');
+        }
+        if (c2 >= 'A' && c2 <= 'Z') {
+            c2 += ('a' - 'A');
+        }
+    } while (c1 && c2 && c1 == c2);
+
+    return c1 - c2;
+}
+
 void TIKI_GetAnimOrder(dloaddef_t *ld, int *order)
 {
     int i;
@@ -54,8 +61,11 @@ void TIKI_GetAnimOrder(dloaddef_t *ld, int *order)
     for (i = 0; i < ld->numanims; i++) {
         order[i] = i;
     }
-    context = ld;
-    qsort(order, ld->numanims, sizeof(int), AnimCompareFunc);
+
+    dloadanim_t *const *anims = ld->loadanims;
+    std::stable_sort(order, order + ld->numanims, [anims](int a, int b) {
+        return TIKI_AnimCompareInline(anims[a]->alias, anims[b]->alias) < 0;
+    });
 }
 
 /*

@@ -24,6 +24,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #pragma once
 
+#include <stdint.h>
 #include "../corepp/tiki.h"
 
 #ifdef __cplusplus
@@ -67,6 +68,12 @@ extern "C" {
     void TIKI_LoadAnim(dtikianim_t *ptiki);
     dtikianim_t *TIKI_InitTiki(dloaddef_t *ld, size_t defsize);
     void         TIKI_RemoveTiki(dtikianim_t *ptiki);
+
+    uint64_t TIKI_GetPakManifestHash(void);
+    uint64_t TIKI_GetSessionManifestHash(void);
+    void     TIKI_ResetNewAnimCache(void);
+
+    extern qboolean g_tikiLoadHasLooseSource;
 
 #ifdef __cplusplus
 }

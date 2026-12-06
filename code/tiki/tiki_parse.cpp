@@ -28,6 +28,93 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../skeletor/skeletor.h"
 #include "../corepp/tiki.h"
 
+qboolean g_tikiLoadHasMapConditional        = qfalse;
+qboolean g_tikiLoadHasServerTypeConditional = qfalse;
+
+int TIKI_GetServerTypeMode(void)
+{
+    static cvar_t *pServerType = NULL;
+    static cvar_t *pGameType   = NULL;
+
+    if (!pServerType) {
+        pServerType = Cvar_Get("g_servertype", "2", 0);
+    }
+    if (!pGameType) {
+        pGameType = Cvar_Get("cg_gametype", "0", CVAR_SERVERINFO | CVAR_LATCH);
+    }
+
+    if (pGameType && pServerType && pGameType->integer != GT_SINGLE_PLAYER && pServerType->integer == 1) {
+        return 1;
+    }
+    return 0;
+}
+
+const char *TIKI_GetCurrentMapName(void)
+{
+    return (sv_mapname && sv_mapname->string) ? sv_mapname->string : "utils";
+}
+
+static void TIKI_FormatScriptLocation(char *dst, size_t dstSize, const char *filename, int lineNum)
+{
+    if (!dst || dstSize == 0) {
+        return;
+    }
+    if (!filename) {
+        filename = "";
+    }
+
+    char         numBuf[16];
+    int          numLen = 0;
+    unsigned int uval;
+    bool         neg = false;
+    if (lineNum < 0) {
+        neg  = true;
+        uval = static_cast<unsigned int>(-(lineNum + 1)) + 1u;
+    } else {
+        uval = static_cast<unsigned int>(lineNum);
+    }
+
+    char revBuf[16];
+    int  revLen = 0;
+    do {
+        revBuf[revLen++] = static_cast<char>('0' + (uval % 10u));
+        uval /= 10u;
+    } while (uval > 0);
+    if (neg) {
+        numBuf[numLen++] = '-';
+    }
+    while (revLen > 0) {
+        numBuf[numLen++] = revBuf[--revLen];
+    }
+
+    const size_t maxOut = dstSize - 1;
+    size_t       pos    = 0;
+    const size_t fnLen  = strlen(filename);
+    const size_t copyFn = (fnLen < maxOut) ? fnLen : maxOut;
+    if (copyFn > 0) {
+        memcpy(dst, filename, copyFn);
+        pos += copyFn;
+    }
+
+    static const char sep[]   = ", line: ";
+    const size_t      sepLen  = sizeof(sep) - 1;
+    const size_t      remSep  = maxOut - pos;
+    const size_t      copySep = (sepLen < remSep) ? sepLen : remSep;
+    if (copySep > 0) {
+        memcpy(dst + pos, sep, copySep);
+        pos += copySep;
+    }
+
+    const size_t remNum  = maxOut - pos;
+    const size_t copyNum = (static_cast<size_t>(numLen) < remNum) ? static_cast<size_t>(numLen) : remNum;
+    if (copyNum > 0) {
+        memcpy(dst + pos, numBuf, copyNum);
+        pos += copyNum;
+    }
+
+    dst[pos] = '\0';
+}
+
 typedef enum tiki_setupcase_e {
     SETUP_END_MESSAGE = -1,
     SETUP_LOAD_SCALE,
@@ -148,10 +235,8 @@ void TIKI_ParseFrameCommands(dloaddef_t *ld, dloadframecmd_t **cmdlist, int maxc
                 continue;
             }
 
-            cmds->frame_num = framenum;
-            if (ld->tikiFile.currentScript) {
-                Com_sprintf(cmds->location, sizeof(cmds->location), "%s, line: %d", ld->tikiFile.Filename(), ld->tikiFile.GetLineNumber());
-            }
+            cmds->frame_num   = framenum;
+            cmds->location[0] = '\0';
 
             while (ld->tikiFile.TokenAvailable(false)) {
                 token = ld->tikiFile.GetToken(false);
@@ -320,35 +405,56 @@ TIKI_ParseIncludes
 qboolean TIKI_ParseIncludes(dloaddef_t *ld)
 {
     const char *token;
-    qboolean    b_incl = false;
+    qboolean    b_incl                = false;
+    qboolean    hasServerTypeToken    = qfalse;
+    qboolean    hasNonServerTypeToken = qfalse;
     const char *mapname;
     const char *servertype;
     int         depth = 0;
 
-    static cvar_t *pServerType = Cvar_Get("g_servertype", "2", 0);
-    static cvar_t *pGameType   = Cvar_Get("cg_gametype", "0", CVAR_SERVERINFO | CVAR_LATCH);
-
-    if (pGameType->integer != GT_SINGLE_PLAYER && pServerType->integer == 1) {
+    if (TIKI_GetServerTypeMode() == 1) {
         servertype = "spearheadserver";
     } else {
         servertype = "breakthroughserver";
     }
 
-    token = ld->tikiFile.GetToken(true);
-    if (sv_mapname) {
-        mapname = sv_mapname->string;
-    } else {
-        mapname = "utils";
-    }
+    token   = ld->tikiFile.GetToken(true);
+    mapname = TIKI_GetCurrentMapName();
 
     while (1) {
-        if (!Q_stricmpn(token, mapname, strlen(token)) || !Q_stricmpn(token, servertype, strlen(token))) {
+        if (!token[0] || !Q_stricmp(token, "{")) {
+            break;
+        }
+
+        const size_t   tokLen        = strlen(token);
+        const qboolean matchesMap    = (!Q_stricmpn(token, mapname, tokLen)) ? qtrue : qfalse;
+        const qboolean matchesServer = (!Q_stricmpn(token, servertype, tokLen)) ? qtrue : qfalse;
+        const qboolean isServerTypeTok =
+            (!Q_stricmp(token, "spearheadserver") || !Q_stricmp(token, "breakthroughserver")) ? qtrue : qfalse;
+
+        if (isServerTypeTok) {
+            hasServerTypeToken = qtrue;
+            if (matchesMap) {
+                hasNonServerTypeToken = qtrue;
+            }
+        } else {
+            hasNonServerTypeToken = qtrue;
+        }
+
+        if (matchesMap || matchesServer) {
             b_incl = true;
-        } else if (!Q_stricmp(token, "{") || !ld->tikiFile.TokenAvailable(true)) {
+        } else if (!ld->tikiFile.TokenAvailable(true)) {
             break;
         }
 
         token = ld->tikiFile.GetToken(true);
+    }
+
+    if (hasServerTypeToken) {
+        g_tikiLoadHasServerTypeConditional = qtrue;
+    }
+    if (hasNonServerTypeToken) {
+        g_tikiLoadHasMapConditional = qtrue;
     }
 
     if (b_incl) {
@@ -413,6 +519,7 @@ void TIKI_ParseAnimations(dloaddef_t *ld)
             }
             b_mapspec = false;
         } else if (!Q_stricmp(token, "$mapspec")) {
+            g_tikiLoadHasMapConditional = qtrue;
             token = ld->tikiFile.GetToken(true);
             if (sv_mapname) {
                 mapname = sv_mapname->string;
@@ -473,10 +580,9 @@ void TIKI_ParseAnimations(dloaddef_t *ld)
 
                 anim->location[0] = 0;
                 if (ld->tikiFile.currentScript) {
-                    Com_sprintf(
+                    TIKI_FormatScriptLocation(
                         anim->location,
                         sizeof(anim->location),
-                        "%s, line: %d",
                         ld->tikiFile.currentScript->Filename(),
                         ld->tikiFile.currentScript->GetLineNumber()
                     );
@@ -724,7 +830,7 @@ TIKI_InitSetup
 */
 void TIKI_InitSetup(dloaddef_t *ld)
 {
-    MSG_Init(ld->modelBuf, ld->modelData, 8192);
+    MSG_InitOOB(ld->modelBuf, ld->modelData, sizeof(ld->modelData));
 }
 
 /*
@@ -750,6 +856,9 @@ qboolean TIKI_LoadSetupCaseHeader(
 
     while (c != SETUP_BEGIN_CASE_BODY) {
         c = MSG_ReadByte(msg);
+        if (c == SETUP_END_MESSAGE) {
+            return true;
+        }
         switch (c) {
         case SETUP_CASE_KEY:
             value = MSG_ReadString(msg);
@@ -958,9 +1067,9 @@ qboolean TIKI_LoadSetup(
 {
     msg_t msg;
 
-    MSG_Init(&msg, modelData, modelDataSize);
+    MSG_InitOOB(&msg, modelData, modelDataSize);
     msg.cursize = modelDataSize;
-    MSG_BeginReading(&msg);
+    MSG_BeginReadingOOB(&msg);
 
     memset(tiki, 0, sizeof(dtiki_t));
     memset(loadsurfaces, 0, sizeof(dloadsurface_t) * 24);

@@ -94,26 +94,13 @@ impl Oracle {
         let crate_dir = crate_dir();
         let source = crate_dir.join("../../..").canonicalize().unwrap();
         let qcommon = source.join("code/qcommon");
-        let zlib = source.join("code/thirdparty/zlib-1.3.1");
         let output = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()))
-            .args(["-O3", "-std=gnu11", "-DUSE_INTERNAL_ZLIB"])
+            .args(["-O3", "-std=gnu11"])
             .arg("-I")
             .arg(&qcommon)
-            .arg("-I")
-            .arg(&zlib)
             .arg(crate_dir.join("tests/oracle.c"))
             .args(["md4.c", "unzip.c", "ioapi.c"].map(|file| qcommon.join(file)))
-            .args(
-                [
-                    "adler32.c",
-                    "crc32.c",
-                    "inffast.c",
-                    "inflate.c",
-                    "inftrees.c",
-                    "zutil.c",
-                ]
-                .map(|file| zlib.join(file)),
-            )
+            .arg("-lz")
             .arg("-o")
             .arg(&oracle.binary)
             .output()
@@ -287,6 +274,61 @@ fn bsp_lump_replays_match_the_engine() {
         let actual = replay(&pak, ordinal, order, &mut buffer, Some(&expected)).unwrap();
         assert_eq!(actual, oracle.replay(&path, order, 0).0);
     }
+}
+
+#[test]
+fn indexed_cache_and_dir_entries_match_all_installed_paks() {
+    let Some(root) = gamedata() else { return };
+    let paths = all_paks(&root);
+    let path_refs: Vec<&Path> = paths.iter().map(|p| p.as_path()).collect();
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let cache_dir = std::env::temp_dir().join(format!(
+        "mohaa-pak-installed-idx-{}-{nonce}",
+        std::process::id()
+    ));
+
+    let t0 = Instant::now();
+    let cold: Vec<_> = MohaaPak::open_indexed_batch(&path_refs, Some(&cache_dir))
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = Instant::now();
+    let warm: Vec<_> = MohaaPak::open_indexed_batch(&path_refs, Some(&cache_dir))
+        .into_iter()
+        .map(Result::unwrap)
+        .collect();
+    let warm_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    eprintln!(
+        "open_indexed_batch 16 installed PK3s: cold={cold_ms:.2} ms, warm(.pakidx hit)={warm_ms:.2} ms"
+    );
+
+    for (idx, path) in paths.iter().enumerate() {
+        assert!(!cold[idx].loaded_from_cache());
+        assert!(warm[idx].loaded_from_cache());
+        let strict = mount(path);
+        assert_eq!(warm[idx].entry_count(), strict.entry_count());
+        assert_eq!(warm[idx].checksum(), strict.checksum());
+        for feed in FEEDS {
+            assert_eq!(warm[idx].pure_checksum(feed), strict.pure_checksum(feed));
+        }
+        for dir in ["global", "maps", "scripts", "models/weapons"] {
+            for subs in [false, true] {
+                let mut w_ords: Vec<usize> = warm[idx].dir_entries(dir, subs).collect();
+                let mut s_ords: Vec<usize> = strict.dir_entries(dir, subs).collect();
+                w_ords.sort_unstable();
+                s_ords.sort_unstable();
+                assert_eq!(w_ords, s_ords, "{} dir={dir} subs={subs}", path.display());
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&cache_dir);
 }
 
 fn median<T: Ord + Copy>(mut samples: Vec<T>) -> T {

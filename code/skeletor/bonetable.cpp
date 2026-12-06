@@ -22,8 +22,23 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 // bonetable.cpp : Bone table
 
+#include <stdint.h>
 #include "q_shared.h"
 #include "../corepp/tiki.h"
+
+static inline uint32_t HashChannelName(const char *name)
+{
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+        unsigned char c = *p;
+        if (c >= 'A' && c <= 'Z') {
+            c = (unsigned char)(c + ('a' - 'A'));
+        }
+        hash ^= c;
+        hash *= 16777619u;
+    }
+    return hash;
+}
 
 void ChannelNameTable::CopyChannel(ChannelName_t *dest, const ChannelName_t *source)
 {
@@ -39,6 +54,9 @@ ChannelNameTable::ChannelNameTable()
 {
     memset(this, 0, sizeof(ChannelNameTable));
     m_iNumChannels = 0;
+    for (int i = 0; i < CHANNEL_NAME_HASH_SIZE; i++) {
+        m_hashTable[i] = -1;
+    }
 }
 
 void ChannelNameTable::PrintContents()
@@ -88,15 +106,36 @@ bool ChannelNameTable::FindIndexFromName(const char *name, int *indexPtr)
     return false;
 }
 
-int ChannelNameTable::FindNameLookup(const char *name)
+int ChannelNameTable::FindChannelNumHashed(const char *name) const
 {
-    int index;
-
-    if (FindIndexFromName(name, &index)) {
-        return m_Channels[index].channelNum;
-    } else {
+    if (!name) {
         return -1;
     }
+
+    uint32_t slot = HashChannelName(name) & (CHANNEL_NAME_HASH_SIZE - 1);
+    while (m_hashTable[slot] >= 0) {
+        const short chanNum = m_hashTable[slot];
+        if (!Q_stricmp(name, m_Channels[m_lookup[chanNum]].name)) {
+            return chanNum;
+        }
+        slot = (slot + 1) & (CHANNEL_NAME_HASH_SIZE - 1);
+    }
+
+    return -1;
+}
+
+void ChannelNameTable::InsertChannelHash(const char *name, short channelNum)
+{
+    uint32_t slot = HashChannelName(name) & (CHANNEL_NAME_HASH_SIZE - 1);
+    while (m_hashTable[slot] >= 0) {
+        slot = (slot + 1) & (CHANNEL_NAME_HASH_SIZE - 1);
+    }
+    m_hashTable[slot] = channelNum;
+}
+
+int ChannelNameTable::FindNameLookup(const char *name)
+{
+    return FindChannelNumHashed(name);
 }
 
 const char *ChannelNameTable::FindName(int index)
@@ -225,14 +264,46 @@ static const char *bogusNameTable[] = {
     "left foot placeholder rot"
 };
 
+struct BogusChannelNameSet {
+    static constexpr uint32_t TABLE_SIZE = 256;
+    static constexpr uint32_t TABLE_MASK = TABLE_SIZE - 1;
+    const char               *slots[TABLE_SIZE];
+
+    BogusChannelNameSet()
+    {
+        memset(slots, 0, sizeof(slots));
+        const size_t count = sizeof(bogusNameTable) / sizeof(bogusNameTable[0]);
+        for (size_t i = 0; i < count; i++) {
+            uint32_t slot = HashChannelName(bogusNameTable[i]) & TABLE_MASK;
+            while (slots[slot] != NULL) {
+                slot = (slot + 1) & TABLE_MASK;
+            }
+            slots[slot] = bogusNameTable[i];
+        }
+    }
+
+    bool Contains(const char *name) const
+    {
+        uint32_t slot = HashChannelName(name) & TABLE_MASK;
+        while (slots[slot] != NULL) {
+            if (!Q_stricmp(name, slots[slot])) {
+                return true;
+            }
+            slot = (slot + 1) & TABLE_MASK;
+        }
+        return false;
+    }
+};
+
 bool IsBogusChannelName(const char *name)
 {
-    int i;
+    if (!name) {
+        return false;
+    }
 
-    for (i = 0; i < sizeof(bogusNameTable) / sizeof(bogusNameTable[0]); i++) {
-        if (!Q_stricmp(name, bogusNameTable[i])) {
-            return true;
-        }
+    static const BogusChannelNameSet bogusSet;
+    if (bogusSet.Contains(name)) {
+        return true;
     }
 
     if (strstr(name, "Bip0") && !strstr(name, "Bip01") && !strstr(name, "Footsteps")) {
@@ -282,6 +353,11 @@ int ChannelNameTable::RegisterChannel(const char *name)
         return -1;
     }
 
+    int existing = FindChannelNumHashed(name);
+    if (existing >= 0) {
+        return existing;
+    }
+
     if (FindIndexFromName(name, &index)) {
         return m_Channels[index].channelNum;
     }
@@ -301,6 +377,7 @@ int ChannelNameTable::RegisterChannel(const char *name)
         SetChannelName(&m_Channels[m_iNumChannels], name);
         m_Channels[m_iNumChannels].channelNum = m_iNumChannels;
         SortIntoTable(index);
+        InsertChannelHash(m_Channels[index].name, m_Channels[index].channelNum);
         return m_iNumChannels++;
     }
 }

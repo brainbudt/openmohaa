@@ -22,9 +22,93 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 // tiki_parse.cpp : TIKI Script
 
+#include <stdint.h>
+#include <list>
+#include <string>
+#include <unordered_map>
 #include "../qcommon/q_shared.h"
 #include "../qcommon/qcommon.h"
 #include "../corepp/tiki.h"
+
+namespace {
+
+constexpr size_t TIKI_SCRIPT_CACHE_MAX_BYTES       = 16u * 1024u * 1024u;
+constexpr size_t TIKI_SCRIPT_CACHE_MAX_ENTRY_BYTES = 2u * 1024u * 1024u;
+
+struct TikiScriptCacheEntry {
+    std::string key;
+    std::string data;
+    bool        isLoose;
+};
+
+struct TikiScriptFileCache {
+    std::list<TikiScriptCacheEntry>                                      lru;
+    std::unordered_map<std::string, std::list<TikiScriptCacheEntry>::iterator> index;
+    size_t                                                               totalBytes   = 0;
+    uint64_t                                                             manifestHash = 0;
+    bool                                                                 hasManifest  = false;
+
+    void Clear()
+    {
+        index.clear();
+        lru.clear();
+        totalBytes = 0;
+    }
+
+    void EvictLoose()
+    {
+        for (auto it = lru.begin(); it != lru.end();) {
+            if (it->isLoose) {
+                totalBytes -= it->data.size();
+                index.erase(it->key);
+                it = lru.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void TrimToBudget(size_t budget)
+    {
+        while (totalBytes > budget && !lru.empty()) {
+            auto last = std::prev(lru.end());
+            totalBytes -= last->data.size();
+            index.erase(last->key);
+            lru.pop_back();
+        }
+    }
+};
+
+TikiScriptFileCache& GetTikiScriptFileCache()
+{
+    static TikiScriptFileCache cache;
+    return cache;
+}
+
+void NormalizeTikiScriptPath(const char *name, std::string& out)
+{
+    out.clear();
+    if (!name) {
+        return;
+    }
+
+    while (*name == '/' || *name == '\\') {
+        ++name;
+    }
+
+    out.reserve(strlen(name));
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+        unsigned char c = *p;
+        if (c == '\\') {
+            c = '/';
+        } else if (c >= 'A' && c <= 'Z') {
+            c = (unsigned char)(c + ('a' - 'A'));
+        }
+        out.push_back((char)c);
+    }
+}
+
+} // namespace
 
 TikiScript *TikiScript::currentScript;
 
@@ -1157,6 +1241,21 @@ void TikiScript::Parse(char *data, int length, const char *name)
     strncpy(filename, name, TIKI_MAXTOKEN);
 }
 
+void TikiScript::ClearFileCache(bool forceClear)
+{
+    TikiScriptFileCache& cache = GetTikiScriptFileCache();
+    if (forceClear) {
+        cache.Clear();
+        cache.hasManifest = false;
+        return;
+    }
+
+    cache.EvictLoose();
+    if (cache.totalBytes > TIKI_SCRIPT_CACHE_MAX_BYTES) {
+        cache.TrimToBudget(TIKI_SCRIPT_CACHE_MAX_BYTES);
+    }
+}
+
 /*
 ==============
 =
@@ -1171,6 +1270,83 @@ qboolean TikiScript::LoadFile(const char *name, qboolean quiet)
 
     Close();
 
+    if (name && name[0] && FS_Initialized()) {
+        TikiScriptFileCache& cache           = GetTikiScriptFileCache();
+        const uint64_t       currentManifest = TIKI_GetSessionManifestHash();
+        if (!cache.hasManifest || cache.manifestHash != currentManifest) {
+            cache.Clear();
+            cache.manifestHash = currentManifest;
+            cache.hasManifest  = true;
+        }
+
+        std::string key;
+        NormalizeTikiScriptPath(name, key);
+
+        auto it = cache.index.find(key);
+        if (it != cache.index.end()) {
+            cache.lru.splice(cache.lru.begin(), cache.lru, it->second);
+            const std::string& cachedData = it->second->data;
+            length                        = (int)cachedData.size();
+            buffer                        = (char *)TIKI_Alloc((size_t)length + 1);
+            if (length > 0) {
+                memcpy(buffer, cachedData.data(), (size_t)length);
+            }
+            buffer[length] = 0;
+
+            Parse(buffer, length, name);
+            releaseBuffer = true;
+
+            if (error) {
+                return false;
+            }
+
+            return true;
+        }
+
+        length = TIKI_ReadFileEx(name, (void **)&buf, quiet);
+
+        if (length < 0) {
+            if (!quiet) {
+                TIKI_DPrintf("Tiki:LoadFile Couldn't load %s\n", name);
+            }
+            return false;
+        }
+
+        // create our own space
+        buffer = (char *)TIKI_Alloc((size_t)length + 1);
+        // copy the file over to our space
+        if (length > 0) {
+            memcpy(buffer, buf, (size_t)length);
+        }
+        buffer[length] = 0;
+
+        if ((size_t)length <= TIKI_SCRIPT_CACHE_MAX_ENTRY_BYTES) {
+            char looseDate[128];
+            char looseSize[128];
+            FS_FileTime(name, looseDate, looseSize);
+            const bool isLoose = (FS_FileIsInPAK(name, NULL) != 1) || (looseDate[0] != '\0');
+
+            if (cache.totalBytes + (size_t)length > TIKI_SCRIPT_CACHE_MAX_BYTES) {
+                cache.TrimToBudget(TIKI_SCRIPT_CACHE_MAX_BYTES - (size_t)length);
+            }
+            cache.lru.push_front(TikiScriptCacheEntry {key, std::string(buf, (size_t)length), isLoose});
+            cache.index[cache.lru.front().key] = cache.lru.begin();
+            cache.totalBytes += (size_t)length;
+        }
+
+        // free the file
+        TIKI_FreeFile(buf);
+
+        Parse(buffer, length, name);
+        releaseBuffer = true;
+
+        if (error) {
+            return false;
+        }
+
+        return true;
+    }
+
     length = TIKI_ReadFileEx(name, (void **)&buf, quiet);
 
     if (length < 0) {
@@ -1181,9 +1357,11 @@ qboolean TikiScript::LoadFile(const char *name, qboolean quiet)
     }
 
     // create our own space
-    buffer = (char *)TIKI_Alloc(length + 1);
+    buffer = (char *)TIKI_Alloc((size_t)length + 1);
     // copy the file over to our space
-    memcpy(buffer, buf, length);
+    if (length > 0) {
+        memcpy(buffer, buf, (size_t)length);
+    }
     buffer[length] = 0;
     // free the file
     TIKI_FreeFile(buf);

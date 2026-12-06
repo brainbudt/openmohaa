@@ -137,6 +137,9 @@ Sys_GetWholeClipboard
 const char* Sys_GetWholeClipboard(void)
 {
 #ifndef DEDICATED
+    if (Sys_IsHeadless()) {
+        return NULL;
+    }
     static char text[64 * 1024 + 1];
     char *cliptext = SDL_GetClipboardText();
     if (!cliptext) {
@@ -163,6 +166,9 @@ Sys_SetClipboard
 void Sys_SetClipboard(const char *contents)
 {
 #ifndef DEDICATED
+    if (Sys_IsHeadless()) {
+        return;
+    }
     if (!contents || !contents[0]) {
         return;
     }

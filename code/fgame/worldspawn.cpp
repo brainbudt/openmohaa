@@ -1057,18 +1057,13 @@ Listener *World::GetScriptTarget(str targetname)
 
 TargetList *World::GetExistingTargetList(const str& targetname)
 {
-    TargetList *targetList;
-    int         i;
-
     if (!targetname.length()) {
         return NULL;
     }
 
-    for (i = m_targetListContainer.NumObjects(); i > 0; i--) {
-        targetList = m_targetListContainer.ObjectAt(i);
-        if (targetname == targetList->targetname) {
-            return targetList;
-        }
+    const auto it = m_targetListIndex.find(targetname);
+    if (it != m_targetListIndex.end()) {
+        return m_targetListContainer.ObjectAt(it->second);
     }
 
     return NULL;
@@ -1076,24 +1071,20 @@ TargetList *World::GetExistingTargetList(const str& targetname)
 
 TargetList *World::GetTargetList(str& targetname)
 {
-    TargetList *targetList;
-    int         i;
-
     if (!targetname.length()) {
         // Fixed in OPM
         //  Don't create a targetlist for the empty target name
         return NULL;
     }
 
-    for (i = m_targetListContainer.NumObjects(); i > 0; i--) {
-        targetList = m_targetListContainer.ObjectAt(i);
-        if (targetname == targetList->targetname) {
-            return targetList;
-        }
+    const auto it = m_targetListIndex.find(targetname);
+    if (it != m_targetListIndex.end()) {
+        return m_targetListContainer.ObjectAt(it->second);
     }
 
-    targetList = new TargetList(targetname);
-    m_targetListContainer.AddObject(targetList);
+    TargetList *targetList = new TargetList(targetname);
+    const int   idx        = m_targetListContainer.AddObject(targetList);
+    m_targetListIndex.emplace(targetList->targetname, idx);
 
     return targetList;
 }
@@ -1164,6 +1155,7 @@ void World::FreeTargetList()
     }
 
     m_targetListContainer.FreeObjectList();
+    m_targetListIndex.clear();
 }
 
 void World::Archive(Archiver& arc)
@@ -1177,11 +1169,19 @@ void World::Archive(Archiver& arc)
         str targetname;
 
         arc.ArchiveInteger(&num);
+        if (arc.NoErrors() && num > 0) {
+            const int reserveHint = num < 65536 ? num : 65536;
+            m_targetListContainer.Resize(m_targetListContainer.NumObjects() + reserveHint);
+            m_targetListIndex.reserve(static_cast<size_t>(m_targetListContainer.NumObjects() + reserveHint));
+        }
         for (i = 1; i <= num; i++) {
             arc.ArchiveString(&targetname);
 
-            targetList = new TargetList(targetname);
-            m_targetListContainer.AddObject(targetList);
+            targetList    = new TargetList(targetname);
+            const int idx = m_targetListContainer.AddObject(targetList);
+            if (targetname.length()) {
+                m_targetListIndex[targetList->targetname] = idx;
+            }
 
             arc.ArchiveObjectPosition((LightClass *)&targetList->list);
             arc.ArchiveInteger(&num2);

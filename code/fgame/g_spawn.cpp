@@ -38,6 +38,30 @@ CLASS_DECLARATION(Class, SpawnArgs, NULL) {
 
 Container<SafePtr<Listener>> g_spawnlist;
 
+static int s_spawnsSinceCompact = 0;
+
+static void CompactSpawnList()
+{
+    const int num      = g_spawnlist.NumObjects();
+    int       writeIdx = 1;
+
+    for (int readIdx = 1; readIdx <= num; readIdx++) {
+        const SafePtr<Listener>& entry = g_spawnlist.ObjectAt(readIdx);
+        if (entry != NULL) {
+            if (writeIdx != readIdx) {
+                g_spawnlist.SetObjectAt(writeIdx, entry);
+            }
+            writeIdx++;
+        }
+    }
+
+    for (int i = num; i >= writeIdx; i--) {
+        g_spawnlist.RemoveObjectAt(i);
+    }
+
+    s_spawnsSinceCompact = 0;
+}
+
 SpawnArgs::SpawnArgs() {}
 
 SpawnArgs::SpawnArgs(SpawnArgs& otherlist)
@@ -400,13 +424,15 @@ Listener *SpawnArgs::SpawnInternal(void)
         obj = (Listener *)cls->newInstance();
     }
 
-    for (int i = g_spawnlist.NumObjects(); i > 0; i--) {
-        if (g_spawnlist.ObjectAt(i) == NULL) {
-            g_spawnlist.RemoveObjectAt(i);
-        }
+    // Amortized O(1) compaction: preserve spawn order without scanning the full
+    // spawnlist on every entity spawn.
+    if (g_spawnlist.NumObjects() > 0 && g_spawnlist.NumObjects() >= g_spawnlist.MaxObjects()
+        && s_spawnsSinceCompact >= (g_spawnlist.NumObjects() / 2 + 1)) {
+        CompactSpawnList();
     }
 
     g_spawnlist.AddObject(obj);
+    s_spawnsSinceCompact++;
 
     // post spawnarg events
     for (i = 0; i < NumArgs(); i++) {

@@ -17,7 +17,6 @@
 | `code/qcommon`               | Global shared subsystems (math, filesystem, collision, networking, memory)                                                 |
 | `code/renderercommon`        | Shared OpenGL renderer utilities (image decoding, skeletal transform helpers)                                              |
 | `code/renderergl1`           | Legacy OpenGL 1 renderer (`renderer_opengl1`)                                                                              |
-| `code/renderergl2`           | Modern OpenGL 2 shader renderer (`renderer_opengl2`)                                                                       |
 | `code/script`                | Morpheus script compiler and VM                                                                                            |
 | `code/sdl`                   | SDL2 windowing, input, and OpenGL context backend                                                                          |
 | `code/server`                | Server code (networking, snapshots, client handling)                                                                       |

@@ -4,7 +4,14 @@ use std::mem::MaybeUninit;
 use crc32fast::Hasher;
 use flate2::{Decompress, FlushDecompress, Status};
 
-use crate::{Entry, StorageMethod, invalid};
+use crate::{StorageMethod, invalid};
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EntrySpec {
+    pub method: StorageMethod,
+    pub size: usize,
+    pub crc32: u32,
+}
 
 /// A reader over one entry. Stored reads copy directly from the mapped archive.
 /// Deflate streams verify CRC and size at EOF and when first sought backwards.
@@ -22,15 +29,15 @@ enum Contents<'a> {
 }
 
 impl<'a> MohaaReader<'a> {
-    pub(crate) fn new(entry: &'a Entry, data: &'a [u8]) -> Self {
-        let contents = match entry.method {
+    pub(crate) fn new(spec: EntrySpec, data: &'a [u8]) -> Self {
+        let contents = match spec.method {
             StorageMethod::Stored => Contents::Stored(data),
-            StorageMethod::Deflate => Contents::Streaming(Inflater::new(entry, data)),
+            StorageMethod::Deflate => Contents::Streaming(Inflater::new(spec, data)),
         };
         Self {
             contents,
             position: 0,
-            size: entry.size as u64,
+            size: spec.size as u64,
         }
     }
 
@@ -85,10 +92,10 @@ impl Seek for MohaaReader<'_> {
                     // Replay once into the final buffer. Forward-only readers never
                     // allocate it, and random readers never replay a second time.
                     self.contents =
-                        Contents::Buffered(read_all(stream.entry, stream.input, &mut None)?);
+                        Contents::Buffered(read_all(stream.spec, stream.input, &mut None)?);
                 } else {
                     // Bound memory on oversized entries by restarting the stream.
-                    *stream = Inflater::new(stream.entry, stream.input);
+                    *stream = Inflater::new(stream.spec, stream.input);
                     self.position = 0;
                     let mut discard = [MaybeUninit::uninit(); 65536];
                     while stream.decoder.total_out() < target_in_entry {
@@ -116,17 +123,17 @@ impl Seek for MohaaReader<'_> {
 }
 
 pub(crate) fn read_all(
-    entry: &Entry,
+    spec: EntrySpec,
     data: &[u8],
     worker: &mut Option<Decompress>,
 ) -> io::Result<Vec<u8>> {
-    if entry.method == StorageMethod::Stored {
-        verify_crc(entry, crc32fast::hash(data))?;
+    if spec.method == StorageMethod::Stored {
+        verify_crc(spec, crc32fast::hash(data))?;
         return Ok(data.to_vec());
     }
     let mut output = Vec::new();
     output
-        .try_reserve_exact(entry.size)
+        .try_reserve_exact(spec.size)
         .map_err(io::Error::other)?;
     // A whole-entry decode can write to spare capacity directly.
     let decoder = match worker {
@@ -139,23 +146,23 @@ pub(crate) fn read_all(
     let status = decoder
         .decompress_vec(data, &mut output, FlushDecompress::Finish)
         .map_err(|_| invalid("invalid PK3 deflate stream"))?;
-    verify_end(entry, data, decoder, status)?;
-    verify_crc(entry, crc32fast::hash(&output))?;
+    verify_end(spec, data, decoder, status)?;
+    verify_crc(spec, crc32fast::hash(&output))?;
     Ok(output)
 }
 
 pub(crate) fn read_into(
-    entry: &Entry,
+    spec: EntrySpec,
     data: &[u8],
     output: &mut [MaybeUninit<u8>],
 ) -> io::Result<()> {
-    if output.len() != entry.size {
+    if output.len() != spec.size {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "incorrect PK3 output buffer size",
         ));
     }
-    match entry.method {
+    match spec.method {
         StorageMethod::Stored => {
             output.write_copy_of_slice(data);
         }
@@ -164,15 +171,15 @@ pub(crate) fn read_into(
             let status = decoder
                 .decompress_uninit(data, output, FlushDecompress::Finish)
                 .map_err(|_| invalid("invalid PK3 deflate stream"))?;
-            verify_end(entry, data, &decoder, status)?;
+            verify_end(spec, data, &decoder, status)?;
         }
     }
     // Stored copied the entire entry, or verify_end checked total_out == output.len().
-    verify_crc(entry, crc32fast::hash(unsafe { output.assume_init_ref() }))
+    verify_crc(spec, crc32fast::hash(unsafe { output.assume_init_ref() }))
 }
 
 struct Inflater<'a> {
-    entry: &'a Entry,
+    spec: EntrySpec,
     input: &'a [u8],
     decoder: Decompress,
     crc: Hasher,
@@ -181,9 +188,9 @@ struct Inflater<'a> {
 }
 
 impl<'a> Inflater<'a> {
-    fn new(entry: &'a Entry, input: &'a [u8]) -> Self {
+    fn new(spec: EntrySpec, input: &'a [u8]) -> Self {
         Self {
-            entry,
+            spec,
             input,
             decoder: Decompress::new(false),
             crc: Hasher::new(),
@@ -207,7 +214,7 @@ impl<'a> Inflater<'a> {
 
     fn read_chunk(&mut self, output: &mut [MaybeUninit<u8>]) -> io::Result<usize> {
         let before = self.decoder.total_out() as usize;
-        let limit = output.len().min(self.entry.size - before);
+        let limit = output.len().min(self.spec.size - before);
         let mut status = Status::Ok;
         let mut written = 0;
         if limit != 0 {
@@ -220,20 +227,20 @@ impl<'a> Inflater<'a> {
                 .update(unsafe { output[..written].assume_init_ref() });
         }
 
-        if self.decoder.total_out() == self.entry.size as u64 {
+        if self.decoder.total_out() == self.spec.size as u64 {
             // The last byte can fill the caller's slice before the end marker.
             // An extra output byte here would exceed the central-directory size.
             while status != Status::StreamEnd {
                 status = self.step(&mut [MaybeUninit::uninit()])?;
-                if self.decoder.total_out() != self.entry.size as u64 {
+                if self.decoder.total_out() != self.spec.size as u64 {
                     return Err(invalid("PK3 deflate entry exceeds its declared size"));
                 }
             }
         }
 
         if status == Status::StreamEnd {
-            verify_end(self.entry, self.input, &self.decoder, status)?;
-            verify_crc(self.entry, self.crc.clone().finalize())?;
+            verify_end(self.spec, self.input, &self.decoder, status)?;
+            verify_crc(self.spec, self.crc.clone().finalize())?;
             self.verified = true;
         }
         Ok(written)
@@ -260,9 +267,14 @@ impl<'a> Inflater<'a> {
     }
 }
 
-fn verify_end(entry: &Entry, input: &[u8], decoder: &Decompress, status: Status) -> io::Result<()> {
+fn verify_end(
+    spec: EntrySpec,
+    input: &[u8],
+    decoder: &Decompress,
+    status: Status,
+) -> io::Result<()> {
     if status != Status::StreamEnd
-        || decoder.total_out() != entry.size as u64
+        || decoder.total_out() != spec.size as u64
         || decoder.total_in() != input.len() as u64
     {
         return Err(invalid("inconsistent PK3 deflate stream length"));
@@ -270,8 +282,8 @@ fn verify_end(entry: &Entry, input: &[u8], decoder: &Decompress, status: Status)
     Ok(())
 }
 
-fn verify_crc(entry: &Entry, actual: u32) -> io::Result<()> {
-    if actual != entry.crc32 {
+fn verify_crc(spec: EntrySpec, actual: u32) -> io::Result<()> {
+    if actual != spec.crc32 {
         return Err(invalid("PK3 entry CRC32 mismatch"));
     }
     Ok(())

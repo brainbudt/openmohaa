@@ -209,6 +209,66 @@ void *Z_TagMalloc( int size, int tag ) {
 
 /*
 ========================
+Z_TagCalloc
+========================
+*/
+#ifdef ZONE_DEBUG
+void *Z_TagCallocDebug( int size, memtag_t tag, const char *label, const char *file, int line ) {
+#else
+void *Z_TagCalloc( int size, memtag_t tag ) {
+#endif
+	memblock_t *block;
+	size_t blockSize;
+	size_t overhead = sizeof(memblock_t);
+#ifndef _DEBUG
+	overhead += sizeof(int);  // trailing memory trash tester
+#endif
+
+	if( size <= 0 )
+	{
+		Com_DPrintf( "Z_TagCalloc, Negative or zero size %d tag %i\n", size, (int)tag );
+		return NULL;
+	}
+
+	if (tag <= TAG_FREE || tag >= TAG_NUM_TOTAL_TAGS) {
+		Com_Error(ERR_FATAL, "Z_TagCalloc: invalid tag %d", (int)tag);
+		return NULL;
+	}
+
+	if ((size_t)size > SIZE_MAX - overhead - (sizeof(intptr_t) - 1)) {
+		Com_Error(ERR_FATAL, "Z_TagCalloc: allocation size overflow (%d bytes)", size);
+		return NULL;
+	}
+	blockSize = PAD((size_t)size + overhead, sizeof(intptr_t));
+	block = (memblock_t *)calloc(1, blockSize);
+	if (!block) {
+		Com_Error(ERR_FATAL, "Z_TagCalloc: failed to allocate %zu bytes", blockSize);
+		return NULL;
+	}
+	block->id = ZONEID;
+	block->size = blockSize;
+	block->next = &mem_blocks[ tag ];
+	block->prev = mem_blocks[ tag ].prev;
+	block->prev->next = block;
+	mem_blocks[ tag ].prev = block;
+
+#ifdef ZONE_DEBUG
+	block->d.label = label;
+	block->d.file = file;
+	block->d.line = line;
+	block->d.allocSize = size;
+#endif
+
+#ifndef _DEBUG
+	// marker for memory trash testing
+	*( int * )( ( byte * )block + block->size - sizeof( int ) ) = ZONEID;
+#endif
+
+	return ( void * )( ( byte * )block + sizeof( memblock_t ) );
+}
+
+/*
+========================
 Z_CheckHeap
 ========================
 */
@@ -241,11 +301,13 @@ void Z_TouchMemory( void )
 {
 	size_t i, j;
 	int k;
-	int sum;
+	volatile int sum;
 	int start, end;
 	memblock_t *block;
 
+#ifdef _DEBUG
 	Z_CheckHeap();
+#endif
 	start = Sys_Milliseconds();
 
 	sum = 0;
@@ -255,12 +317,13 @@ void Z_TouchMemory( void )
 		for( block = mem_blocks[ k ].next; block != &mem_blocks[ k ]; block = block->next )
 		{
 			j = block->size >> 2;
-			for( i = 0; i < j; i += 64 ) {				// only need to touch each page
+			for( i = 0; i < j; i += ( 4096 / sizeof( int ) ) ) {	// only need to touch each 4 KiB page
 				sum += ( ( int * )block )[ i ];
 			}
 		}
 	}
 
+	(void)sum;
 	end = Sys_Milliseconds();
 
 	Com_Printf( "Z_TouchMemory: %i msec\n", end - start );
@@ -410,16 +473,17 @@ Allocate permanent (until the hunk is cleared) memory
 */
 #ifdef HUNK_DEBUG
 void *Hunk_AllocDebug( int size, ha_pref preference, const char *label, const char *file, int line ) {
+#ifdef ZONE_DEBUG
+	return Z_TagCallocDebug( size, TAG_STATIC, label, file, line );
+#else
+	return Z_TagCalloc( size, TAG_STATIC );
+#endif
+}
 #else
 void *Hunk_Alloc( int size, ha_pref preference ) {
-#endif
-	void *ptr;
-
-	ptr = Z_TagMalloc( size, TAG_STATIC );
-	memset( ptr, 0, size );
-
-	return ptr;
+	return Z_TagCalloc( size, TAG_STATIC );
 }
+#endif
 
 /*
 =================
@@ -504,19 +568,10 @@ Z_Malloc
 */
 #ifdef ZONE_DEBUG
 void *Z_MallocDebug( int size, const char *label, const char *file, int line ) {
+	return Z_TagCallocDebug( size, TAG_GENERAL, label, file, line );
+}
 #else
 void *Z_Malloc( int size ) {
-#endif
-	void	*buf;
-	
-  //Z_CheckHeap ();	// DEBUG
-
-#ifdef ZONE_DEBUG
-	buf = Z_TagMallocDebug( size, TAG_GENERAL, label, file, line );
-#else
-	buf = Z_TagMalloc( size, TAG_GENERAL );
-#endif
-	Com_Memset( buf, 0, size );
-
-	return buf;
+	return Z_TagCalloc( size, TAG_GENERAL );
 }
+#endif

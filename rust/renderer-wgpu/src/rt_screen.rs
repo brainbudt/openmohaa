@@ -103,11 +103,22 @@ pub struct ScreenRt {
 }
 
 impl ScreenRt {
+    #[allow(dead_code)]
     pub fn new(
         d: &w::Device,
         rt: &w::BindGroupLayout,
         format: w::TextureFormat,
         samples: u32,
+    ) -> Self {
+        Self::new_with_cache(d, rt, format, samples, None)
+    }
+
+    pub fn new_with_cache(
+        d: &w::Device,
+        rt: &w::BindGroupLayout,
+        format: w::TextureFormat,
+        samples: u32,
+        cache: Option<&w::PipelineCache>,
     ) -> Self {
         let entry = |binding, ty| w::BindGroupLayoutEntry {
             binding,
@@ -211,7 +222,7 @@ impl ScreenRt {
                     ..Default::default()
                 },
                 multiview: None,
-                cache: None,
+                cache,
             })
         };
         let compose = if samples > 1 {

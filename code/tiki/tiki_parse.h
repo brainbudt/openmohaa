@@ -68,10 +68,16 @@ extern "C" {
     bool TIKI_strstr(const char *s, const char *substring);
 #endif
 
-    qboolean TIKI_ParseSetup(dloaddef_t *ld);
-    void     TIKI_ParseInitCommands(dloaddef_t *ld, dloadinitcmd_t **cmdlist, int maxcmds, int *numcmds);
-    void     TIKI_ParseInit(dloaddef_t *ld);
-    qboolean TIKI_ParseCase(dloaddef_t *ld);
+    qboolean     TIKI_ParseSetup(dloaddef_t *ld);
+    void         TIKI_ParseInitCommands(dloaddef_t *ld, dloadinitcmd_t **cmdlist, int maxcmds, int *numcmds);
+    void         TIKI_ParseInit(dloaddef_t *ld);
+    qboolean     TIKI_ParseCase(dloaddef_t *ld);
+
+    extern qboolean g_tikiLoadHasMapConditional;
+    extern qboolean g_tikiLoadHasServerTypeConditional;
+
+    int         TIKI_GetServerTypeMode(void);
+    const char *TIKI_GetCurrentMapName(void);
 
 #ifdef __cplusplus
 }

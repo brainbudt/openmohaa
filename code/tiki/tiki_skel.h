@@ -44,6 +44,10 @@ extern "C" {
     void SaveLODFile(const char *path, lodControl_t *LOD);
     void GetLODFile(skelcache_t *cache);
 
+    void TIKI_MarkAllSkelsStandby(void);
+    void TIKI_MarkSkelActive(int index);
+    void TIKI_PurgeStandbySkels(void);
+
 #ifdef __cplusplus
 }
 #endif

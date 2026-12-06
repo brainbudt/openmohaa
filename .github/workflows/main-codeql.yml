@@ -50,7 +50,7 @@ jobs:
     - name: Install required packages
       run: |
         sudo apt-get update
-        sudo apt-get install -y --no-install-recommends libopenal-dev libpulse-dev portaudio19-dev libasound2-dev libjack-dev libpipewire-0.3-dev qtbase5-dev libdbus-1-dev
+        sudo apt-get install -y --no-install-recommends pkg-config libopenal-dev libcurl4-openssl-dev zlib1g-dev libjpeg-turbo8-dev libopus-dev libpulse-dev portaudio19-dev libasound2-dev libjack-dev libpipewire-0.3-dev qtbase5-dev libdbus-1-dev
 
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable

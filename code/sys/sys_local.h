@@ -59,8 +59,11 @@ char *Sys_BinaryPathRelative( const char *relative );
 
 #ifdef __APPLE__
 char *Sys_StripAppBundle( char *pwd );
+void Sys_MacConfigureHeadlessApp( void );
 #endif
 
+qboolean Sys_IsHeadless( void );
+void Sys_InitHeadless( int argc, char **argv );
 int64_t Sys_Microseconds(void);
 void Sys_GLimpSafeInit( void );
 void Sys_GLimpInit( void );
@@ -79,10 +82,6 @@ qboolean Sys_SetMaxFileLimit( void );
 
 #ifdef PROTOCOL_HANDLER
 char *Sys_ParseProtocolUri( const char *uri );
-#endif
-
-#ifdef USE_AUTOUPDATER
-void Sys_LaunchAutoupdater(int argc, char **argv);
 #endif
 
 #include "new/sys_local_new.h"

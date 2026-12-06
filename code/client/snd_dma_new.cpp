@@ -28,6 +28,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #    include "mohaa_rust_audio.h"
 #endif
 
+#include <string>
+#include <unordered_map>
+
 typedef struct {
     vec3_t origin;
     vec3_t velocity;
@@ -54,6 +57,48 @@ cvar_t *s_musicVolume;
 cvar_t *s_ambientVolume;
 
 sfx_info_t sfx_infos[MAX_SFX_INFOS];
+
+static std::unordered_map<std::string, int> s_sfxInfoMap;
+
+static std::string S_LowercaseSfxKey(const char *str)
+{
+    std::string key;
+    if (!str) {
+        return key;
+    }
+    key.reserve(strlen(str));
+    for (const unsigned char *p = (const unsigned char *)str; *p; ++p) {
+        key.push_back((char)tolower(*p));
+    }
+    return key;
+}
+
+void S_BuildSfxInfoMap(void)
+{
+    s_sfxInfoMap.clear();
+    if (number_of_sfx_infos <= 1) {
+        return;
+    }
+
+    s_sfxInfoMap.reserve((size_t)(number_of_sfx_infos - 1));
+    for (int i = 1; i < number_of_sfx_infos; i++) {
+        if (!sfx_infos[i].name[0]) {
+            continue;
+        }
+        // Preserve the first matching index, identical to the original linear scan.
+        s_sfxInfoMap.emplace(S_LowercaseSfxKey(sfx_infos[i].name), i);
+    }
+}
+
+static int S_FindSfxInfoIndex(const char *name)
+{
+    if (!name || !name[0] || s_sfxInfoMap.empty()) {
+        return 0;
+    }
+
+    auto it = s_sfxInfoMap.find(S_LowercaseSfxKey(name));
+    return (it != s_sfxInfoMap.end()) ? it->second : 0;
+}
 
 sfx_t s_knownSfx[MAX_SFX];
 int   s_numSfx;
@@ -103,9 +148,11 @@ void S_Init(qboolean full_startup)
 
     iStart = Sys_Milliseconds();
 
-    s_volume         = Cvar_Get("s_volume", "0.9", CVAR_ARCHIVE);
-    s_musicVolume    = Cvar_Get("s_musicvolume", "0.9", CVAR_ARCHIVE);
-    s_ambientVolume  = Cvar_Get("s_ambientvolume", "1.00", CVAR_ARCHIVE);
+    const qboolean headless = Sys_IsHeadless();
+
+    s_volume         = Cvar_Get("s_volume", headless ? "0" : "0.9", CVAR_ARCHIVE);
+    s_musicVolume    = Cvar_Get("s_musicvolume", headless ? "0" : "0.9", CVAR_ARCHIVE);
+    s_ambientVolume  = Cvar_Get("s_ambientvolume", headless ? "0" : "1.00", CVAR_ARCHIVE);
     s_separation     = Cvar_Get("s_separation", "0.5", CVAR_ARCHIVE);
     s_khz            = Cvar_Get("s_khz", "44", CVAR_ARCHIVE | CVAR_SOUND_LATCH);
     s_loadas8bit     = Cvar_Get("s_loadas8bit", "0", CVAR_ARCHIVE | CVAR_LATCH);
@@ -186,6 +233,7 @@ void S_Shutdown(qboolean full_shutdown)
         }
 
         s_numSfx = 0;
+        s_sfxInfoMap.clear();
 #ifdef USE_RUST_CORE
         mohaa_audio_reset();
 #endif
@@ -338,6 +386,7 @@ S_DefaultSound
 void S_DefaultSound(sfx_t *sfx)
 {
     sfx->data = NULL;
+    sfx->iFlags &= ~SFX_FLAG_DEFERRED;
     sfx->iFlags |= SFX_FLAG_DEFAULT_SOUND;
 }
 
@@ -381,6 +430,46 @@ qboolean S_IsSoundRegistered(const char *name)
 
 /*
 ==============
+S_EnsureSoundLoaded
+==============
+*/
+qboolean S_EnsureSoundLoaded(sfx_t *sfx)
+{
+    if (!sfx) {
+        return qfalse;
+    }
+
+    if (!(sfx->iFlags & SFX_FLAG_DEFERRED)) {
+        return (sfx->data != NULL || sfx->buffer != 0 || (sfx->iFlags & SFX_FLAG_STREAMED)) ? qtrue : qfalse;
+    }
+
+    sfx->iFlags &= ~SFX_FLAG_DEFERRED;
+
+    if (sfx->iFlags & SFX_FLAG_STREAMED) {
+        sfx->length      = 5000;
+        sfx->width       = 1;
+        sfx->time_length = 5000.0f;
+        sfx->data        = NULL;
+        sfx->iFlags &= ~SFX_FLAG_DEFAULT_SOUND;
+        return qtrue;
+    }
+
+    if (!S_LoadSound(sfx->name, sfx, qfalse, qtrue)) {
+        Com_DPrintf("Couldn't load sound: %s\n", sfx->name);
+        sfx->iFlags &= ~(SFX_FLAG_MP3 | SFX_FLAG_NULL);
+        if (!S_LoadSound("sound/default.wav", sfx, qfalse, qtrue)) {
+            Com_DPrintf("Couldn't load sound: sound/default.wav\n");
+            sfx->iFlags |= SFX_FLAG_DEFAULT_SOUND;
+            return qfalse;
+        }
+    }
+
+    sfx->iFlags &= ~SFX_FLAG_DEFAULT_SOUND;
+    return qtrue;
+}
+
+/*
+==============
 S_RegisterSound
 ==============
 */
@@ -388,10 +477,13 @@ sfxHandle_t S_RegisterSound(const char *name, int streamed, qboolean force_load)
 {
     char   szCacheName[MAX_QPATH];
     sfx_t *sfx;
-    int    i;
 
     if (!s_bSoundStarted) {
-        Com_Printf("ERROR:  Trying to register sound %s when soundsystem hasn't started.\n", name);
+        if (Sys_IsHeadless() || !Cvar_VariableIntegerValue("s_initsound")) {
+            Com_DPrintf("ERROR:  Trying to register sound %s when soundsystem hasn't started.\n", name);
+        } else {
+            Com_Printf("ERROR:  Trying to register sound %s when soundsystem hasn't started.\n", name);
+        }
         return 0;
     }
 
@@ -409,25 +501,75 @@ sfxHandle_t S_RegisterSound(const char *name, int streamed, qboolean force_load)
         return 0;
     }
 
-    if (!sfx->data) {
-        if (!S_LoadSound(sfx->name, sfx, streamed, force_load)) {
+    if (sfx->iFlags & SFX_FLAG_STREAMED) {
+        return sfx - s_knownSfx;
+    }
+
+    if (sfx->iFlags & SFX_FLAG_DEFERRED) {
+        if (streamed) {
+            sfx->iFlags &= ~SFX_FLAG_DEFERRED;
+            if (!S_LoadSound(sfx->name, sfx, streamed, force_load)) {
+                Com_DPrintf("Couldn't load sound: %s\n", sfx->name);
+                if (!S_LoadSound("sound/default.wav", sfx, streamed, 0)) {
+                    Com_DPrintf("Couldn't load sound: sound/default.wav\n");
+                    sfx->iFlags |= SFX_FLAG_DEFAULT_SOUND;
+                    return 0;
+                }
+            }
+            sfx->iFlags &= ~SFX_FLAG_DEFAULT_SOUND;
+            sfx->sfx_info_index = S_FindSfxInfoIndex(sfx->name);
+        } else if (force_load) {
+            if (!S_EnsureSoundLoaded(sfx)) {
+                return 0;
+            }
+        }
+        return sfx - s_knownSfx;
+    }
+
+    if (!sfx->data && !sfx->buffer) {
+        if (!streamed && !force_load) {
+            if (sfx->iFlags & SFX_FLAG_DEFAULT_SOUND) {
+                return 0;
+            }
+
+            if (sfx->name[0] != '*' && FS_ReadFileEx(sfx->name, NULL, qtrue) > 0) {
+                char tempName[MAX_RES_NAME + 1];
+
+                sfx->iFlags &= ~SFX_FLAG_DEFAULT_SOUND;
+                sfx->iFlags |= SFX_FLAG_DEFERRED;
+                if (strstr(sfx->name, ".mp3")) {
+                    sfx->iFlags |= SFX_FLAG_MP3;
+                } else if (strstr(sfx->name, "sound/null.wav")) {
+                    sfx->iFlags |= SFX_FLAG_NULL;
+                }
+                sfx->data           = NULL;
+                sfx->sfx_info_index = S_FindSfxInfoIndex(sfx->name);
+
+                Com_sprintf(tempName, sizeof(tempName), "k%s", sfx->name);
+                UI_LoadResource(tempName);
+
+                return sfx - s_knownSfx;
+            }
+
             Com_DPrintf("Couldn't load sound: %s\n", sfx->name);
             if (!S_LoadSound("sound/default.wav", sfx, streamed, 0)) {
                 Com_DPrintf("Couldn't load sound: sound/default.wav\n");
                 sfx->iFlags |= SFX_FLAG_DEFAULT_SOUND;
                 return 0;
             }
+        } else {
+            if (!S_LoadSound(sfx->name, sfx, streamed, force_load)) {
+                Com_DPrintf("Couldn't load sound: %s\n", sfx->name);
+                if (!S_LoadSound("sound/default.wav", sfx, streamed, 0)) {
+                    Com_DPrintf("Couldn't load sound: sound/default.wav\n");
+                    sfx->iFlags |= SFX_FLAG_DEFAULT_SOUND;
+                    return 0;
+                }
+            }
         }
 
         sfx->iFlags &= ~SFX_FLAG_DEFAULT_SOUND;
-        sfx->sfx_info_index = 0;
-
-        for (i = 0; i < number_of_sfx_infos; i++) {
-            if (!Q_stricmp(sfx->name, sfx_infos[i].name)) {
-                sfx->sfx_info_index = i;
-                break;
-            }
-        }
+        sfx->sfx_info_index = S_FindSfxInfoIndex(sfx->name);
     }
 
     return sfx - s_knownSfx;
@@ -440,6 +582,11 @@ S_GetSoundTime
 */
 float S_GetSoundTime(sfxHandle_t handle)
 {
+    if (handle <= 0 || handle >= s_numSfx) {
+        return 0.0f;
+    }
+
+    S_EnsureSoundLoaded(&s_knownSfx[handle]);
     return s_knownSfx[handle].time_length;
 }
 
@@ -820,6 +967,9 @@ void S_SoundList()
         sfx = &s_knownSfx[i];
 
         if (sfx->registration_sequence) {
+            if (sfx->iFlags & SFX_FLAG_DEFERRED) {
+                S_EnsureSoundLoaded(sfx);
+            }
             size = sfx->length * sfx->width;
             total += size;
             Com_Printf("(%2db) %6i : %s\n", sfx->width * 8, size, sfx->name);

@@ -24,8 +24,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #pragma once
 
-#define MAX_SKELETOR_CHANNELS 2560 // Limit was 2048 before 2.30
-#define MAX_CHANNEL_NAME      32
+#define MAX_SKELETOR_CHANNELS  2560 // Limit was 2048 before 2.30
+#define MAX_CHANNEL_NAME       32
+#define CHANNEL_NAME_HASH_SIZE 8192
 
 typedef struct ChannelName_s {
     char  name[MAX_CHANNEL_NAME];
@@ -39,6 +40,7 @@ class ChannelNameTable
     short int     m_iNumChannels;
     ChannelName_t m_Channels[MAX_SKELETOR_CHANNELS];
     short int     m_lookup[MAX_SKELETOR_CHANNELS];
+    short int     m_hashTable[CHANNEL_NAME_HASH_SIZE];
 
 public:
     ChannelNameTable();
@@ -47,11 +49,13 @@ public:
     int         FindNameLookup(const char *name);
     void        PrintContents();
     const char *FindName(int index);
-    int         NumChannels() const;
+    int         NumChannels() const { return m_iNumChannels; }
 
 private:
     const char *FindNameFromLookup(int index);
     bool        FindIndexFromName(const char *name, int *indexPtr);
+    int         FindChannelNumHashed(const char *name) const;
+    void        InsertChannelHash(const char *name, short channelNum);
     void        SortIntoTable(int index);
     void        CopyChannel(ChannelName_t *dest, const ChannelName_t *source);
     void        SetChannelName(ChannelName_t *channel, const char *newName);
@@ -72,6 +76,7 @@ typedef struct {
     short int     m_iNumChannels;
     ChannelName_t m_Channels[MAX_SKELETOR_CHANNELS];
     short int     m_lookup[MAX_SKELETOR_CHANNELS];
+    short int     m_hashTable[CHANNEL_NAME_HASH_SIZE];
 } ChannelNameTable;
 
 #endif

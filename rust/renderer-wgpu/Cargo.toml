@@ -16,6 +16,10 @@ wgpu = { version = "24", default-features = false, features = ["wgsl"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "tga", "png", "dds"] }
 pollster = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
+rayon = "1.12"
+memmap2 = "0.9"
+blake3 = "1.8"
+crc32fast = "1.5"
 
 [build-dependencies]
 cc = "1"

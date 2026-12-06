@@ -47,29 +47,6 @@ void SNDDMA_Submit(void)
 {
 }
 
-#ifdef USE_VOIP
-void SNDDMA_StartCapture(void)
-{
-}
-
-int SNDDMA_AvailableCaptureSamples(void)
-{
-	return 0;
-}
-
-void SNDDMA_Capture(int samples, byte *data)
-{
-}
-
-void SNDDMA_StopCapture(void)
-{
-}
-
-void SNDDMA_MasterGain( float val )
-{
-}
-#endif
-
 void SNDDMA_Activate(void) {
 }
 
@@ -80,16 +57,8 @@ int S_IsSoundPlaying( int channel_number, const char *sfxName ){
 	return 0;
 }
 
-#if defined(NO_MODERN_DMA) && NO_MODERN_DMA
-void S_StartLocalSound(sfxHandle_t sfx, int channelNum) {
-}
-sfxHandle_t S_RegisterSound(const char* sample, qboolean compressed) {
-	return 0;
-}
-#else
 void S_StartLocalSound(const char* sound_name, qboolean force_load) {
 }
 sfxHandle_t S_RegisterSound(const char* name, int streamed, qboolean force_load) {
 	return 0;
 }
-#endif

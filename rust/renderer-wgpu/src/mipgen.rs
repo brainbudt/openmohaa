@@ -13,7 +13,12 @@ pub struct MipGenerator {
 }
 
 impl MipGenerator {
+    #[allow(dead_code)]
     pub fn new(device: &w::Device) -> Self {
+        Self::new_with_cache(device, None)
+    }
+
+    pub fn new_with_cache(device: &w::Device, cache: Option<&w::PipelineCache>) -> Self {
         let layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
             label: Some("mipgen input"),
             entries: &[w::BindGroupLayoutEntry {
@@ -53,7 +58,7 @@ impl MipGenerator {
                     targets: &[Some(FORMAT.into())],
                 }),
                 multiview: None,
-                cache: None,
+                cache,
             })
         };
         Self {
@@ -134,6 +139,256 @@ impl MipGenerator {
 #[allow(dead_code)]
 pub fn has_transparency(rgba: &[u8]) -> bool {
     rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255)
+}
+
+/// Full precomputed RGBA8 mipmap chain for a 2D texture, stored contiguously for
+/// direct `queue.write_texture` upload and zero-copy `.mcache` / `.tcache` storage.
+#[derive(Clone, Debug)]
+pub struct CpuMipChain {
+    pub width: u32,
+    pub height: u32,
+    pub mip_count: u32,
+    /// Relative byte offsets into `data` (`len == mip_count + 1`, last == `data.len()`).
+    pub mip_offsets: Vec<u32>,
+    /// Contiguous RGBA8 pixels for mip levels `0..mip_count`.
+    pub data: Vec<u8>,
+    pub average_rgb: [f32; 3],
+    pub has_transparency: bool,
+}
+
+impl CpuMipChain {
+    /// Returns the level-0 RGBA8 bytes.
+    #[cfg(test)]
+    pub fn level0(&self) -> &[u8] {
+        let end = self.mip_offsets.get(1).copied().unwrap_or(0) as usize;
+        &self.data[..end.min(self.data.len())]
+    }
+}
+
+/// Exact integer box / alpha-weighted mip downsample matching `mipgen.wgsl` and `ref_downsample`.
+#[allow(clippy::too_many_arguments)]
+pub fn downsample_rgba_into(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    dst: &mut [u8],
+    dw: u32,
+    dh: u32,
+    alpha_weighted: bool,
+) {
+    debug_assert_eq!(src.len(), (sw as usize) * (sh as usize) * 4);
+    debug_assert_eq!(dst.len(), (dw as usize) * (dh as usize) * 4);
+
+    if sw == dw.saturating_mul(2) && sh == dh.saturating_mul(2) {
+        let src_stride = (sw as usize) * 4;
+        let dst_stride = (dw as usize) * 4;
+        let dw_usize = dw as usize;
+        if !alpha_weighted {
+            for y in 0..dh as usize {
+                let r0 = &src[2 * y * src_stride..(2 * y + 1) * src_stride];
+                let r1 = &src[(2 * y + 1) * src_stride..(2 * y + 2) * src_stride];
+                let out = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+                for x in 0..dw_usize {
+                    let i0 = x * 8;
+                    let i1 = i0 + 4;
+                    let o = x * 4;
+                    out[o] = ((u32::from(r0[i0])
+                        + u32::from(r0[i1])
+                        + u32::from(r1[i0])
+                        + u32::from(r1[i1])
+                        + 2)
+                        >> 2) as u8;
+                    out[o + 1] = ((u32::from(r0[i0 + 1])
+                        + u32::from(r0[i1 + 1])
+                        + u32::from(r1[i0 + 1])
+                        + u32::from(r1[i1 + 1])
+                        + 2)
+                        >> 2) as u8;
+                    out[o + 2] = ((u32::from(r0[i0 + 2])
+                        + u32::from(r0[i1 + 2])
+                        + u32::from(r1[i0 + 2])
+                        + u32::from(r1[i1 + 2])
+                        + 2)
+                        >> 2) as u8;
+                    out[o + 3] = ((u32::from(r0[i0 + 3])
+                        + u32::from(r0[i1 + 3])
+                        + u32::from(r1[i0 + 3])
+                        + u32::from(r1[i1 + 3])
+                        + 2)
+                        >> 2) as u8;
+                }
+            }
+        } else {
+            for y in 0..dh as usize {
+                let r0 = &src[2 * y * src_stride..(2 * y + 1) * src_stride];
+                let r1 = &src[(2 * y + 1) * src_stride..(2 * y + 2) * src_stride];
+                let out = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+                for x in 0..dw_usize {
+                    let i0 = x * 8;
+                    let i1 = i0 + 4;
+                    let o = x * 4;
+                    let a0 = u32::from(r0[i0 + 3]);
+                    let a1 = u32::from(r0[i1 + 3]);
+                    let a2 = u32::from(r1[i0 + 3]);
+                    let a3 = u32::from(r1[i1 + 3]);
+                    let a_sum = a0 + a1 + a2 + a3;
+                    if a_sum != 0 {
+                        let half = a_sum >> 1;
+                        for c in 0..3 {
+                            let w = u32::from(r0[i0 + c]) * a0
+                                + u32::from(r0[i1 + c]) * a1
+                                + u32::from(r1[i0 + c]) * a2
+                                + u32::from(r1[i1 + c]) * a3;
+                            out[o + c] = ((w + half) / a_sum) as u8;
+                        }
+                    } else {
+                        for c in 0..3 {
+                            let s = u32::from(r0[i0 + c])
+                                + u32::from(r0[i1 + c])
+                                + u32::from(r1[i0 + c])
+                                + u32::from(r1[i1 + c]);
+                            out[o + c] = ((s + 2) >> 2) as u8;
+                        }
+                    }
+                    out[o + 3] = ((a_sum + 2) >> 2) as u8;
+                }
+            }
+        }
+        return;
+    }
+
+    let sw_u64 = u64::from(sw);
+    let sh_u64 = u64::from(sh);
+    let dw_u64 = u64::from(dw);
+    let dh_u64 = u64::from(dh);
+    let area = sw_u64 * sh_u64;
+    let half_area = area / 2;
+    let sw_usize = sw as usize;
+    let dw_usize = dw as usize;
+    for y in 0..dh_u64 {
+        let top = y * sh_u64;
+        let bottom = (y + 1) * sh_u64;
+        let sy_start = top / dh_u64;
+        let sy_end = bottom.div_ceil(dh_u64);
+        let out_row = &mut dst[y as usize * dw_usize * 4..(y as usize + 1) * dw_usize * 4];
+        for x in 0..dw_u64 {
+            let left = x * sw_u64;
+            let right = (x + 1) * sw_u64;
+            let sx_start = left / dw_u64;
+            let sx_end = right.div_ceil(dw_u64);
+            let mut weighted = [0u64; 3];
+            let mut plain = [0u64; 3];
+            let mut alpha = 0u64;
+            for sy in sy_start..sy_end {
+                let dy = bottom.min((sy + 1) * dh_u64) - top.max(sy * dh_u64);
+                let row_off = sy as usize * sw_usize * 4;
+                for sx in sx_start..sx_end {
+                    let dx = right.min((sx + 1) * dw_u64) - left.max(sx * dw_u64);
+                    let coverage = dx * dy;
+                    let p = row_off + sx as usize * 4;
+                    let r = u64::from(src[p]);
+                    let g = u64::from(src[p + 1]);
+                    let b = u64::from(src[p + 2]);
+                    let a = u64::from(src[p + 3]);
+                    let opacity = coverage * a;
+                    alpha += opacity;
+                    if alpha_weighted {
+                        weighted[0] += opacity * r;
+                        weighted[1] += opacity * g;
+                        weighted[2] += opacity * b;
+                    }
+                    plain[0] += coverage * r;
+                    plain[1] += coverage * g;
+                    plain[2] += coverage * b;
+                }
+            }
+            let (rgb, divisor) = if alpha_weighted && alpha != 0 {
+                (weighted, alpha)
+            } else {
+                (plain, area)
+            };
+            let half = divisor / 2;
+            let o = x as usize * 4;
+            out_row[o] = ((rgb[0] + half) / divisor) as u8;
+            out_row[o + 1] = ((rgb[1] + half) / divisor) as u8;
+            out_row[o + 2] = ((rgb[2] + half) / divisor) as u8;
+            out_row[o + 3] = ((alpha + half_area) / area) as u8;
+        }
+    }
+}
+
+/// Generate a contiguous CPU mipmap chain (or single level if `mipmaps == false`)
+/// plus alpha-weighted average RGB and transparency flag in a single pass.
+pub fn generate_cpu_chain(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    mipmaps: bool,
+) -> Option<CpuMipChain> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let level0_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if rgba.len() != level0_len {
+        return None;
+    }
+    let (average_rgb, has_transparency) = crate::rt_bvh::analyze_rgba(rgba);
+    let mip_count = if mipmaps {
+        width.max(height).ilog2() + 1
+    } else {
+        1
+    };
+    let mut mip_offsets = Vec::with_capacity(mip_count as usize + 1);
+    let mut total = 0usize;
+    let mut w = width;
+    let mut h = height;
+    for _ in 0..mip_count {
+        mip_offsets.push(u32::try_from(total).ok()?);
+        let bytes = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        total = total.checked_add(bytes)?;
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    mip_offsets.push(u32::try_from(total).ok()?);
+
+    let mut data = vec![0u8; total];
+    data[..level0_len].copy_from_slice(rgba);
+
+    let mut prev_w = width;
+    let mut prev_h = height;
+    for level in 1..mip_count as usize {
+        let cur_w = (prev_w / 2).max(1);
+        let cur_h = (prev_h / 2).max(1);
+        let src_start = mip_offsets[level - 1] as usize;
+        let dst_start = mip_offsets[level] as usize;
+        let dst_end = mip_offsets[level + 1] as usize;
+        let (head, tail) = data.split_at_mut(dst_start);
+        let src_slice = &head[src_start..dst_start];
+        let dst_slice = &mut tail[..dst_end - dst_start];
+        downsample_rgba_into(
+            src_slice,
+            prev_w,
+            prev_h,
+            dst_slice,
+            cur_w,
+            cur_h,
+            has_transparency,
+        );
+        prev_w = cur_w;
+        prev_h = cur_h;
+    }
+
+    Some(CpuMipChain {
+        width,
+        height,
+        mip_count,
+        mip_offsets,
+        data,
+        average_rgb,
+        has_transparency,
+    })
 }
 
 #[cfg(test)]
@@ -364,6 +619,101 @@ mod tests {
                         assert!(
                             g.abs_diff(*e) <= 1,
                             "size {w}x{h} transparent={transparent} level={level} byte={px}: gpu={g} ref={e}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_cpu_mipgen_matches_reference_exact_and_gpu_within_1_lsb() {
+        use rayon::prelude::*;
+
+        let cases: Vec<(u32, u32, bool)> = [
+            (16, 16),
+            (15, 15),
+            (7, 5),
+            (13, 1),
+            (1, 9),
+            (1, 1),
+            (33, 18),
+            (64, 32),
+        ]
+        .into_iter()
+        .flat_map(|(w, h)| [(w, h, false), (w, h, true)])
+        .collect();
+
+        // Generate all source images deterministically and build CPU mip chains in parallel.
+        let inputs: Vec<(u32, u32, bool, RgbaImage)> = cases
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (w, h, transparent))| {
+                let mut seed = 0x51a7_c319u32.wrapping_add((idx as u32).wrapping_mul(0x9e37_79b9));
+                let mut next_u8 = || {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    (seed >> 24) as u8
+                };
+                let src = RgbaImage::from_fn(w, h, |x, y| {
+                    let a = if !transparent {
+                        255
+                    } else if (x + y) % 3 == 0 {
+                        0
+                    } else if (x * 5 + y) % 4 == 0 {
+                        255
+                    } else {
+                        next_u8()
+                    };
+                    image::Rgba([next_u8(), next_u8(), next_u8(), a])
+                });
+                (w, h, transparent, src)
+            })
+            .collect();
+
+        let chains: Vec<CpuMipChain> = inputs
+            .par_iter()
+            .map(|(w, h, _, src)| generate_cpu_chain(src.as_raw(), *w, *h, true).unwrap())
+            .collect();
+
+        let gpu_ctx = test_device().map(|(device, queue)| {
+            let mipgen = MipGenerator::new(&device);
+            (device, queue, mipgen)
+        });
+
+        for ((w, h, transparent, src), chain) in inputs.iter().zip(&chains) {
+            assert_eq!(chain.width, *w);
+            assert_eq!(chain.height, *h);
+            assert_eq!(chain.level0(), src.as_raw().as_slice());
+
+            // Exact 0 LSB parity vs reference CPU implementation at every mip level.
+            let mut prev = src.clone();
+            for level in 1..chain.mip_count as usize {
+                let lw = (*w >> level).max(1);
+                let lh = (*h >> level).max(1);
+                let expected = ref_downsample(&prev, lw, lh, chain.has_transparency);
+                let start = chain.mip_offsets[level] as usize;
+                let end = chain.mip_offsets[level + 1] as usize;
+                assert_eq!(
+                    &chain.data[start..end],
+                    expected.as_raw().as_slice(),
+                    "exact mismatch at {w}x{h} transparent={transparent} level={level}"
+                );
+                prev = expected;
+            }
+
+            // <= 1 LSB parity vs GPU mipgen.wgsl across every mip level.
+            if let Some((device, queue, mipgen)) = &gpu_ctx {
+                let gpu_mips = run_gpu_mips(device, queue, mipgen, src, chain.has_transparency);
+                assert_eq!(gpu_mips.len(), chain.mip_count as usize);
+                for (level, gpu_img) in gpu_mips.iter().enumerate() {
+                    let start = chain.mip_offsets[level] as usize;
+                    let end = chain.mip_offsets[level + 1] as usize;
+                    let cpu_slice = &chain.data[start..end];
+                    assert_eq!(cpu_slice.len(), gpu_img.as_raw().len());
+                    for (px, (c, g)) in cpu_slice.iter().zip(gpu_img.as_raw()).enumerate() {
+                        assert!(
+                            c.abs_diff(*g) <= 1,
+                            "cpu vs gpu mip mismatch at {w}x{h} transparent={transparent} level={level} byte={px}: cpu={c} gpu={g}"
                         );
                     }
                 }

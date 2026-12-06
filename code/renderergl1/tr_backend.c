@@ -1426,7 +1426,7 @@ const void	*RB_SwapBuffers( const void *data ) {
 	}
 
 
-	if ( !glState.finishCalled ) {
+	if ( r_finish->integer == 1 && !glState.finishCalled ) {
 		qglFinish();
 	}
 

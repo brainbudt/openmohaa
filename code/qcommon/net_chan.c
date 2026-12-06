@@ -661,6 +661,12 @@ typedef struct {
 loopback_t	loopbacks[2];
 
 
+qboolean NET_HasPendingLoopback (void)
+{
+	return (loopbacks[NS_CLIENT].send > loopbacks[NS_CLIENT].get ||
+		loopbacks[NS_SERVER].send > loopbacks[NS_SERVER].get) ? qtrue : qfalse;
+}
+
 qboolean	NET_GetLoopPacket (netsrc_t sock, netadr_t *net_from, msg_t *net_message)
 {
 	int		i;
@@ -720,8 +726,8 @@ static void NET_QueuePacket( size_t length, const void *data, netadr_t to,
 	if(offset > 999)
 		offset = 999;
 
-	new = Z_Malloc( sizeof( packetQueue_t ) );
-	new->data = Z_Malloc( length );
+	new = Z_TagMalloc( sizeof( packetQueue_t ), TAG_GENERAL );
+	new->data = Z_TagMalloc( length, TAG_GENERAL );
 	Com_Memcpy(new->data, data, length);
 	new->length = length;
 	new->to = to;

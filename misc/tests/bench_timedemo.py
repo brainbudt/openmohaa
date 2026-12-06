@@ -20,6 +20,12 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 HEADER = re.compile(r"# (\d+) frames [\d.]+ seconds ([\d.]+) fps .+ ms")
 EXE_EXT = ".exe" if os.name == "nt" else ""
+HEADLESS_ENV = {
+    "MOHAA_HEADLESS": "1",
+    "SDL_MAC_BACKGROUND_APP": "1",
+    "SDL_AUDIODRIVER": "dummy",
+    "ALSOFT_DRIVERS": "null",
+}
 
 
 def default_build_dir():
@@ -85,13 +91,20 @@ def run(binary, label, serial, args, output):
         cmd = [str(binary), "+set", "fs_homepath", home, "+set", "fs_basepath", str(args.gamedata.resolve()),
                "+set", "com_target_game", str(args.game), "+set", "net_enabled", "0",
                "+set", "r_swapInterval", "0", "+set", "com_maxfps", "0"]
+        if args.headless:
+            cmd.extend(["+set", "r_headless", "1"])
         for key, value in args.set:
             cmd.extend(["+set", key, value])
         cmd.extend(["+set", "timedemo", "1", "+set", "cl_timedemoLog", "frame-times.log",
                     "+set", "nextdemo", "quit", "+demo", args.demo])
+        env = os.environ.copy()
+        if args.headless:
+            env.update(HEADLESS_ENV)
+        else:
+            env.pop("MOHAA_HEADLESS", None)
         with console.open("wb") as stream:
             try:
-                result = subprocess.run(cmd, cwd=binary.parent, stdin=subprocess.DEVNULL, stdout=stream,
+                result = subprocess.run(cmd, cwd=binary.parent, env=env, stdin=subprocess.DEVNULL, stdout=stream,
                                         stderr=subprocess.STDOUT, timeout=args.timeout)
             except subprocess.TimeoutExpired:
                 raise SystemExit(f"{stem} timed out. See {console}") from None
@@ -117,6 +130,20 @@ def main():
     cli.add_argument("--timeout", type=int, default=120, help="seconds per client invocation")
     cli.add_argument("--game", type=int, choices=[0, 1, 2], default=0)
     cli.add_argument("--set", nargs=2, action="append", default=[], metavar=("CVAR", "VALUE"))
+    mode_group = cli.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--headless",
+        dest="headless",
+        action="store_true",
+        default=True,
+        help="run client in invisible silent headless mode (default)",
+    )
+    mode_group.add_argument(
+        "--visible",
+        dest="headless",
+        action="store_false",
+        help="run client with a visible window instead of headless mode",
+    )
     args = cli.parse_args()
     if args.baseline is None:
         args.baseline = client(ROOT / "build-baseline")
@@ -144,7 +171,7 @@ def main():
             if n:
                 samples[label].extend(durations)
     summary = {label: metrics(times) for label, times in samples.items()}
-    report = {"demo": args.demo, "game": args.game, "settings": args.set, "pairs": args.pairs,
+    report = {"demo": args.demo, "game": args.game, "headless": args.headless, "settings": args.set, "pairs": args.pairs,
               "clients": {label: str(binary) for label, binary in variants},
               "runs": records, "pooled_frame_times": summary}
     (output / "results.json").write_text(json.dumps(report, indent=2) + "\n")

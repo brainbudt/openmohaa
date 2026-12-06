@@ -37,7 +37,26 @@ void load_sfx_info()
     sfx_infos[0].max_number_playing = DEFAULT_SFX_NUMBER_PLAYING;
     number_of_sfx_infos             = 1;
 
+    bool   hasFile[10] = {false};
+    int    numFiles    = 0;
+    char **files       = FS_ListFilteredFiles("global", "txt", "sound*.txt", qfalse, &numFiles, qtrue);
+
+    if (files) {
+        for (int i = 0; i < numFiles; i++) {
+            const char *name = files[i];
+            if (name && strlen(name) == 10 && !Q_stricmpn(name, "sound", 5) && name[5] >= '0' && name[5] <= '9'
+                && !Q_stricmp(name + 6, ".txt")) {
+                hasFile[name[5] - '0'] = true;
+            }
+        }
+        FS_FreeFileList(files);
+    }
+
     for (current_sound_file = 0; current_sound_file < 10; current_sound_file++) {
+        if (!hasFile[current_sound_file]) {
+            continue;
+        }
+
         Com_sprintf(file_name, sizeof(file_name), "global/sound%d.txt", current_sound_file);
 
         if (!tiki.LoadFile(file_name, qtrue)) {
@@ -92,4 +111,5 @@ void load_sfx_info()
     tiki.Close();
 
     sfx_infos[0].name[0] = 0;
+    S_BuildSfxInfoMap();
 }

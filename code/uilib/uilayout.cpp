@@ -23,6 +23,11 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "ui_local.h"
 #include "../script/scriptexception.h"
 
+#include <utility>
+#include <vector>
+
+static bool s_reloadingLayout = false;
+
 Event EV_Layout_Menu
 (
     "menu",
@@ -40,15 +45,20 @@ CLASS_DECLARATION(Listener, UILayout, NULL) {
 UILayout::UILayout()
 {
     BogusFunction();
-    m_script   = NULL;
-    m_filename = NULL;
+    m_script           = NULL;
+    m_currentcontainer = NULL;
+    m_currentwidget    = NULL;
+    m_bLoaded          = false;
 }
 
 UILayout::UILayout(const char *filename)
 {
     BogusFunction();
-    m_script   = NULL;
-    m_filename = filename;
+    m_script           = NULL;
+    m_filename         = filename ? filename : "";
+    m_currentcontainer = NULL;
+    m_currentwidget    = NULL;
+    m_bLoaded          = false;
 
     if (filename) {
         Load(filename, true);
@@ -66,6 +76,11 @@ void UILayout::CreateWidgetContainer(Event *ev)
     name = ev->GetString(1);
 
     if (!name.length()) {
+        return;
+    }
+
+    if (m_currentcontainer && !stricmp(m_currentcontainer->getName(), name)) {
+        m_currentwidget = m_currentcontainer;
         return;
     }
 
@@ -113,16 +128,42 @@ void UILayout::ProcessCommands(bool bFullLoad)
                 break;
             } else if (!strcmp(token, "include")) {
                 if (m_script->TokenAvailable(false)) {
-                    m_scriptstack.Push(m_script);
-                    Load(m_script->GetToken(false), bFullLoad);
-                    m_script = m_scriptstack.Pop();
+                    const char *incfile = m_script->GetToken(false);
+                    if (bFullLoad) {
+                        m_scriptstack.Push(m_script);
+                        Load(incfile, bFullLoad);
+                        m_script = m_scriptstack.Pop();
+                    }
                 }
             } else if (!strcmp(token, "postinclude")) {
                 if (m_script->TokenAvailable(false)) {
-                    token       = m_script->GetToken(false);
-                    postinclude = token;
+                    token = m_script->GetToken(false);
+                    if (bFullLoad) {
+                        postinclude = token;
+                    }
                 }
             } else if (!strcmp(token, "resource")) {
+                if (!bFullLoad) {
+                    if (m_script->TokenAvailable(true)) {
+                        m_script->GetToken(true);
+                    }
+                    if (m_script->TokenAvailable(true)) {
+                        token = m_script->GetToken(true);
+                        if (*token == '{') {
+                            int depth = 1;
+                            while (depth > 0 && m_script->TokenAvailable(true)) {
+                                token = m_script->GetToken(true);
+                                if (!strcmp(token, "{")) {
+                                    depth++;
+                                } else if (!strcmp(token, "}")) {
+                                    depth--;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
                 ClassDef   *cls;
                 str         cl;
                 const char *newname;
@@ -147,13 +188,14 @@ void UILayout::ProcessCommands(bool bFullLoad)
 
                 token = m_script->GetToken(true);
                 if (*token == '{') {
-                    widget->InitFrame(m_currentcontainer, 0, 0, 128, 64, -1, "verdana-12");
+                    struct PendingLayoutEvent {
+                        str              cmd;
+                        std::vector<str> args;
+                    };
 
-                    if (m_currentcontainer->m_bVirtual) {
-                        ev = new Event(EV_Layout_VirtualRes);
-                        ev->AddInteger(1);
-                        widget->ProcessEvent(ev);
-                    }
+                    std::vector<PendingLayoutEvent> pendingEvents;
+                    str                             initialFont;
+                    bool                            hasCustomFont = false;
 
                     token = m_script->GetToken(true);
                     while (1) {
@@ -162,14 +204,20 @@ void UILayout::ProcessCommands(bool bFullLoad)
                         }
 
                         if (widget->ValidEvent(token)) {
-                            ev = new Event(token);
+                            PendingLayoutEvent pe;
+                            pe.cmd = token;
 
                             while (m_script->TokenAvailable(false)) {
                                 token = m_script->GetToken(false);
-                                ev->AddToken(token);
+                                pe.args.emplace_back(token);
                             }
 
-                            widget->ProcessEvent(ev);
+                            if (!hasCustomFont && !Q_stricmp(pe.cmd.c_str(), "font") && !pe.args.empty()) {
+                                initialFont   = pe.args[0];
+                                hasCustomFont = true;
+                            } else {
+                                pendingEvents.push_back(std::move(pe));
+                            }
                         }
 
                         if (!m_script->TokenAvailable(true)) {
@@ -177,6 +225,31 @@ void UILayout::ProcessCommands(bool bFullLoad)
                         }
 
                         token = m_script->GetToken(true);
+                    }
+
+                    widget->InitFrame(
+                        m_currentcontainer,
+                        0,
+                        0,
+                        128,
+                        64,
+                        -1,
+                        hasCustomFont ? initialFont.c_str() : "verdana-12"
+                    );
+
+                    if (m_currentcontainer->m_bVirtual) {
+                        ev = new Event(EV_Layout_VirtualRes);
+                        ev->AddInteger(1);
+                        widget->ProcessEvent(ev);
+                    }
+
+                    for (size_t peIdx = 0; peIdx < pendingEvents.size(); peIdx++) {
+                        const PendingLayoutEvent& pe = pendingEvents[peIdx];
+                        ev = new Event(pe.cmd);
+                        for (size_t argIdx = 0; argIdx < pe.args.size(); argIdx++) {
+                            ev->AddToken(pe.args[argIdx]);
+                        }
+                        widget->ProcessEvent(ev);
                     }
                 }
             } else {
@@ -190,14 +263,20 @@ void UILayout::ProcessCommands(bool bFullLoad)
 
                     ProcessEvent(ev);
                 } else if (m_currentwidget && m_currentwidget->ValidEvent(token)) {
-                    ev = new Event(token);
+                    if (s_reloadingLayout && m_scriptstack.Empty()) {
+                        while (m_script->TokenAvailable(false)) {
+                            m_script->GetToken(false);
+                        }
+                    } else {
+                        ev = new Event(token);
 
-                    while (m_script->TokenAvailable(false)) {
-                        token = m_script->GetToken(false);
-                        ev->AddToken(token);
+                        while (m_script->TokenAvailable(false)) {
+                            token = m_script->GetToken(false);
+                            ev->AddToken(token);
+                        }
+
+                        m_currentwidget->ProcessEvent(ev);
                     }
-
-                    m_currentwidget->ProcessEvent(ev);
                 }
             }
         }
@@ -215,6 +294,9 @@ void UILayout::ProcessCommands(bool bFullLoad)
 
 void UILayout::Load(const char *filename, bool bFullLoad)
 {
+    if (m_scriptstack.Empty() && filename && m_filename.c_str() != filename) {
+        m_filename = filename;
+    }
     m_bLoaded = true;
 
     m_script = new Script;
@@ -222,7 +304,9 @@ void UILayout::Load(const char *filename, bool bFullLoad)
 
     ProcessCommands(bFullLoad);
 
-    m_bLoaded = bFullLoad;
+    if (m_scriptstack.Empty()) {
+        m_bLoaded = bFullLoad;
+    }
 
     delete m_script;
     m_script = NULL;
@@ -234,7 +318,11 @@ int UILayout::ForceLoad(void)
         return 0;
     }
 
-    Load(m_filename, true);
+    str  filename      = m_filename;
+    bool prevReloading = s_reloadingLayout;
+    s_reloadingLayout  = true;
+    Load(filename.c_str(), true);
+    s_reloadingLayout  = prevReloading;
 
     return true;
 }

@@ -52,17 +52,31 @@ qboolean S_LoadSound(const char *fileName, sfx_t *sfx, int streamed, qboolean fo
     char         tempName[MAX_RES_NAME + 1];
     int          realKhz;
 
+    if (!fileName || !sfx) {
+        return qfalse;
+    }
+
     downsampledSourceRate[sfx - s_knownSfx] = 0;
     if (fileName[0] == '*') {
         return qfalse;
     }
 
     if (streamed) {
+        if (sfx->data) {
+            Z_Free(sfx->data);
+            sfx->data = NULL;
+        }
         sfx->length = 5000;
         sfx->width  = 1;
+        sfx->iFlags &= ~SFX_FLAG_DEFERRED;
         sfx->iFlags |= SFX_FLAG_STREAMED;
         sfx->time_length = 5000.0;
         sfx->data        = NULL;
+        return qtrue;
+    }
+
+    if (sfx->data) {
+        sfx->iFlags &= ~SFX_FLAG_DEFERRED;
         return qtrue;
     }
 
@@ -138,6 +152,7 @@ qboolean S_LoadSound(const char *fileName, sfx_t *sfx, int streamed, qboolean fo
     sfx->length      = sfx->info.samples;
     sfx->width       = sfx->info.width;
     sfx->time_length = sfx->info.samples / sfx->info.rate * 1000.f;
+    sfx->iFlags &= ~SFX_FLAG_DEFERRED;
 
     if (sfx->iFlags & SFX_FLAG_STREAMED) {
         Z_Free(sfx->data);
@@ -162,30 +177,35 @@ S_LoadMP3
 */
 qboolean S_LoadMP3(const char *fileName, sfx_t *sfx)
 {
-    int          length;
-    fileHandle_t file_handle;
-
-    length = FS_FOpenFileRead(fileName, &file_handle, 0, 1);
-    if (length <= 0) {
-        if (file_handle) {
-            FS_FCloseFile(file_handle);
-        }
+    snd_info_t info = {};
+    void      *pcm  = S_CodecLoad(fileName, &info);
+    if (!pcm) {
         return qfalse;
     }
 
-    memset(&sfx->info, 0, sizeof(sfx->info));
-    sfx->data   = (byte *)Z_TagMalloc(length, TAG_SOUND);
-    sfx->length = length;
-    sfx->width  = 1;
-    const size_t read = FS_Read(sfx->data, length, file_handle);
-    FS_FCloseFile(file_handle);
-    if (read != (size_t)length) {
-        Z_Free(sfx->data);
-        sfx->data = NULL;
-        sfx->length = 0;
+    if (info.rate <= 0 || info.size <= 0 || info.samples <= 0 || (info.channels != 1 && info.channels != 2)) {
+        Hunk_FreeTempMemory(pcm);
         return qfalse;
     }
 
+    sfx->data = (byte *)Z_TagMalloc(info.size, TAG_SOUND);
+    memcpy(sfx->data, pcm, info.size);
+    Hunk_FreeTempMemory(pcm);
+
+    sfx->info           = {};
+    sfx->info.format    = 1;
+    sfx->info.channels  = info.channels;
+    sfx->info.rate      = (float)info.rate;
+    sfx->info.width     = info.width;
+    sfx->info.samples   = info.samples;
+    sfx->info.dataofs   = 0;
+    sfx->info.datasize  = info.size;
+    sfx->info.dataalign = 1;
+
+    sfx->length      = info.samples;
+    sfx->width       = (int)info.width;
+    sfx->time_length = (float)info.samples / (float)info.rate * 1000.f;
+    sfx->iFlags &= ~SFX_FLAG_DEFERRED;
     sfx->iFlags |= SFX_FLAG_MP3;
 
     return qtrue;

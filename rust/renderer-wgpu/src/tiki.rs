@@ -6,6 +6,7 @@ use crate::{
     world::{Bounds, Matrix, V3, Vertex},
 };
 use bytemuck::{Pod, Zeroable};
+use rayon::prelude::*;
 use std::{
     collections::HashMap,
     ffi::{CStr, CString, c_char},
@@ -248,6 +249,7 @@ impl<'a> Engine<'a> {
     }
     /// Bakes a static TIKI rest-pose mesh once in local model space (origin 0, identity
     /// axis, scale 1, white vertex color), preserving exact BSP RGB vertex slot order.
+    #[allow(dead_code)]
     pub fn bake_local(
         self,
         t: Tiki,
@@ -258,6 +260,80 @@ impl<'a> Engine<'a> {
             |out| unsafe { wgt_bake_local(self.0, t.as_ptr(), out) },
             shader,
         )
+    }
+    /// Bakes a static TIKI rest-pose mesh without resolving shader handles yet,
+    /// returning raw surface shader names so textures can be decoded in parallel.
+    pub fn bake_local_raw(self, t: Tiki) -> Result<RawBatch, &'static str> {
+        let mut cap = Counts::default();
+        if unsafe { wgt_measure(self.0, t.as_ptr(), &mut cap) } == 0 {
+            return Err("invalid TIKI mesh");
+        }
+        fn buffer<T: Clone + Default>(n: u32) -> Result<Vec<T>, &'static str> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(n as usize)
+                .map_err(|_| "TIKI allocation failed")?;
+            v.resize(n as usize, T::default());
+            Ok(v)
+        }
+        let mut vertices: Vec<Vertex> = buffer(cap.vertices)?;
+        let mut indices: Vec<u32> = buffer(cap.indices)?;
+        let mut passes: Vec<NativeSurface> = buffer(cap.surfaces)?;
+        let mut out = Output {
+            vertices: vertices.as_mut_ptr(),
+            indices: indices.as_mut_ptr(),
+            surfaces: passes.as_mut_ptr(),
+            capacity: cap,
+            used: Counts::default(),
+        };
+        if unsafe { wgt_bake_local(self.0, t.as_ptr(), &mut out) } == 0 {
+            return Err("invalid TIKI pose, colors or surface data");
+        }
+        vertices.truncate(out.used.vertices as usize);
+        indices.truncate(out.used.indices as usize);
+        let mut surfaces = Vec::new();
+        let mut bounds = Bounds([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for pass in passes.into_iter().take(out.used.surfaces as usize) {
+            let range = pass.first
+                ..pass
+                    .first
+                    .checked_add(pass.count)
+                    .ok_or("TIKI surface range overflow")?;
+            let mut surf_bounds = Bounds([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+            for &index in indices
+                .get(range.start as usize..range.end as usize)
+                .ok_or("invalid TIKI surface range")?
+            {
+                let xyz = vertices
+                    .get(index as usize)
+                    .ok_or("invalid TIKI surface index")?
+                    .xyz;
+                for (i, x) in xyz.into_iter().enumerate() {
+                    surf_bounds.0[i] = surf_bounds.0[i].min(x);
+                    surf_bounds.1[i] = surf_bounds.1[i].max(x);
+                }
+            }
+            for i in 0..3 {
+                bounds.0[i] = bounds.0[i].min(surf_bounds.0[i]);
+                bounds.1[i] = bounds.1[i].max(surf_bounds.1[i]);
+            }
+            let shader_name = (!pass.shader.is_null()).then(|| {
+                unsafe { CStr::from_ptr(pass.shader) }
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            surfaces.push(RawSurface {
+                indices: range,
+                bounds: surf_bounds,
+                shader_name,
+                override_handle: pass.override_handle,
+            });
+        }
+        Ok(RawBatch {
+            vertices,
+            indices,
+            bounds,
+            surfaces,
+        })
     }
     /// Extracts immutable GPU-skinning geometry and surface metadata for a TIKI.
     pub fn extract_skinned(
@@ -592,6 +668,72 @@ pub struct StaticModels<'a> {
     /// BSP leaf firstStaticModel / numStaticModels index into this list.
     pub references: Vec<u16>,
 }
+
+/// Owned static model placements detached from the borrowed BSP file buffer,
+/// copying only the compact RGB vertex-color lump so the full BSP can be freed
+/// before TIKI/texture VFS allocations begin.
+pub struct OwnedPlacement {
+    pub model: CString,
+    pub origin: V3,
+    pub angles: V3,
+    pub scale: f32,
+    pub color_range: Option<Range<usize>>,
+}
+pub struct StaticModelsOwned {
+    pub colors_lump: Vec<u8>,
+    pub placements: Vec<OwnedPlacement>,
+    pub references: Vec<u16>,
+}
+impl StaticModelsOwned {
+    pub fn parse(bsp: &[u8]) -> Result<Self, &'static str> {
+        let parsed = StaticModels::parse(bsp)?;
+        if parsed.placements.is_empty() {
+            return Ok(Self {
+                colors_lump: Vec::new(),
+                placements: Vec::new(),
+                references: parsed.references,
+            });
+        }
+        let mut colors_lump = Vec::new();
+        let mut placements = Vec::with_capacity(parsed.placements.len());
+        for p in parsed.placements {
+            let color_range = p.colors.map(|slice| {
+                let start = colors_lump.len();
+                colors_lump.extend_from_slice(slice);
+                start..colors_lump.len()
+            });
+            placements.push(OwnedPlacement {
+                model: p.model,
+                origin: p.origin,
+                angles: p.angles,
+                scale: p.scale,
+                color_range,
+            });
+        }
+        Ok(Self {
+            colors_lump,
+            placements,
+            references: parsed.references,
+        })
+    }
+    pub fn color_slice(&self, range: &Option<Range<usize>>) -> Option<&[u8]> {
+        range.as_ref().map(|r| &self.colors_lump[r.clone()])
+    }
+}
+
+pub struct RawSurface {
+    pub indices: Range<u32>,
+    pub bounds: Bounds,
+    pub shader_name: Option<String>,
+    pub override_handle: i32,
+}
+
+pub struct RawBatch {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    pub bounds: Bounds,
+    pub surfaces: Vec<RawSurface>,
+}
 impl<'a> StaticModels<'a> {
     pub fn parse(bsp: &'a [u8]) -> Result<Self, &'static str> {
         const HEADER: usize = 12 + 28 * 8;
@@ -775,6 +917,7 @@ impl BakedColorTable {
     /// Sentinel offset indicating no baked color table entry (use vertex buffer color).
     pub const NONE: u32 = u32::MAX;
 
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
@@ -811,6 +954,7 @@ impl BakedColorTable {
         }
         Ok(offset)
     }
+    #[allow(dead_code)]
     pub fn push_optional(
         &mut self,
         rgb: Option<&[u8]>,
@@ -821,6 +965,72 @@ impl BakedColorTable {
             Some(bytes) => self.push_rgb(bytes, expected_vertices, shift),
             None => Ok(Self::NONE),
         }
+    }
+    /// Parallel batch shift & pack of baked static prop vertex colors across CPU cores.
+    /// Each input entry is `(rgb_slice_opt, expected_vertices)`. Returns a table and
+    /// per-entry `Result<u32, &'static str>` offsets matching `push_optional` semantics.
+    pub fn build_parallel(
+        entries: &[(Option<&[u8]>, usize)],
+        shift: impl Fn([u8; 3]) -> [u8; 3] + Sync,
+    ) -> (Self, Vec<Result<u32, &'static str>>) {
+        let mut results = Vec::with_capacity(entries.len());
+        let mut jobs: Vec<(&[u8], usize, usize)> = Vec::new();
+        let mut total = 0usize;
+        for &(rgb_opt, expected_vertices) in entries {
+            let Some(rgb) = rgb_opt else {
+                results.push(Ok(Self::NONE));
+                continue;
+            };
+            let Some(needed) = expected_vertices.checked_mul(3) else {
+                results.push(Err("prop color byte count overflow"));
+                continue;
+            };
+            if !rgb.len().is_multiple_of(3) || rgb.len() < needed {
+                results.push(Err("truncated static prop RGB slice"));
+                continue;
+            }
+            let Ok(offset) = u32::try_from(total) else {
+                results.push(Err("baked color table overflow"));
+                continue;
+            };
+            let Some(end) = total.checked_add(expected_vertices) else {
+                results.push(Err("baked color table overflow"));
+                continue;
+            };
+            if end >= u32::MAX as usize {
+                results.push(Err("baked color table exceeds u32"));
+                continue;
+            }
+            jobs.push((&rgb[..needed], total, expected_vertices));
+            total = end;
+            results.push(Ok(offset));
+        }
+
+        let mut colors = vec![0u32; total];
+        if total >= 4096 && jobs.len() >= 4 {
+            let shifted_chunks: Vec<(usize, Vec<u32>)> = jobs
+                .par_iter()
+                .map(|&(rgb, offset, count)| {
+                    let mut out = Vec::with_capacity(count);
+                    for chunk in rgb.as_chunks::<3>().0 {
+                        let [r, g, b] = shift(*chunk);
+                        out.push(u32::from_le_bytes([r, g, b, 255]));
+                    }
+                    (offset, out)
+                })
+                .collect();
+            for (offset, chunk) in shifted_chunks {
+                colors[offset..offset + chunk.len()].copy_from_slice(&chunk);
+            }
+        } else {
+            for (rgb, offset, _) in jobs {
+                for (dst, chunk) in colors[offset..].iter_mut().zip(rgb.as_chunks::<3>().0) {
+                    let [r, g, b] = shift(*chunk);
+                    *dst = u32::from_le_bytes([r, g, b, 255]);
+                }
+            }
+        }
+        (Self { colors }, results)
     }
 }
 
@@ -846,6 +1056,7 @@ impl StaticMeshCache {
     pub fn new() -> Self {
         Self::default()
     }
+    #[allow(dead_code)]
     pub fn get_or_bake(
         &mut self,
         device: &wgpu::Device,
@@ -884,11 +1095,20 @@ impl StaticMeshCache {
         self.by_model.insert(key, built);
         built
     }
+    pub fn push_prebuilt(&mut self, key: String, mesh: StaticMesh) -> usize {
+        let id = self.meshes.len();
+        self.meshes.push(mesh);
+        self.by_model.insert(key, Some(id));
+        id
+    }
     pub fn get(&self, id: usize) -> Option<&StaticMesh> {
         self.meshes.get(id)
     }
     pub fn meshes(&self) -> &[StaticMesh] {
         &self.meshes
+    }
+    pub fn meshes_mut(&mut self) -> &mut [StaticMesh] {
+        &mut self.meshes
     }
     /// Drops CPU vertex/index copies after BVH construction while keeping GPU meshes and metadata.
     pub fn drop_cpu_geometry(&mut self) {
@@ -1198,6 +1418,48 @@ mod tests {
         );
         assert!(table.push_rgb(&[1, 2, 3], 2, |c| c).is_err());
         assert!(table.push_rgb(&[1, 2], 0, |c| c).is_err());
+    }
+
+    #[test]
+    fn parallel_baked_color_table_matches_serial_push_optional() {
+        let shift = |[r, g, b]: [u8; 3]| {
+            [
+                r.saturating_mul(2),
+                g.saturating_mul(2),
+                b.saturating_mul(2),
+            ]
+        };
+        let chunks: Vec<Vec<u8>> = (0..12)
+            .map(|i| {
+                (0..1500)
+                    .map(|j| ((i * 37 + j * 13) & 0x7f) as u8)
+                    .collect()
+            })
+            .collect();
+        let entries: Vec<(Option<&[u8]>, usize)> = vec![
+            (None, 10),
+            (Some(&chunks[0]), 500),
+            (Some(&chunks[1]), 500),
+            (Some(&[1, 2, 3]), 5), // truncated -> Err
+            (Some(&chunks[2]), 500),
+            (Some(&chunks[3]), 500),
+            (Some(&chunks[4]), 500),
+            (Some(&chunks[5]), 500),
+            (Some(&chunks[6]), 500),
+            (Some(&chunks[7]), 500),
+            (Some(&chunks[8]), 500),
+            (Some(&chunks[9]), 500),
+        ];
+
+        let mut serial = BakedColorTable::new();
+        let serial_res: Vec<_> = entries
+            .iter()
+            .map(|&(rgb, n)| serial.push_optional(rgb, n, shift))
+            .collect();
+
+        let (parallel, parallel_res) = BakedColorTable::build_parallel(&entries, shift);
+        assert_eq!(parallel_res, serial_res);
+        assert_eq!(parallel.as_slice(), serial.as_slice());
     }
 
     #[test]

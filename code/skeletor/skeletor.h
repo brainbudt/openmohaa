@@ -81,6 +81,7 @@ public:
     void     GetLerpValue3(int globalChannelNum, SkelVec3 *outVec) const;
 };
 
+#include <stdint.h>
 #include <vector>
 
 class skeletor_c
@@ -121,6 +122,18 @@ public:
     SaveProcessedAnim(skelAnimDataGameHeader_t *enAnim, const char *path, skelAnimDataFileHeader_t *pHeader);
     static skelAnimDataGameHeader_t *LoadProcessedAnim(const char *path, void *buffer, int len, const char *name);
     static skelAnimDataGameHeader_t *LoadProcessedAnimEx(const char *path, void *buffer, int len, const char *name);
+    static bool                      SkelDiskCacheEnabled();
+    static uint32_t                  ComputeCRC32(const void *data, size_t len);
+    static skelAnimDataGameHeader_t *LoadCachedAnim(
+        const char *path, uint32_t sourceFileLen, uint32_t sourceFlags, uint64_t sourceKeyHash
+    );
+    static void SaveCachedAnim(
+        const skelAnimDataGameHeader_t *enAnim,
+        const char                     *path,
+        uint32_t                        sourceFileLen,
+        uint32_t                        sourceFlags,
+        uint64_t                        sourceKeyHash
+    );
     void                             PrintBoneCacheList();
     void                             PrintBoneList();
     void                             LoadMorphTargetNames(skelHeaderGame_t *modelHeader);

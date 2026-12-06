@@ -119,6 +119,8 @@ public:
     void        ReplaceLineWithWhitespace(bool deleteFromStartOfLine);
     void        Exclude();
     const char *GetParentToken();
+
+    static void ClearFileCache(bool forceClear);
 };
 
 class TikiSwitchKey

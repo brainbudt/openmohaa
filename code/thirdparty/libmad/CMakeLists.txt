@@ -179,25 +179,11 @@ if(MADD16_ASM)
 endif()
 
 #
-# Example application
-#
-
-include(CMakeDependentOption)
-cmake_dependent_option(EXAMPLE "Build example executable" ON "HAVE_UNISTD_H;HAVE_SYS_STAT_H;HAVE_SYS_MMAN_H" OFF)
-if(EXAMPLE)
-  add_executable(mad_example minimad.c)
-  target_link_libraries(mad_example PRIVATE mad)
-endif()
-
-#
 # Installation
 #
 
-include(CMakePackageConfigHelpers)
-
 # Library files
 install(TARGETS mad
-  EXPORT madTargets
   ARCHIVE DESTINATION "${CMAKE_INSTALL_LIBDIR}"
   LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}"
   RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
@@ -208,43 +194,4 @@ install(TARGETS mad
 install(
   FILES "${CMAKE_CURRENT_BINARY_DIR}/mad.h"
   DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}"
-)
-
-# pkgconfig
-if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
-  set(PKGCONFIG_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
-else()
-  set(PKGCONFIG_LIBDIR "\${prefix}/${CMAKE_INSTALL_LIBDIR}")
-endif()
-if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
-  set(PKGCONFIG_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
-else()
-  set(PKGCONFIG_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
-endif()
-configure_file(${CMAKE_CURRENT_SOURCE_DIR}/packaging/mad.pc.in
-  ${CMAKE_CURRENT_BINARY_DIR}/packaging/mad.pc @ONLY)
-install(FILES ${CMAKE_CURRENT_BINARY_DIR}/packaging/mad.pc DESTINATION "${CMAKE_INSTALL_LIBDIR}/pkgconfig")
-
-# CMake config
-set(MAD_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/mad")
-install(
-  EXPORT madTargets
-  FILE madTargets.cmake
-  NAMESPACE mad::
-  DESTINATION "${MAD_INSTALL_CMAKEDIR}"
-)
-configure_package_config_file(packaging/madConfig.cmake.in
-  "${CMAKE_CURRENT_BINARY_DIR}/packaging/madConfig.cmake"
-  INSTALL_DESTINATION "${MAD_INSTALL_CMAKEDIR}"
-)
-write_basic_package_version_file(
-  "${CMAKE_CURRENT_BINARY_DIR}/packaging/madConfigVersion.cmake"
-  VERSION "${PROJECT_VERSION}"
-  COMPATIBILITY SameMajorVersion
-)
-install(
-  FILES
-    "${CMAKE_CURRENT_BINARY_DIR}/packaging/madConfig.cmake"
-    "${CMAKE_CURRENT_BINARY_DIR}/packaging/madConfigVersion.cmake"
-  DESTINATION "${MAD_INSTALL_CMAKEDIR}"
 )

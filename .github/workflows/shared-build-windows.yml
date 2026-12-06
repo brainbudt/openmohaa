@@ -37,6 +37,8 @@ jobs:
         curl-version: '8_12_1'
         openal-soft-branch: '1.24.3'
         sdl2-branch: 'release-2.32.8'
+        libjpeg-turbo-version: '3.1.0'
+        opus-version: 'v1.5.2'
 
     steps:
     - name: Install Rust toolchain and target
@@ -278,6 +280,64 @@ jobs:
         cmake --install ./build --config Release
 
     ###
+    # libjpeg-turbo (static)
+    ###
+    - name: Cache libjpeg-turbo
+      id: cache-jpeg
+      uses: actions/cache@v4
+      with:
+        path: 'thirdparties/jpeg/install'
+        key: ${{ runner.os }}-${{ matrix.architecture.name }}-jpeg-${{ env.libjpeg-turbo-version }}-v1
+
+    - name: Checkout libjpeg-turbo
+      if: steps.cache-jpeg.outputs.cache-hit != 'true'
+      uses: actions/checkout@v4
+      with:
+        repository: 'libjpeg-turbo/libjpeg-turbo'
+        path: 'thirdparties/jpeg'
+        ref: '${{ env.libjpeg-turbo-version }}'
+
+    - name: Configure and install libjpeg-turbo
+      if: steps.cache-jpeg.outputs.cache-hit != 'true'
+      working-directory: ${{github.workspace}}/thirdparties/jpeg
+      run: |
+        cmake -B ./build `
+            -DCMAKE_INSTALL_PREFIX='${{github.workspace}}/thirdparties/jpeg/install' `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            -DENABLE_SHARED=OFF -DENABLE_STATIC=ON -DWITH_CRT_DLL=ON -DWITH_TURBOJPEG=OFF -DWITH_SIMD=OFF
+        cmake --build ./build --config Release --parallel
+        cmake --install ./build --config Release
+
+    ###
+    # Opus (static)
+    ###
+    - name: Cache Opus
+      id: cache-opus
+      uses: actions/cache@v4
+      with:
+        path: 'thirdparties/opus/install'
+        key: ${{ runner.os }}-${{ matrix.architecture.name }}-opus-${{ env.opus-version }}-v1
+
+    - name: Checkout Opus
+      if: steps.cache-opus.outputs.cache-hit != 'true'
+      uses: actions/checkout@v4
+      with:
+        repository: 'xiph/opus'
+        path: 'thirdparties/opus'
+        ref: '${{ env.opus-version }}'
+
+    - name: Configure and install Opus
+      if: steps.cache-opus.outputs.cache-hit != 'true'
+      working-directory: ${{github.workspace}}/thirdparties/opus
+      run: |
+        cmake -B ./build `
+            -DCMAKE_INSTALL_PREFIX='${{github.workspace}}/thirdparties/opus/install' `
+            -DCMAKE_INSTALL_LIBDIR=lib `
+            -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_TESTING=OFF -DOPUS_BUILD_PROGRAMS=OFF
+        cmake --build ./build --config Release --parallel
+        cmake --install ./build --config Release
+
+    ###
     # Project
     ###
 
@@ -298,9 +358,12 @@ jobs:
         -DOPENAL_LIBRARY='${{github.workspace}}/thirdparties/soft-oal' `
         -DOPENAL_INCLUDE_DIR='${{github.workspace}}/thirdparties/soft-oal/install/include/AL' `
         -DCURL_ROOT='${{github.workspace}}/thirdparties/curl/install' `
+        -DJPEG_INCLUDE_DIR='${{github.workspace}}/thirdparties/jpeg/install/include' `
+        -DJPEG_LIBRARY='${{github.workspace}}/thirdparties/jpeg/install/lib/jpeg-static.lib' `
+        -DOPUS_INCLUDE_DIR='${{github.workspace}}/thirdparties/opus/install/include/opus' `
+        -DOPUS_LIBRARY='${{github.workspace}}/thirdparties/opus/install/lib/opus.lib' `
         -DFLEX_EXECUTABLE='${{github.workspace}}/thirdparties/winflexbison-install/win_flex.exe' `
         -DUSE_RENDERER_DLOPEN=ON `
-        -DBUILD_RENDERER_GL2=OFF `
         -DBUILD_RENDERER_WGPU=ON `
         -DPRODUCT_VERSION_STAGE='${{ env.RELEASE_STAGE }}'".Replace("`r", "").Replace("`n", "") >> $env:GITHUB_ENV
 

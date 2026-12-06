@@ -128,12 +128,15 @@ private:
 
     void InitializeNavMesh();
     void InitializeFilter();
+    bool TryLoadCachedNavMesh(const char *cachePath, uint64_t cacheKey);
 
     void BuildDetourData(
         rcPolyMesh                              *polyMesh,
         rcPolyMeshDetail                        *polyMeshDetail,
         int                                      index,
-        const Container<offMeshNavigationPoint>& points
+        const Container<offMeshNavigationPoint>& points,
+        unsigned char                          **outRawData = NULL,
+        int                                     *outRawSize = NULL
     );
 
     void BuildRecastMesh(
@@ -146,7 +149,12 @@ private:
     );
     void ProcessBSPForNavigation(const char *mapname, navMap_t& outNavigationMap);
 
-    void BuildWorldMesh(RecastBuildContext& buildContext, const navMap_t& navigationMap);
+    void BuildWorldMesh(
+        RecastBuildContext& buildContext,
+        const navMap_t&     navigationMap,
+        unsigned char     **outRawData = NULL,
+        int                *outRawSize = NULL
+    );
     void BuildMeshesForEntities(RecastBuildContext& buildContext, const navMap_t& navigationMap);
 
 private:

@@ -8,7 +8,7 @@ pub static EXPORTS: RefExport = RefExport {
     RegisterShaderNoMip: Some(crate::RegisterShaderNoMip),
     LoadWorld: Some(crate::scene::LoadWorld),
     SetWorldVisData: Some(crate::scene::SetWorldVisData),
-    EndRegistration: Some(stubs::EndRegistration),
+    EndRegistration: Some(crate::EndRegistration),
     ClearScene: Some(crate::scene::ClearScene),
     AddRefEntityToScene: Some(crate::scene::AddRefEntityToScene),
     AddPolyToScene: Some(crate::scene::AddPolyToScene),

@@ -44,6 +44,7 @@ public:
     void      AddMenuItem(UIWidget *item);
     void      DeleteMenuItem(UIWidget *item);
     void      setName(str name);
+    void      EnsureLoaded(void);
     void      ShowMenu(Event *ev);
     void      HideMenu(Event *ev);
     void      ForceShow(void);

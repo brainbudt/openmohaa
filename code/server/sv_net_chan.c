@@ -171,6 +171,14 @@ void SV_Netchan_TransmitNextInQueue(client_t *client)
 
     Netchan_Transmit(&client->netchan, netbuf->msg.cursize, netbuf->msg.data, sv_netprofile->integer ? &client->netprofile.downstream : NULL);
 
+	if (client->netchan.remoteAddress.type == NA_LOOPBACK)
+	{
+		while (client->netchan.unsentFragments)
+		{
+			Netchan_TransmitNextFragment(&client->netchan, sv_netprofile->integer ? &client->netprofile.downstream : NULL);
+		}
+	}
+
 	// pop from queue
 	client->netchan_start_queue = netbuf->next;
 	if(!client->netchan_start_queue)
@@ -231,7 +239,7 @@ void SV_Netchan_Transmit( client_t *client, msg_t *msg)
 	{
 		netchan_buffer_t *netbuf;
 		Com_DPrintf("#462 SV_Netchan_Transmit: unsent fragments, stacked\n");
-		netbuf = (netchan_buffer_t *) Z_Malloc(sizeof(netchan_buffer_t));
+		netbuf = (netchan_buffer_t *) Z_TagMalloc(sizeof(netchan_buffer_t), TAG_GENERAL);
 		// store the msg, we can't store it encoded, as the encoding depends on stuff we still have to finish sending
 		MSG_Copy(&netbuf->msg, netbuf->msgBuffer, sizeof( netbuf->msgBuffer ), msg);
 #ifdef LEGACY_PROTOCOL
@@ -253,6 +261,13 @@ void SV_Netchan_Transmit( client_t *client, msg_t *msg)
 			SV_Netchan_Encode(client, msg, client->lastClientCommandString);
 #endif
         Netchan_Transmit(&client->netchan, msg->cursize, msg->data, sv_netprofile->integer ? &client->netprofile.downstream : NULL);
+		if (client->netchan.remoteAddress.type == NA_LOOPBACK)
+		{
+			while (client->netchan.unsentFragments)
+			{
+				Netchan_TransmitNextFragment(&client->netchan, sv_netprofile->integer ? &client->netprofile.downstream : NULL);
+			}
+		}
 	}
 }
 

@@ -205,8 +205,10 @@ skelAnimDataGameHeader_t *skelAnimDataGameHeader_s::AllocAnimData(size_t numFram
     const size_t animSize =
         sizeof(skelAnimDataGameHeader_t) + (16 * (3 * numFrames - 3)) + 16 * numChannels * numFrames;
 
-    data        = (skelAnimDataGameHeader_t *)Skel_Alloc(animSize);
-    data->flags = 0;
+    data                  = (skelAnimDataGameHeader_t *)Skel_Alloc(animSize);
+    data->flags           = 0;
+    data->bContiguousSlab = false;
+    data->m_frame         = NULL;
     data->channelList.InitChannels();
     data->nBytesUsed = animSize;
     data->numFrames  = numFrames;
@@ -215,13 +217,15 @@ skelAnimDataGameHeader_t *skelAnimDataGameHeader_s::AllocAnimData(size_t numFram
 
 skelAnimDataGameHeader_s *skelAnimDataGameHeader_s::AllocRLEChannelData(size_t numChannels)
 {
-    int                       animSize;
+    size_t                    animSize;
     skelAnimDataGameHeader_t *data;
 
-    animSize             = sizeof(skelAnimDataGameHeader_t) + (numChannels - 1) * sizeof(skanChannelHdr);
-    data                 = (skelAnimDataGameHeader_t *)Skel_Alloc(animSize);
-    data->flags          = 0;
-    data->nTotalChannels = numChannels;
+    animSize = sizeof(skelAnimDataGameHeader_t) + (numChannels > 1 ? numChannels - 1 : 0) * sizeof(skanChannelHdr);
+    data     = (skelAnimDataGameHeader_t *)Skel_Alloc(animSize);
+    memset((void *)data, 0, animSize);
+    data->flags           = 0;
+    data->bContiguousSlab = false;
+    data->nTotalChannels  = (short int)numChannels;
     data->channelList.InitChannels();
     data->nBytesUsed = animSize;
     return data;
@@ -286,18 +290,20 @@ void skelAnimDataGameHeader_s::DeallocAnimData(skelAnimDataGameHeader_t *data)
         return;
     }
 
-    for (i = 0; i < data->nTotalChannels; i++) {
-        pChannel    = &data->ary_channels[i];
-        channelType = GetBoneChannelType(data->channelList.ChannelName(skeletor_c::ChannelNames(), i));
+    if (!data->bContiguousSlab) {
+        for (i = 0; i < data->nTotalChannels; i++) {
+            pChannel    = &data->ary_channels[i];
+            channelType = GetBoneChannelType(data->channelList.ChannelName(skeletor_c::ChannelNames(), i));
 
-        if (channelType != 2) {
-            Skel_Free(pChannel->ary_frames);
+            if (channelType != CHANNEL_NONE && pChannel->ary_frames) {
+                Skel_Free(pChannel->ary_frames);
+            }
         }
     }
 
     data->channelList.CleanUpChannels();
 
-    if (data->m_frame) {
+    if (!data->bContiguousSlab && data->m_frame) {
         Skel_Free(data->m_frame);
     }
 

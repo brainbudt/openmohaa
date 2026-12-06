@@ -1,26 +1,37 @@
 include_directories(${SOURCE_DIR}/gamespy/common)
 include_directories(${SOURCE_DIR}/gamespy/gcdkey)
 
-file(GLOB SRCS_common
-	${SOURCE_DIR}/gamespy/common/*.c
-    ${SOURCE_DIR}/gamespy/darray.c
-    ${SOURCE_DIR}/gamespy/gserver.c
-    ${SOURCE_DIR}/gamespy/gserverlist.c
+set(SRCS_common
+	${SOURCE_DIR}/gamespy/common/gsAssert.c
+	${SOURCE_DIR}/gamespy/common/gsAvailable.c
+	${SOURCE_DIR}/gamespy/common/gsDebug.c
+	${SOURCE_DIR}/gamespy/common/gsMemory.c
+	${SOURCE_DIR}/gamespy/common/gsPlatform.c
+	${SOURCE_DIR}/gamespy/common/gsPlatformSocket.c
+	${SOURCE_DIR}/gamespy/common/gsPlatformThread.c
+	${SOURCE_DIR}/gamespy/common/gsPlatformUtil.c
+	${SOURCE_DIR}/gamespy/common/gsStringUtil.c
+	${SOURCE_DIR}/gamespy/darray.c
+	${SOURCE_DIR}/gamespy/gserver.c
+	${SOURCE_DIR}/gamespy/gserverlist.c
 	${SOURCE_DIR}/gamespy/hashtable.c
 	${SOURCE_DIR}/gamespy/md5c.c
 	${SOURCE_DIR}/gamespy/gutil.c
 )
 
-file(GLOB SRCS_gcdkey
-    ${SOURCE_DIR}/gamespy/gcdkey/*.c
+set(SRCS_gcdkey
+	${SOURCE_DIR}/gamespy/gcdkey/gcdkeyc.c
+	${SOURCE_DIR}/gamespy/gcdkey/gcdkeys.c
 )
 
-file(GLOB SRCS_natneg
-    ${SOURCE_DIR}/gamespy/natneg/*.c
+set(SRCS_natneg
+	${SOURCE_DIR}/gamespy/natneg/NATify.c
+	${SOURCE_DIR}/gamespy/natneg/natneg.c
 )
 
-file(GLOB SRCS_qr2
-    ${SOURCE_DIR}/gamespy/qr2/*.c
+set(SRCS_qr2
+	${SOURCE_DIR}/gamespy/qr2/qr2.c
+	${SOURCE_DIR}/gamespy/qr2/qr2regkeys.c
 )
 
 add_library(gcd_common STATIC ${SRCS_common})
@@ -37,16 +48,8 @@ endif()
 
 set(DEPENDENT_LIBS
 	gcd_key
-#	gcd_gp
-#	gcd_gstats
 	gcd_natneg
-#	gcd_pinger
-#	gcd_pt
 	gcd_qr2
-#	gcd_sake
-#	gcd_sc
-#	gcd_serverbrowsing
-#	gcd_webservices
 )
 
 target_link_libraries(gcd INTERFACE ${DEPENDENT_LIBS})

@@ -1,5 +1,6 @@
 mod abi;
 mod assets;
+mod cache;
 mod capture;
 mod font;
 mod lighting;
@@ -45,6 +46,45 @@ unsafe extern "C" {
 fn log(s: &str) {
     if let Ok(msg) = CString::new(s) {
         unsafe { renderer_print(IMPORTS.get().Printf, msg.as_ptr()) }
+    }
+}
+pub(crate) fn env_enabled(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0")
+}
+pub(crate) fn timing_enabled(headless: bool) -> bool {
+    match std::env::var_os("MOHAA_TIMING") {
+        Some(v) if v == "0" => false,
+        Some(v) if !v.is_empty() => true,
+        _ => headless,
+    }
+}
+pub(crate) fn format_timing(phase: &str, duration: std::time::Duration, detail: &str) -> String {
+    let ms = duration.as_secs_f64() * 1000.0;
+    let mut escaped = String::with_capacity(detail.len());
+    for ch in detail.chars() {
+        match ch {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(escaped, "\\u{:04x}", c as u32);
+            }
+            c => escaped.push(c),
+        }
+    }
+    format!(
+        "MOHAA_TIMING {{\"phase\":\"{phase}\",\"duration_ms\":{ms:.2},\"detail\":\"{escaped}\"}}\n"
+    )
+}
+pub(crate) fn emit_timing(phase: &str, duration: std::time::Duration, detail: &str) {
+    let line = format_timing(phase, duration, detail);
+    if IMPORTS.get().Printf.is_some() {
+        log(&line);
+    } else {
+        eprint!("{line}");
     }
 }
 fn with<T: Default>(f: impl FnOnce(&mut Renderer) -> T) -> T {
@@ -99,6 +139,7 @@ pub unsafe extern "C" fn GetRefAPI(api_version: c_int, rimp: *mut RefImport) -> 
             Cmd_Argv,
             FS_WriteFile,
             FS_FileExists,
+            FS_FileIsInPAK,
             CG_ProcessInitCommands,
             CG_EndTiki,
             CM_BoxTrace,
@@ -164,7 +205,18 @@ unsafe extern "C" fn BeginRegistration(config: *mut glconfig_t) {
             unsafe { config.write_bytes(0, 1) };
             return;
         }
-        with(|r| unsafe { config.write(r.config()) });
+        with(|r| {
+            r.ui.gpu.begin_upload_batch();
+            unsafe { config.write(r.config()) }
+        });
+    });
+}
+extern "C" fn EndRegistration() {
+    guard_void(|| {
+        with(|r| {
+            r.ui.gpu.end_upload_batch();
+            r.on_end_registration();
+        });
     });
 }
 extern "C" fn Shutdown(destroy: qboolean) {
@@ -190,6 +242,8 @@ extern "C" fn BeginFrame(_: stereoFrame_t) {
             r.front = Default::default();
             r.submission = Default::default();
             r.frame_entities.clear();
+            r.first_3d_scene_start = None;
+            r.ui.gpu.flush_upload_batch();
             r.ui.begin()
         })
     });
@@ -482,10 +536,7 @@ fn active_image_options(ri: &RefImport) -> assets::ImageOptions {
 extern "C" fn ImageExists(name: *const c_char) -> i32 {
     guard(0, || {
         let name = assets::name(name);
-        let ri = IMPORTS.get();
-        with(|r| r.cached_shader(&name))
-            .unwrap_or_else(|| assets::image_exists(&ri, &name, active_image_options(&ri)))
-            .into()
+        with(|r| r.cached_shader(&name)).unwrap_or(false).into()
     })
 }
 unsafe extern "C" fn LoadRawImage(

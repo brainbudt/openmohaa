@@ -272,6 +272,9 @@ int qsort_compare_strings(const void *s1, const void *s2)
     return Q_stricmp(*(const char **)s1, *(const char **)s2);
 }
 
+extern qboolean CG_RegisterSoundsCached(char **fileList, int numFiles);
+extern void     CG_ResetCacheInitTracking(void);
+
 /*
 =================
 CG_RegisterSounds
@@ -286,6 +289,15 @@ void CG_RegisterSounds(void)
     int    i;
 
     fileList = cgi.FS_ListFilteredFiles("ubersound/", "scr", "*.scr", qfalse, &numFiles, qtrue);
+    if (fileList && numFiles > 1) {
+        qsort(fileList, numFiles, sizeof(char *), &qsort_compare_strings);
+    }
+
+    if (fileList && numFiles > 0 && CG_RegisterSoundsCached(fileList, numFiles)) {
+        cgi.FS_FreeFileList(fileList);
+        return;
+    }
+
     if (cg_target_game >= TG_MOHTA) {
         // Fixed in 2.0
         //  The behavior has changed, all aliases get cleared
@@ -297,8 +309,6 @@ void CG_RegisterSounds(void)
             cgi.Alias_Clear();
         }
     }
-    
-    qsort(fileList, numFiles, sizeof(char *), &qsort_compare_strings);
 
     for (i = 0; i < numFiles; i++) {
         // Added in 2.0
@@ -366,9 +376,11 @@ void CG_ProcessConfigString(int num, qboolean modelOnly)
                 cgs.model_draw[index] = hModel;
                 assert(CG_IsHandleUnique(hModel));
             }
-            tiki = cgi.R_Model_GetHandle(hModel);
-            if (tiki) {
-                CG_ProcessCacheInitCommands(tiki);
+            if (hModel) {
+                tiki = cgi.R_Model_GetHandle(hModel);
+                if (tiki) {
+                    CG_ProcessCacheInitCommands(tiki);
+                }
             }
 
             CG_ServerModelLoaded(str, hModel);
@@ -779,6 +791,7 @@ Called before every level change or subsystem restart
 */
 void CG_Shutdown(void)
 {
+    CG_ResetCacheInitTracking();
     L_ShutdownEvents();
     // Shutdown radar
     cgi.CL_InitRadar(NULL, NULL, -1);

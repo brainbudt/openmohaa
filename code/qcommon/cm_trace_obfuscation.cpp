@@ -22,7 +22,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "cm_local.h"
 
-static char com_token[MAX_TOKEN_CHARS];
+static char          com_token[MAX_TOKEN_CHARS];
+static obfuscation_t s_cachedObfuscationList[MAX_OBFUSCATIONS + 1];
+static qboolean      s_cachedObfuscationValid        = qfalse;
+static uint64_t      s_cachedObfuscationManifestHash = 0;
 
 /*
 ================
@@ -109,9 +112,16 @@ obfuscation_t *CM_SetupObfuscationMapping()
     int            numFiles;
     int            numObfuscations;
     int            i, j;
+    uint64_t       manifestHash;
 
-    list = (obfuscation_t *)Hunk_AllocateTempMemory(sizeof(obfuscation_t) * MAX_OBFUSCATIONS);
-    for (i = 0; i < MAX_OBFUSCATIONS; i++) {
+    manifestHash = CM_ComputePakManifestHash();
+    if (s_cachedObfuscationValid && s_cachedObfuscationManifestHash == manifestHash) {
+        return s_cachedObfuscationList;
+    }
+
+    s_cachedObfuscationValid = qfalse;
+    list                     = s_cachedObfuscationList;
+    for (i = 0; i <= MAX_OBFUSCATIONS; i++) {
         list[i].name[0]       = 0;
         list[i].heightDensity = 0;
         list[i].widthDensity  = 0;
@@ -211,7 +221,13 @@ obfuscation_t *CM_SetupObfuscationMapping()
         FS_FreeFile(buffer);
     }
 
-    list[numObfuscations].name[0] = 0;
+    if (files) {
+        FS_FreeFileList(files);
+    }
+
+    list[numObfuscations].name[0]   = 0;
+    s_cachedObfuscationManifestHash = manifestHash;
+    s_cachedObfuscationValid        = qtrue;
 
     return list;
 }
@@ -223,7 +239,9 @@ CM_ReleaseObfuscationMapping
 */
 void CM_ReleaseObfuscationMapping(obfuscation_t *obfuscation)
 {
-    Hunk_FreeTempMemory(obfuscation);
+    if (obfuscation && obfuscation != s_cachedObfuscationList) {
+        Hunk_FreeTempMemory(obfuscation);
+    }
 }
 
 /*

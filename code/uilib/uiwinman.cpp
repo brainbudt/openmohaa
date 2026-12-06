@@ -22,6 +22,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "ui_local.h"
 
+#include <utility>
+
 Event W_MouseExited
 (
     "mouse_exited",
@@ -693,40 +695,40 @@ void UIWindowManager::CreateMenus(void)
 
 UIReggedMaterial *UIWindowManager::RegisterShader(const str& name)
 {
-    int               i;
     UIReggedMaterial *regged;
+    const char       *cname = name.c_str();
+    std::string       key(cname ? cname : "");
 
-    for (i = 1; i <= m_materiallist.NumObjects(); i++) {
-        regged = m_materiallist.ObjectAt(i);
-        if (regged->GetName() == name) {
-            return regged;
-        }
+    auto it = m_materialMap.find(key);
+    if (it != m_materialMap.end()) {
+        return it->second;
     }
 
     regged = new UIReggedMaterial;
     regged->SetMaterial(name);
 
     m_materiallist.AddObject(regged);
+    m_materialMap.emplace(std::move(key), regged);
     return regged;
 }
 
 UIReggedMaterial *UIWindowManager::RefreshShader(const str& name)
 {
-    int               i;
     UIReggedMaterial *regged;
+    const char       *cname = name.c_str();
+    std::string       key(cname ? cname : "");
 
-    for (i = 1; i <= m_materiallist.NumObjects(); i++) {
-        regged = m_materiallist.ObjectAt(i);
-        if (regged->GetName() == name) {
-            regged->RefreshMaterial();
-            return regged;
-        }
+    auto it = m_materialMap.find(key);
+    if (it != m_materialMap.end()) {
+        it->second->RefreshMaterial();
+        return it->second;
     }
 
     regged = new UIReggedMaterial;
     regged->SetMaterial(name);
 
     m_materiallist.AddObject(regged);
+    m_materialMap.emplace(std::move(key), regged);
     return regged;
 }
 
@@ -976,6 +978,8 @@ void UIWindowManager::SetBindActive(UIWidget *w)
 void UIWindowManager::Shutdown(void)
 {
     int i;
+
+    m_materialMap.clear();
 
     for (i = m_materiallist.NumObjects(); i > 0; i--) {
         UIReggedMaterial *mat = m_materiallist.ObjectAt(i);
