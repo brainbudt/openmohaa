@@ -183,37 +183,42 @@ int	overflows;
 
 int MSG_WriteNegateValue_ver_15(int value, int bits)
 {
+	(void)bits;
+	const uint32_t u = static_cast<uint32_t>(value);
 	if (value >= 0) {
-		value <<= 1;
+		return static_cast<int>(u << 1);
 	}
 	else {
-		value = (~value << 1) | 1;
+		return static_cast<int>((~u << 1) | 1u);
 	}
-
-	return value;
 }
 
 int MSG_ReadNegateValue_ver_15(int value, int bits)
 {
-	if (value & 1) {
-		value = ~(value >> 1);
+	(void)bits;
+	const uint32_t u = static_cast<uint32_t>(value);
+	if (u & 1u) {
+		return static_cast<int>(~(u >> 1));
 	}
 	else {
-		value >>= 1;
+		return static_cast<int>(u >> 1);
 	}
-
-	return value;
 }
 
 int MSG_WriteNegateValue_ver_6(int value, int bits)
 {
+	(void)bits;
 	return value;
 }
 
 int MSG_ReadNegateValue_ver_6(int value, int bits)
 {
-	if (value & (1 << (bits - 1))) {
-		value |= -1 ^ ((1 << bits) - 1);
+	if (bits > 0 && bits < 32) {
+		const uint32_t signBit = 1u << (bits - 1);
+		const uint32_t u = static_cast<uint32_t>(value);
+		if (u & signBit) {
+			return static_cast<int>(u | ~((1u << bits) - 1u));
+		}
 	}
 
 	return value;
@@ -260,15 +265,14 @@ void MSG_WriteBits( msg_t *msg, int value, int bits ) {
 	// check for overflows
 	if ( bits != 32 ) {
 		if ( bits > 0 ) {
-			if ( value > ( ( 1 << bits ) - 1 ) || value < 0 ) {
+			const uint32_t maxVal = (1u << bits) - 1u;
+			if ( value < 0 || static_cast<uint32_t>(value) > maxVal ) {
 				overflows++;
 			}
 		} else {
-			int	r;
+			const int64_t r = 1LL << (-bits - 1);
 
-			r = 1 << (bits-1);
-
-			if ( value >  r - 1 || value < -r ) {
+			if ( static_cast<int64_t>(value) > r - 1 || static_cast<int64_t>(value) < -r ) {
 				overflows++;
 			}
 		}
@@ -305,7 +309,10 @@ void MSG_WriteBits( msg_t *msg, int value, int bits ) {
 			Com_Error(ERR_DROP, "can't write %d bits", bits);
 		}
 	} else {
-		value &= (0xffffffff>>(32-bits));
+		uint32_t uvalue = static_cast<uint32_t>(value);
+		if (bits < 32) {
+			uvalue &= (0xffffffffu >> (32 - bits));
+		}
 		if (bits&7) {
 			int nbits;
 			nbits = bits&7;
@@ -314,8 +321,8 @@ void MSG_WriteBits( msg_t *msg, int value, int bits ) {
 				return;
 			}
 			for(i=0;i<nbits;i++) {
-				Huff_putBit((value&1), msg->data, &msg->bit);
-				value = (value>>1);
+				Huff_putBit((uvalue&1u), msg->data, &msg->bit);
+				uvalue >>= 1;
 			}
 			bits = bits - nbits;
 		}
@@ -336,10 +343,10 @@ void MSG_WriteBits( msg_t *msg, int value, int bits ) {
 			const int count = bits / 8;
 			for ( i = 0; i < count; i++ ) {
 #if NET_MESSAGE_PROFILING
-				huffstats[static_cast<uint32_t>(value) % ARRAY_LEN(huffstats)]++;
+				huffstats[uvalue % ARRAY_LEN(huffstats)]++;
 #endif
-				symbols[i] = static_cast<byte>(value & 0xff);
-				value >>= 8;
+				symbols[i] = static_cast<byte>(uvalue & 0xffu);
+				uvalue >>= 8;
 			}
 			const auto status = count == 1
 				? mohaa_huff_encode_byte_at(msg->data, msg->maxsize, &msg->bit, symbols[0])
@@ -351,10 +358,10 @@ void MSG_WriteBits( msg_t *msg, int value, int bits ) {
 #else
 			for(i=0;i<bits;i+=8) {
 #if NET_MESSAGE_PROFILING
-				huffstats[value % ARRAY_LEN(huffstats)]++;
+				huffstats[uvalue % ARRAY_LEN(huffstats)]++;
 #endif
-				Huff_offsetTransmit( &msgHuff.compressor, (value & 0xff), msg->data, &msg->bit, msg->maxsize << 3 );
-				value = (value>>8);
+				Huff_offsetTransmit( &msgHuff.compressor, (uvalue & 0xffu), msg->data, &msg->bit, msg->maxsize << 3 );
+				uvalue >>= 8;
 
 				if ( msg->bit >= msg->maxsize << 3 ) {
 					msg->overflowed = qtrue;
@@ -394,6 +401,7 @@ int MSG_ReadBits( msg_t *msg, int bits ) {
 	} else {
 		sgn = qfalse;
 	}
+	const int totalBits = bits;
 
 	if (msg->oob) {
 		if (msg->readcount + (bits >> 3) > msg->cursize) {
@@ -425,6 +433,7 @@ int MSG_ReadBits( msg_t *msg, int bits ) {
 		else
 			Com_Error(ERR_DROP, "can't read %d bits", bits);
 	} else {
+		uint32_t uvalue = 0;
 		nbits = 0;
 		if (bits&7) {
 			nbits = bits&7;
@@ -433,7 +442,7 @@ int MSG_ReadBits( msg_t *msg, int bits ) {
 				return 0;
 			}
 			for(i=0;i<nbits;i++) {
-				value |= (Huff_getBit(msg->data, &msg->bit)<<i);
+				uvalue |= (static_cast<uint32_t>(Huff_getBit(msg->data, &msg->bit))<<i);
 			}
 			bits = bits - nbits;
 		}
@@ -450,12 +459,12 @@ int MSG_ReadBits( msg_t *msg, int bits ) {
 				return 0;
 			}
 			for (i = 0; i < count; i++) {
-				value |= static_cast<uint32_t>(symbols[i]) << (i * 8 + nbits);
+				uvalue |= static_cast<uint32_t>(symbols[i]) << (i * 8 + nbits);
 			}
 #else
 			for(i=0;i<bits;i+=8) {
 				Huff_offsetReceive (msgHuff.decompressor.tree, &get, msg->data, &msg->bit, msg->cursize<<3);
-				value |= (get<<(i+nbits));
+				uvalue |= (static_cast<uint32_t>(get)<<(i+nbits));
 
 				if (msg->bit > msg->cursize<<3) {
 					msg->readcount = msg->cursize + 1;
@@ -464,11 +473,12 @@ int MSG_ReadBits( msg_t *msg, int bits ) {
 			}
 #endif
 		}
+		value = static_cast<int>(uvalue);
 		msg->readcount = (msg->bit>>3)+1;
 	}
 
 	if (sgn) {
-		value = MSG_ReadNegateValue(value, bits);
+		value = MSG_ReadNegateValue(value, totalBits);
 	}
 
 	return value;
@@ -2110,13 +2120,9 @@ void MSG_ReadRegular_ver_15(msg_t* sb, int bits, int size, void* toF)
 			else
 			{
 				// full floating point value
-				unsigned int v = MSG_ReadBits(sb, 32);
-				if (v & 1) {
-					*(int*)toF = ((v + 0x7A000000) >> 1) | 0x80000000;
-				}
-				else {
-					*(int*)toF = (v + 0x7A000000) >> 1;
-				}
+				const uint32_t v = static_cast<uint32_t>(MSG_ReadBits(sb, 32));
+				const uint32_t raw = ((v + 0x7A000000u) >> 1) | ((v & 1u) << 31);
+				Com_Memcpy(toF, &raw, sizeof(raw));
 			}
 		}
 	}
@@ -2159,13 +2165,15 @@ void MSG_WriteRegular_ver_15(msg_t* sb, int bits, int size, const void* toF)
 				MSG_WriteBits(sb, trunc, -FLOAT_INT_BITS);
 			}
 			else {
-				int newvalue = *(int*)toF * 2 - 0x7A000000;
-				if (*(int*)toF < 0) {
-					newvalue |= 1;
+				uint32_t raw;
+				Com_Memcpy(&raw, toF, sizeof(raw));
+				uint32_t newvalue = (raw << 1) - 0x7A000000u;
+				if (raw & 0x80000000u) {
+					newvalue |= 1u;
 				}
 				MSG_WriteBits(sb, 1, 1);
 				// send as full floating point value
-				MSG_WriteBits(sb, newvalue, 32);
+				MSG_WriteBits(sb, static_cast<int>(newvalue), 32);
 			}
 		}
 	}

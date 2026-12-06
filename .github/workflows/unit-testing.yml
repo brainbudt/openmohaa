@@ -106,8 +106,12 @@ jobs:
             cmd = test.get("command") or []
             if cmd and os.path.abspath(cmd[0]).startswith(build_dir):
                 name = os.path.basename(cmd[0])
-                if name not in seen:
-                    seen.append(name)
+            elif not cmd and test.get("name"):
+                name = test["name"]
+            else:
+                continue
+            if name not in seen:
+                seen.append(name)
         print(" ".join(seen))
         ')
         test -n "$TARGETS"

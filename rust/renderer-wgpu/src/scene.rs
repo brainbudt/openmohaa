@@ -103,6 +103,7 @@ struct SkinnedSubmission {
     bone_offset: u32,
     bone_count: u32,
     light_offset: u32,
+    shader_rgba: [u8; 4],
     renderfx: i32,
     shader_time: f32,
 }
@@ -113,7 +114,7 @@ pub struct Submission {
     swipes: Vec<Swipe>,
     active_swipe: Option<Swipe>,
     entities: Vec<usize>,
-    models: Vec<(crate::tiki::Batch, i32)>,
+    models: Vec<(crate::tiki::Batch, i32, [u8; 4])>,
     skinned_models: Vec<SkinnedSubmission>,
     bones: Vec<GpuBone>,
     entity_lights: Vec<GpuEntityLighting>,
@@ -928,6 +929,7 @@ pub unsafe extern "C" fn AddRefEntityToScene(ent: *const refEntity_t, parent: i3
                                     bone_offset: pose.bone_offset,
                                     bone_count: pose.bone_count,
                                     light_offset,
+                                    shader_rgba: e.shaderRGBA,
                                     renderfx: e.renderfx,
                                     shader_time: e.shaderTime,
                                 });
@@ -944,7 +946,7 @@ pub unsafe extern "C" fn AddRefEntityToScene(ent: *const refEntity_t, parent: i3
                             })
                         };
                         if let Ok(batch) = result {
-                            r.submission.models.push((batch, e.renderfx));
+                            r.submission.models.push((batch, e.renderfx, e.shaderRGBA));
                         }
                     }
                 }
@@ -1472,6 +1474,32 @@ pub unsafe extern "C" fn SwipeEnd() {
     });
 }
 
+fn apply_noworldmodel_lighting_slices(
+    skinned_lights: impl IntoIterator<Item = (u32, [u8; 4])>,
+    entity_lights: &mut [GpuEntityLighting],
+    models: &mut [(crate::tiki::Batch, i32, [u8; 4])],
+) {
+    for (light_offset, shader_rgba) in skinned_lights {
+        if let Some(lit) = entity_lights.get_mut(light_offset as usize) {
+            *lit = GpuEntityLighting::unlit(shader_rgba);
+        }
+    }
+    for (batch, _, shader_rgba) in models {
+        batch.set_unlit_color(*shader_rgba);
+    }
+}
+
+fn apply_noworldmodel_lighting(input: &mut Submission) {
+    apply_noworldmodel_lighting_slices(
+        input
+            .skinned_models
+            .iter()
+            .map(|sub| (sub.light_offset, sub.shader_rgba)),
+        &mut input.entity_lights,
+        &mut input.models,
+    );
+}
+
 pub unsafe extern "C" fn RenderScene(rd: *const refdef_t) {
     guard_void(|| {
         if let Some(rd) = unsafe { rd.as_ref() } {
@@ -1480,6 +1508,9 @@ pub unsafe extern "C" fn RenderScene(rd: *const refdef_t) {
                     ensure_map_rt(r);
                 }
                 let mut input = std::mem::take(&mut r.submission);
+                if rd.rdflags & 1 != 0 {
+                    apply_noworldmodel_lighting(&mut input);
+                }
                 let debug_lines = if rd.rdflags & 1 == 0 {
                     std::mem::take(&mut r.debug_lines)
                 } else {
@@ -1489,7 +1520,7 @@ pub unsafe extern "C" fn RenderScene(rd: *const refdef_t) {
                 let (sky_models, models) = input
                     .models
                     .into_iter()
-                    .partition(|(_, fx)| fx & RF_SKYENTITY as i32 != 0);
+                    .partition(|(_, fx, _)| fx & RF_SKYENTITY as i32 != 0);
                 input.models = models;
                 sky_input.models = sky_models;
                 let (sky_skinned, world_skinned): (Vec<_>, Vec<_>) = input
@@ -2120,7 +2151,7 @@ fn render(
             });
         }
     }
-    for (batch, fx) in input.models {
+    for (batch, fx, _) in input.models {
         if fx & RF_SHADOW_PLANE as i32 != 0 || (portal_view && fx & RF_FIRST_PERSON as i32 != 0) {
             continue;
         }
@@ -2941,5 +2972,58 @@ mod tests {
             assert!((v.xyz[1].abs() - 1.).abs() < 1e-4);
             assert!((v.xyz[2] - 5.).abs() < 1e-4 || (v.xyz[2] - 25.).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn noworldmodel_lighting_overrides_dark_world_samples_for_skinned_and_cpu_models() {
+        let mut entity_lights = vec![
+            GpuEntityLighting::default(),
+            GpuEntityLighting {
+                ambient_count: [10., 20., 30., 2.],
+                shader_rgba: [0.5, 0.25, 1., 0.75],
+                light_axis: [[1., 0., 0., 0.]; 8],
+                light_color: [[40., 40., 40., 0.]; 8],
+            },
+        ];
+        let mut models = vec![(
+            crate::tiki::Batch {
+                vertices: vec![
+                    Vertex {
+                        color: [0, 0, 0, 255],
+                        ..Default::default()
+                    },
+                    Vertex {
+                        color: [12, 34, 56, 255],
+                        ..Default::default()
+                    },
+                ],
+                indices: vec![0, 1],
+                surfaces: Vec::new(),
+            },
+            0,
+            [255, 255, 255, 255],
+        )];
+
+        apply_noworldmodel_lighting_slices(
+            [(0, [255, 255, 255, 255]), (1, [128, 64, 255, 200])],
+            &mut entity_lights,
+            &mut models,
+        );
+
+        assert_eq!(
+            entity_lights[0],
+            GpuEntityLighting::unlit([255, 255, 255, 255])
+        );
+        assert_eq!(
+            entity_lights[1],
+            GpuEntityLighting::unlit([128, 64, 255, 200])
+        );
+        assert!(
+            models[0]
+                .0
+                .vertices
+                .iter()
+                .all(|v| v.color == [255, 255, 255, 255])
+        );
     }
 }
