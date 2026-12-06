@@ -57,6 +57,7 @@ public:
     qboolean  active;
     float     alphastep;
     int       renderfx;
+    qboolean  canUpdate;
     str       name;
     beam_t   *next;
     beam_t   *prev;
@@ -86,6 +87,7 @@ beam_t::beam_t()
     active          = 0;
     alphastep       = 0;
     renderfx        = 0;
+    canUpdate       = qfalse;
     memset(shaderRGBA, 0, 4);
     next = NULL;
     prev = NULL;
@@ -281,6 +283,10 @@ static void CG_AddBeamsFromList(beamEnt_t *be, int beamshader)
         }
 
         // Calculate the blend factor for fading
+        if (be->life <= 0.0f) {
+            bl->time = 0;
+            continue;
+        }
         frac = (float)(cg.time - bl->time) / (float)be->life;
         fade = 1.0f - frac;
 
@@ -958,7 +964,11 @@ void CG_AddBeams(void)
         }
 
         // Fade the beam based on it's life
-        fade = (float)(b->endtime - cg.time) / (float)b->life;
+        if (b->life > 0.0f) {
+            fade = (float)(b->endtime - cg.time) / (float)b->life;
+        } else {
+            fade = 0.0f;
+        }
 
         if (b->flags & BEAM_FADE) {
             for (ii = 0; ii < 4; ii++) {
@@ -1119,37 +1129,41 @@ void CG_AddBeams(void)
     }
 }
 
-void CG_CreateBeam(
-    const vec3_t      start,
-    const vec3_t      dir,
-    int               owner,
-    qhandle_t         hModel,
-    float             alpha,
-    float             scale,
-    int               flags,
-    float             length,
-    int               life,
-    qboolean          create,
-    const vec3_t      endpointvec,
-    int               min_offset,
-    int               max_offset,
-    int               overlap,
-    int               numSubdivisions,
-    int               delay,
-    const char        *beamshadername,
-    float             modulate[4],
-    int               numspherebeams,
-    float             sphereradius,
-    int               toggledelay,
-    float             endalpha,
-    int               renderfx,
-    const char        *name
+void CG_CreateBeamWithShader(
+    const vec3_t  start,
+    const vec3_t  dir,
+    int           owner,
+    qhandle_t     hModel,
+    float         alpha,
+    float         scale,
+    int           flags,
+    float         length,
+    int           life,
+    qboolean      create,
+    const vec3_t  endpointvec,
+    int           min_offset,
+    int           max_offset,
+    int           overlap,
+    int           numSubdivisions,
+    int           delay,
+    qhandle_t     beamshader,
+    float         modulate[4],
+    int           numspherebeams,
+    float         sphereradius,
+    int           toggledelay,
+    float         endalpha,
+    int           renderfx,
+    const char   *name
 )
 {
     int     i;
     beam_t *b;
     vec3_t  end;
     trace_t trace;
+
+    if (create && !cl_free_beams) {
+        return;
+    }
 
     // Check to see if endpoint is specified
     if (endpointvec) {
@@ -1164,7 +1178,7 @@ void CG_CreateBeam(
     // If we aren't creating a beam, then search the beams for this one already active
     if (!create) {
         for (i = 0, b = cl_active_beams; b; i++, b = b->next) {
-            if (b->entity == owner) {
+            if (b->canUpdate && b->entity == owner) {
                 if (name && b->name == name) {
                     b->endtime         = cg.time + life;
                     b->hModel          = hModel;
@@ -1174,7 +1188,7 @@ void CG_CreateBeam(
                     b->min_offset      = min_offset;
                     b->max_offset      = max_offset;
                     b->alpha           = alpha;
-                    b->beamshader      = cgi.R_RegisterShader(beamshadername);
+                    b->beamshader      = beamshader;
                     b->numSubdivisions = numSubdivisions;
                     b->delay           = delay;
                     b->life            = life;
@@ -1194,7 +1208,7 @@ void CG_CreateBeam(
                         b->shaderRGBA[i] = modulate[i] * (float)b->shaderRGBA[3];
                     }
 
-                    b->alphastep = ((float)(endalpha - alpha) / (float)b->numSubdivisions);
+                    b->alphastep = (b->numSubdivisions > 0) ? ((float)(endalpha - alpha) / (float)b->numSubdivisions) : 0.0f;
 
                     VectorCopy(start, b->start);
                     VectorCopy(end, b->end);
@@ -1226,7 +1240,7 @@ void CG_CreateBeam(
         b->overlap         = overlap;
         b->min_offset      = min_offset;
         b->max_offset      = max_offset;
-        b->beamshader      = cgi.R_RegisterShader(beamshadername);
+        b->beamshader      = beamshader;
         b->numSubdivisions = numSubdivisions;
         b->delay           = delay;
         b->update_time     = 0; //cg.time + delay;
@@ -1236,7 +1250,12 @@ void CG_CreateBeam(
         b->active          = true;
         b->toggledelay     = toggledelay;
         b->renderfx        = renderfx;
-        b->name            = name;
+        if (create) {
+            b->canUpdate = qfalse;
+        } else {
+            b->canUpdate = qtrue;
+            b->name      = name;
+        }
 
         // take the alpha from the entity if less than 1, else grab it from the client commands version
         if (alpha < 1) {
@@ -1250,13 +1269,75 @@ void CG_CreateBeam(
             b->shaderRGBA[i] = modulate[i] * (float)b->shaderRGBA[3];
         }
 
-        b->alphastep = ((float)(endalpha - alpha) / (float)b->numSubdivisions);
+        b->alphastep = (b->numSubdivisions > 0) ? ((float)(endalpha - alpha) / (float)b->numSubdivisions) : 0.0f;
 
         VectorCopy(start, b->start);
         VectorCopy(end, b->end);
         return;
     }
     return;
+}
+
+void CG_CreateBeam(
+    const vec3_t      start,
+    const vec3_t      dir,
+    int               owner,
+    qhandle_t         hModel,
+    float             alpha,
+    float             scale,
+    int               flags,
+    float             length,
+    int               life,
+    qboolean          create,
+    const vec3_t      endpointvec,
+    int               min_offset,
+    int               max_offset,
+    int               overlap,
+    int               numSubdivisions,
+    int               delay,
+    const char        *beamshadername,
+    float             modulate[4],
+    int               numspherebeams,
+    float             sphereradius,
+    int               toggledelay,
+    float             endalpha,
+    int               renderfx,
+    const char        *name
+)
+{
+    qhandle_t beamshader;
+
+    if (create && !cl_free_beams) {
+        return;
+    }
+
+    beamshader = cgi.R_RegisterShader(beamshadername);
+    CG_CreateBeamWithShader(
+        start,
+        dir,
+        owner,
+        hModel,
+        alpha,
+        scale,
+        flags,
+        length,
+        life,
+        create,
+        endpointvec,
+        min_offset,
+        max_offset,
+        overlap,
+        numSubdivisions,
+        delay,
+        beamshader,
+        modulate,
+        numspherebeams,
+        sphereradius,
+        toggledelay,
+        endalpha,
+        renderfx,
+        name
+    );
 }
 
 void CG_KillBeams(int entity_number)

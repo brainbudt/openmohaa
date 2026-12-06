@@ -1580,6 +1580,7 @@ void CG_ParseCGMessage_ver_15()
         case CGM_HUDDRAW_ALPHA:
             iInfo                                = cgi.MSG_ReadByte();
             cgi.HudDrawElements[iInfo].vColor[3] = cgi.MSG_ReadByte() / 255.0;
+            CG_HudDrawUpdateSlot(iInfo);
             break;
 
         case CGM_HUDDRAW_STRING:
@@ -1588,6 +1589,7 @@ void CG_ParseCGMessage_ver_15()
             Q_strncpyz(
                 cgi.HudDrawElements[iInfo].string, cgi.MSG_ReadString(), sizeof(cgi.HudDrawElements[iInfo].string)
             );
+            CG_HudDrawUpdateSlot(iInfo);
             break;
 
         case CGM_HUDDRAW_FONT:

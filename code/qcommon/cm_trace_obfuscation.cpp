@@ -470,6 +470,10 @@ float CM_ObfuscationTrace(const vec3_t start, const vec3_t end, clipHandle_t han
     vec3_t      delta;
     traceWork_t tw;
 
+    if (!handle && !cm.hasObfuscationBrushes) {
+        return 0.0f;
+    }
+
     model = CM_ClipHandleToModel(handle);
 
     c_traces++;
@@ -494,5 +498,9 @@ CM_VisualObfuscation
 */
 float CM_VisualObfuscation(const vec3_t start, const vec3_t end)
 {
+    if (!cm.hasObfuscationBrushes) {
+        return 0.0f;
+    }
+
     return CM_ObfuscationTrace(start, end, 0);
 }

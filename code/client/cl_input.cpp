@@ -27,6 +27,15 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 unsigned	frame_msec;
 int			old_com_frameTime;
 
+static qboolean	cl_newCmdCreated = qfalse;
+static int		cl_rawFrameMsec = 1;
+static int		cl_cmdAccumFrametime = 0;
+static float	cl_pendingMouseForward = 0.0f;
+static float	cl_pendingMouseRight = 0.0f;
+static qboolean	cl_pendingMouseButtonAny = qfalse;
+static int		cl_lastLoopReliableSent = 0;
+static int		cl_lastLoopServerMsgAcked = 0;
+
 /*
 ===============================================================================
 
@@ -200,11 +209,21 @@ float CL_KeyState( kbutton_t *key ) {
 	if ( key->active ) {
 		// still down
 		if ( !key->downtime ) {
-			msec = com_frameTime;
+			msec = frame_msec;
 		} else {
-			msec += com_frameTime - key->downtime;
+			int held = com_frameTime - (int)key->downtime;
+			if ( held > 0 ) {
+				msec += held;
+				key->downtime = com_frameTime;
+			} else if ( cl_rawFrameMsec <= 0 ) {
+				// cl.serverTime advanced before integer com_frameTime ticked
+				// (sub-ms phase offset or timescale > 1): keep held keys active
+				msec = frame_msec;
+				key->downtime = com_frameTime;
+			} else if ( held < 0 ) {
+				key->downtime = com_frameTime;
+			}
 		}
-		key->downtime = com_frameTime;
 	}
 
 #if 0
@@ -335,11 +354,12 @@ Moves the local angle positions
 */
 void CL_AdjustAngles( void ) {
 	float	speed;
+	int		frametime = cl_cmdAccumFrametime > 0 ? cl_cmdAccumFrametime : cls.frametime;
 
 	if ( in_speed.active ) {
-		speed = 0.001 * cls.frametime * cl_anglespeedkey->value;
+		speed = 0.001f * frametime * cl_anglespeedkey->value;
 	} else {
-		speed = 0.001 * cls.frametime;
+		speed = 0.001f * frametime;
 	}
 
 	if ( !in_strafe.active ) {
@@ -521,10 +541,11 @@ void CL_JoystickMove( usercmd_t *cmd ) {
 		cmd->buttons |= BUTTON_RUN;
 	}
 
+	int frametime = cl_cmdAccumFrametime > 0 ? cl_cmdAccumFrametime : cls.frametime;
 	if ( in_speed.active ) {
-		anglespeed = 0.001 * cls.frametime * cl_anglespeedkey->value;
+		anglespeed = 0.001f * frametime * cl_anglespeedkey->value;
 	} else {
-		anglespeed = 0.001 * cls.frametime;
+		anglespeed = 0.001f * frametime;
 	}
 
 	if ( !in_strafe.active ) {
@@ -552,8 +573,29 @@ CL_MouseMove
 =================
 */
 void CL_MouseMove( usercmd_t *cmd ) {
+	static int64_t	lastMouseInputUs = 0;
+	static float	lastMouseMsec = 1.0f;
 	float	mx, my;
 	float	cgameSensitivity;
+	int		rawDx = cl.mouseDx[cl.mouseIndex];
+	int		rawDy = cl.mouseDy[cl.mouseIndex];
+	vec3_t	oldAngles;
+
+	if ( rawDx != 0 || rawDy != 0 ) {
+		int64_t nowUs = Sys_Microseconds();
+		if ( lastMouseInputUs > 0 ) {
+			int64_t deltaUs = nowUs - lastMouseInputUs;
+			if ( deltaUs < 50 ) {
+				deltaUs = 50;
+			} else if ( deltaUs > 200000 ) {
+				deltaUs = 200000;
+			}
+			lastMouseMsec = (float)( (double)deltaUs / 1000.0 );
+		} else {
+			lastMouseMsec = frame_msec > 0 ? (float)frame_msec : 1.0f;
+		}
+		lastMouseInputUs = nowUs;
+	}
 
 	// allow mouse smoothing
 	if (m_filter->integer)
@@ -571,8 +613,25 @@ void CL_MouseMove( usercmd_t *cmd ) {
 	cl.mouseDx[cl.mouseIndex] = 0;
 	cl.mouseDy[cl.mouseIndex] = 0;
 
+	if ( cmd != NULL ) {
+		if ( cl_pendingMouseButtonAny ) {
+			cmd->buttons |= BUTTON_ANY;
+			cl_pendingMouseButtonAny = qfalse;
+		}
+		if ( cl_pendingMouseRight != 0.0f ) {
+			cmd->rightmove = ClampChar( cmd->rightmove + cl_pendingMouseRight );
+			cl_pendingMouseRight = 0.0f;
+		}
+		if ( cl_pendingMouseForward != 0.0f ) {
+			cmd->forwardmove = ClampChar( cmd->forwardmove + cl_pendingMouseForward );
+			cl_pendingMouseForward = 0.0f;
+		}
+	}
+
     if (mx == 0.0f && my == 0.0f)
         return;
+
+	VectorCopy( cl.viewangles, oldAngles );
 
 	if (cl_mouseAccel->value != 0.0f)
 	{
@@ -581,7 +640,7 @@ void CL_MouseMove( usercmd_t *cmd ) {
 			float accelSensitivity;
 			float rate;
 			
-			rate = sqrt(mx * mx + my * my) / (float) frame_msec;
+			rate = sqrt(mx * mx + my * my) / lastMouseMsec;
 
 			accelSensitivity = cl_sensitivity->value + rate * cl_mouseAccel->value;
 			mx *= accelSensitivity;
@@ -600,8 +659,8 @@ void CL_MouseMove( usercmd_t *cmd ) {
 			// cl_mouseAccelOffset is the rate for which the acceleration will have doubled the non accelerated amplification
 			// NOTE: decouple the config cvars for independent acceleration setup along X and Y?
 
-			rate[0] = fabs(mx) / (float) frame_msec;
-			rate[1] = fabs(my) / (float) frame_msec;
+			rate[0] = fabs(mx) / lastMouseMsec;
+			rate[1] = fabs(my) / lastMouseMsec;
 			power[0] = powf(rate[0] / cl_mouseAccelOffset->value, cl_mouseAccel->value);
 			power[1] = powf(rate[1] / cl_mouseAccelOffset->value, cl_mouseAccel->value);
 
@@ -629,18 +688,32 @@ void CL_MouseMove( usercmd_t *cmd ) {
 	mx *= cgameSensitivity;
 	my *= cgameSensitivity;
 
-	cmd->buttons |= BUTTON_ANY;
+	if ( cmd != NULL ) {
+		cmd->buttons |= BUTTON_ANY;
+	} else {
+		cl_pendingMouseButtonAny = qtrue;
+	}
 
 	// add mouse X/Y movement to cmd
-	if(in_strafe.active)
-		cmd->rightmove = ClampChar(cmd->rightmove + m_side->value * mx);
-	else
+	if(in_strafe.active) {
+		if ( cmd != NULL ) {
+			cmd->rightmove = ClampChar(cmd->rightmove + m_side->value * mx);
+		} else {
+			cl_pendingMouseRight += m_side->value * mx;
+		}
+	} else {
 		cl.viewangles[YAW] -= m_yaw->value * mx;
+	}
 
-	if ((in_mlooking || cl_freelook->integer) && !in_strafe.active)
+	if ((in_mlooking || cl_freelook->integer) && !in_strafe.active) {
 		cl.viewangles[PITCH] += m_pitch->value * my;
-	else
-		cmd->forwardmove = ClampChar(cmd->forwardmove - m_forward->value * my);
+	} else {
+		if ( cmd != NULL ) {
+			cmd->forwardmove = ClampChar(cmd->forwardmove - m_forward->value * my);
+		} else {
+			cl_pendingMouseForward -= m_forward->value * my;
+		}
+	}
 
 	if (!isfinite(cl.viewangles[PITCH]) || !isfinite(cl.viewangles[YAW])) {
 		Com_DPrintf("Invalid client viewangles encountered (view pitch: %f, view yaw: %f)!\n", cl.viewangles[PITCH], cl.viewangles[YAW]);
@@ -648,6 +721,30 @@ void CL_MouseMove( usercmd_t *cmd ) {
 		Com_DPrintf("Resetting client viewangles\n");
 		cl.viewangles[PITCH] = 0;
 		cl.viewangles[YAW] = 0;
+	}
+
+	if ( cmd == NULL ) {
+		if ( cl.viewangles[PITCH] - oldAngles[PITCH] > 90 ) {
+			cl.viewangles[PITCH] = oldAngles[PITCH] + 90;
+		} else if ( oldAngles[PITCH] - cl.viewangles[PITCH] > 90 ) {
+			cl.viewangles[PITCH] = oldAngles[PITCH] - 90;
+		}
+
+		if ( cl.cmdNumber > 0 ) {
+			usercmd_t *latestCmd = &cl.cmds[ cl.cmdNumber & CMD_MASK ];
+			for ( int i = 0; i < 3; i++ ) {
+				latestCmd->angles[i] = ANGLE2SHORT( cl.viewangles[i] );
+			}
+		}
+
+		if ( cl_debugMove->integer ) {
+			if ( cl_debugMove->integer == 1 ) {
+				SCR_DebugGraph( fabs( cl.viewangles[YAW] - oldAngles[YAW] ) );
+			}
+			if ( cl_debugMove->integer == 2 ) {
+				SCR_DebugGraph( fabs( cl.viewangles[PITCH] - oldAngles[PITCH] ) );
+			}
+		}
 	}
 }
 
@@ -782,21 +879,48 @@ Create a new usercmd_t structure for this frame
 =================
 */
 void CL_CreateNewCommands( void ) {
-	usercmd_t	*cmd;
 	int			cmdNum;
+	qboolean	needNewCmd = qtrue;
+
+	cl_newCmdCreated = qfalse;
 
 	// no need to create usercmds until we have a gamestate
 	if ( clc.state < CA_PRIMED ) {
+		cl_cmdAccumFrametime = 0;
+		cl_pendingMouseForward = 0.0f;
+		cl_pendingMouseRight = 0.0f;
+		cl_pendingMouseButtonAny = qfalse;
 		return;
 	}
 
-	frame_msec = com_frameTime - old_com_frameTime;
-
-	// if running over 1000fps, act as if each frame is 1ms
-	// prevents divisions by zero
-	if ( frame_msec < 1 ) {
-		frame_msec = 1;
+	if ( cl.cmdNumber == 0 ) {
+		cl_cmdAccumFrametime = 0;
+		cl_pendingMouseForward = 0.0f;
+		cl_pendingMouseRight = 0.0f;
+		cl_pendingMouseButtonAny = qfalse;
 	}
+
+	cl_cmdAccumFrametime += cls.frametime;
+	if ( cl_cmdAccumFrametime > 200 ) {
+		cl_cmdAccumFrametime = 200;
+	}
+
+	if ( clc.state == CA_ACTIVE && cl.cmdNumber > 0 ) {
+		int lastServerTime = cl.cmds[ cl.cmdNumber & CMD_MASK ].serverTime;
+		if ( cl.serverTime >= lastServerTime && cl.serverTime - lastServerTime < 1 ) {
+			needNewCmd = qfalse;
+		}
+	}
+
+	if ( !needNewCmd ) {
+		// Sub-millisecond frame: apply mouse aiming immediately for zero-latency
+		// camera rotation without advancing cl.cmdNumber or clearing key latches.
+		CL_MouseMove( NULL );
+		return;
+	}
+
+	cl_rawFrameMsec = com_frameTime - old_com_frameTime;
+	frame_msec = cl_rawFrameMsec > 0 ? (unsigned)cl_rawFrameMsec : 1;
 
 	// if running less than 5fps, truncate the extra time to prevent
 	// unexpected moves after a hitch
@@ -805,12 +929,12 @@ void CL_CreateNewCommands( void ) {
 	}
 	old_com_frameTime = com_frameTime;
 
-
 	// generate a command for this frame
 	cl.cmdNumber++;
 	cmdNum = cl.cmdNumber & CMD_MASK;
 	cl.cmds[cmdNum] = CL_CreateCmd ();
-	cmd = &cl.cmds[cmdNum];
+	cl_cmdAccumFrametime = 0;
+	cl_newCmdCreated = qtrue;
 }
 
 /*
@@ -887,14 +1011,26 @@ qboolean CL_ReadyToSendPacket( void ) {
 		return qfalse;
 	}
 
-	// send every frame for loopbacks
+	// rate-limit loopback packets to at most 1000 Hz (new usercmd) plus immediate reliable/ack traffic
 	if ( clc.netchan.remoteAddress.type == NA_LOOPBACK ) {
-		return qtrue;
+		if ( clc.state != CA_ACTIVE || cl_newCmdCreated ||
+			clc.reliableSequence != cl_lastLoopReliableSent ||
+			clc.serverMessageSequence != cl_lastLoopServerMsgAcked ||
+			clc.netchan.unsentFragments ) {
+			return qtrue;
+		}
+		return qfalse;
 	}
 
-	// send every frame for LAN
+	// send on new usercmd or reliable/ack traffic for LAN
 	if ( cl_lanForcePackets->integer && Sys_IsLANAddress( clc.netchan.remoteAddress ) ) {
-		return qtrue;
+		if ( clc.state != CA_ACTIVE || cl_newCmdCreated ||
+			clc.reliableSequence != cl_lastLoopReliableSent ||
+			clc.serverMessageSequence != cl_lastLoopServerMsgAcked ||
+			clc.netchan.unsentFragments ) {
+			return qtrue;
+		}
+		return qfalse;
 	}
 
 	// check for exceeding cl_maxpackets
@@ -1041,6 +1177,8 @@ void CL_WritePacket( void ) {
 	cl.outPackets[ packetNum ].p_cmdNumber = cl.cmdNumber;
 	cl.outPackets[ packetNum ].p_eyeinfo = eyeInfo;
 	clc.lastPacketSentTime = cls.realtime;
+	cl_lastLoopReliableSent = clc.reliableSequence;
+	cl_lastLoopServerMsgAcked = clc.serverMessageSequence;
 
 	if ( cl_showSend->integer ) {
 		Com_Printf( "%zu ", buf.cursize );

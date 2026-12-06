@@ -1,5 +1,10 @@
 // Exercise the exported callbacks and inspect the same frame that present encodes.
-#![allow(unused_imports, unused_macros, dead_code)]
+#![allow(
+    unused_imports,
+    unused_macros,
+    dead_code,
+    clippy::items_after_test_module
+)]
 #[link(name = "sdl_window", kind = "static")]
 #[cfg_attr(not(target_os = "macos"), link(name = "SDL2"))]
 unsafe extern "C" {}
@@ -170,24 +175,21 @@ fn run_windowed(enhanced: bool) {
                 &[255, 0, 255, 255, 0, 255, 0, 255, 255, 255, 255, 255],
             )
         });
-        for enabled in [false, true] {
-            api.BeginFrame.unwrap()(0);
-            api.SetColor.unwrap()([1., 0., 1., 1.].as_ptr());
-            api.DrawBox.unwrap()(0., 0., w as f32, h as f32);
-            with(|r| push_shadow_scene(&mut r.ui, enabled));
-            api.SetColor.unwrap()([1.; 4].as_ptr());
-            api.DrawBox.unwrap()(w as f32 * 0.75, 0., w as f32 * 0.25, h as f32);
-            let red = if enabled { 54 } else { 128 };
-            with(|r| {
-                check_pixels(
-                    &mut r.ui,
-                    &[1, 3, 5, 7],
-                    &[
-                        255, 0, 255, 255, red, 0, 0, 255, 0, 100, 0, 255, 255, 255, 255, 255,
-                    ],
-                )
-            });
-        }
+        api.BeginFrame.unwrap()(0);
+        api.SetColor.unwrap()([1., 0., 1., 1.].as_ptr());
+        api.DrawBox.unwrap()(0., 0., w as f32, h as f32);
+        with(|r| push_layered_scene(&mut r.ui));
+        api.SetColor.unwrap()([1.; 4].as_ptr());
+        api.DrawBox.unwrap()(w as f32 * 0.75, 0., w as f32 * 0.25, h as f32);
+        with(|r| {
+            check_pixels(
+                &mut r.ui,
+                &[1, 3, 5, 7],
+                &[
+                    255, 0, 255, 255, 128, 0, 0, 255, 0, 100, 0, 255, 255, 255, 255, 255,
+                ],
+            )
+        });
         let effect = api.RegisterShaderNoMip.unwrap()(c"effect".as_ptr());
         assert!(effect > 0);
         let mut rear = sprite;
@@ -326,9 +328,9 @@ fn run_windowed(enhanced: bool) {
     }
 }
 
-// A red world receiver, green depth-hacked viewmodel and an offscreen sun blocker.
-fn push_shadow_scene(ui: &mut renderer::Ui, enabled: bool) {
-    use world_gpu::{Draw, Layer, Mesh, RtResources, Scene, Uniform};
+// A red world quad and green depth-hacked viewmodel inside a centered sub-viewport.
+fn push_layered_scene(ui: &mut renderer::Ui) {
+    use world_gpu::{Draw, Layer, Mesh, Scene, Uniform};
     let d = &ui.gpu.device;
     let [width, height] = ui.gpu.drawable();
     let mut vs = Vec::new();
@@ -355,25 +357,14 @@ fn push_shadow_scene(ui: &mut renderer::Ui, enabled: bool) {
             polygon_offset: false,
             diffuse: white.clone(),
             lightmap: white.clone(),
+            has_lightmap: false,
             blend: assets::Blend::OPAQUE,
             alpha: assets::AlphaTest::None,
-            rt_mat: [0.; 4],
             uv_row0: world_gpu::DrawInstance::IDENTITY_UV_ROW0,
             uv_row1: world_gpu::DrawInstance::IDENTITY_UV_ROW1,
             tc_gen: assets::TcGen::Base,
         });
     }
-    let blocker =
-        rt_bvh::triangle([-20., -20., 4.], [20., -20., 4.], [0., 20., 4.], [1.; 3], 0).unwrap();
-    let bvh = rt_bvh::Bvh::build(vec![blocker]);
-    let rt = RtResources::new(
-        d,
-        &ui.gpu.queue,
-        &ui.gpu.world.rt_layout,
-        bvh,
-        rt_bvh::build_sky_environment(None, &[None; 6], [0.; 3]),
-    )
-    .unwrap();
     let scene = Scene {
         world: Mesh::new(d, &vs, &(0..12).collect::<Vec<_>>()),
         dynamic: None,
@@ -383,7 +374,10 @@ fn push_shadow_scene(ui: &mut renderer::Ui, enabled: bool) {
         instances: Vec::new(),
         bones: Vec::new(),
         entity_lights: Vec::new(),
+        morph_weights: Vec::new(),
+        skinned_aux: None,
         prop_colors: None,
+        world_merged_indices: Vec::new(),
         portal_background: false,
         clear_stencil: true,
         viewport: [width / 4, 0, width / 2, height],
@@ -391,16 +385,6 @@ fn push_shadow_scene(ui: &mut renderer::Ui, enabled: bool) {
             matrix: std::array::from_fn(|r| std::array::from_fn(|c| f32::from(c == r))),
             ..bytemuck::Zeroable::zeroed()
         },
-        rt: Some(std::sync::Arc::new(rt)),
-        rt_uniform: rt_bvh::RtUniform {
-            counts: [u32::from(enabled), 1, 1, 0],
-            camera_pos: [0., 0., 2., 0.],
-            sun_color: [1.; 4],
-            sun_dir: [0., 0., 1., 1.],
-            params: [0.75, 0., 0., 0.],
-            ..Default::default()
-        },
-        rt_scale: 1.0,
         camera_pos: None,
     };
     ui.push_scene(scene);

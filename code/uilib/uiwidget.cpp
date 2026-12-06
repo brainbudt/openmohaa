@@ -23,6 +23,92 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "ui_local.h"
 #include "../qcommon/localization.h"
 
+#include <vector>
+
+unsigned int ui_widgetVisGeneration = 1;
+
+struct ui2DStateCache_t {
+    bool  windowValid;
+    bool  scissorEnabled;
+    bool  startTimeValid;
+    int   vx, vy, vw, vh;
+    float left, right, bottom, top;
+    int   sx, sy, sw, sh;
+    float startTime;
+};
+
+static ui2DStateCache_t s_ui2DState;
+static int              s_uiInDrawDepth = 0;
+
+struct uiVisibleChildEntry_t {
+    UIWidget *widget;
+    int       childIndex;
+};
+
+static std::vector<uiVisibleChildEntry_t> s_uWinManVisibleChildren;
+static bool                               s_uWinManVisibleDirty = true;
+static unsigned int                       s_uWinManVisibleGen   = 1;
+
+static inline void UI_MarkWinManVisibleDirty(void)
+{
+    s_uWinManVisibleDirty = true;
+    s_uWinManVisibleGen++;
+}
+
+void UI_Reset2DStateCache(void)
+{
+    s_ui2DState.windowValid    = false;
+    s_ui2DState.scissorEnabled = false;
+    s_ui2DState.startTimeValid = false;
+}
+
+static inline void UI_Apply2DWindowAndScissorCached(
+    int   vx,
+    int   vy,
+    int   vw,
+    int   vh,
+    float left,
+    float right,
+    float bottom,
+    float top,
+    int   sx,
+    int   sy,
+    int   sw,
+    int   sh
+)
+{
+    if (!s_ui2DState.windowValid || s_ui2DState.vx != vx || s_ui2DState.vy != vy
+        || s_ui2DState.vw != vw || s_ui2DState.vh != vh
+        || s_ui2DState.left != left || s_ui2DState.right != right
+        || s_ui2DState.bottom != bottom || s_ui2DState.top != top) {
+        uii.Rend_Set2D(vx, vy, vw, vh, left, right, bottom, top, -1.0f, 1.0f);
+        s_ui2DState.windowValid = true;
+        s_ui2DState.vx          = vx;
+        s_ui2DState.vy          = vy;
+        s_ui2DState.vw          = vw;
+        s_ui2DState.vh          = vh;
+        s_ui2DState.left        = left;
+        s_ui2DState.right       = right;
+        s_ui2DState.bottom      = bottom;
+        s_ui2DState.top         = top;
+        // Both GL1 Set2DWindow and wgpu window() reset scissor to the viewport rect.
+        s_ui2DState.sx = vx;
+        s_ui2DState.sy = vy;
+        s_ui2DState.sw = vw;
+        s_ui2DState.sh = vh;
+    }
+
+    if (!s_ui2DState.scissorEnabled || s_ui2DState.sx != sx || s_ui2DState.sy != sy
+        || s_ui2DState.sw != sw || s_ui2DState.sh != sh) {
+        uii.Rend_Scissor(sx, sy, sw, sh);
+        s_ui2DState.scissorEnabled = true;
+        s_ui2DState.sx             = sx;
+        s_ui2DState.sy             = sy;
+        s_ui2DState.sw             = sw;
+        s_ui2DState.sh             = sh;
+    }
+}
+
 Event W_Destroyed
 (
     "widget_destroyed",
@@ -695,6 +781,8 @@ UIWidget::UIWidget()
     m_bVirtual                 = false;
     m_scaleCvar                = NULL;
     m_enabledCvar              = "";
+    m_enabledCvarPtr           = NULL;
+    m_enabledCvarInverted      = false;
 
     m_fadeSequenceDelay    = 0;
     m_fadeSequenceFadeIn   = 0;
@@ -728,6 +816,12 @@ UIWidget::~UIWidget()
         m_parent->removeChild(this);
     }
 
+    if (this == &uWinMan) {
+        s_uWinManVisibleChildren.clear();
+        UI_MarkWinManVisibleDirty();
+        UI_Reset2DStateCache();
+    }
+
     // delete font
     if (m_font) {
         delete m_font;
@@ -752,6 +846,10 @@ bool UIWidget::addChild(UIWidget *widget)
         }
     }
 
+    if (this == &uWinMan) {
+        UI_MarkWinManVisibleDirty();
+    }
+
     return true;
 }
 
@@ -759,6 +857,9 @@ bool UIWidget::removeChild(UIWidget *widget)
 {
     if (m_children.ObjectInList(widget)) {
         m_children.RemoveObject(widget);
+        if (this == &uWinMan) {
+            UI_MarkWinManVisibleDirty();
+        }
         return true;
     }
 
@@ -840,25 +941,27 @@ void UIWidget::PropogateCoordinateSystem(void)
 
 void UIWidget::set2D(void)
 {
-    uii.Rend_Set2D(
-        m_screenframe.pos.x,
-        uid.vidHeight - (int)(m_screenframe.size.height + m_screenframe.pos.y),
-        m_screenframe.size.width,
-        m_screenframe.size.height,
-        m_clippedorigin.x,
-        m_clippedorigin.x + m_screenframe.size.width,
-        m_clippedorigin.y + m_screenframe.size.height,
-        m_clippedorigin.y,
-        -1.0,
-        1.0
-    );
+    const int   vx     = (int)m_screenframe.pos.x;
+    const int   vy     = uid.vidHeight - (int)(m_screenframe.size.height + m_screenframe.pos.y);
+    const int   vw     = (int)m_screenframe.size.width;
+    const int   vh     = (int)m_screenframe.size.height;
+    const float left   = m_clippedorigin.x;
+    const float right  = m_clippedorigin.x + m_screenframe.size.width;
+    const float bottom = m_clippedorigin.y + m_screenframe.size.height;
+    const float top    = m_clippedorigin.y;
 
-    uii.Rend_Scissor(
-        m_clippedframe.pos.x,
-        uid.vidHeight - (int)(m_clippedframe.size.height + m_clippedframe.pos.y),
-        m_clippedframe.size.width,
-        m_clippedframe.size.height
-    );
+    const int sx = (int)m_clippedframe.pos.x;
+    const int sy = uid.vidHeight - (int)(m_clippedframe.size.height + m_clippedframe.pos.y);
+    const int sw = (int)m_clippedframe.size.width;
+    const int sh = (int)m_clippedframe.size.height;
+
+    if (s_uiInDrawDepth > 0) {
+        // Subclass Draw() (e.g. View3D::Draw, UIFakkLabel 3D model) may have called R_RenderScene,
+        // resetting renderer 2D state. Force full re-emit and refresh cache.
+        UI_Reset2DStateCache();
+    }
+
+    UI_Apply2DWindowAndScissorCached(vx, vy, vw, vh, left, right, bottom, top, sx, sy, sw, sh);
 
     //
     // Added in OPM
@@ -868,7 +971,11 @@ void UIWidget::set2D(void)
         lastShowTime = uii.Sys_Milliseconds() / 1000.0;
     }
 
-    uii.Rend_Set2DStartTime(lastShowTime);
+    if (!s_ui2DState.startTimeValid || s_ui2DState.startTime != lastShowTime) {
+        uii.Rend_Set2DStartTime(lastShowTime);
+        s_ui2DState.startTimeValid = true;
+        s_ui2DState.startTime      = lastShowTime;
+    }
 }
 
 void UIWidget::Draw(void) {}
@@ -944,7 +1051,7 @@ void UIWidget::Motion(void)
         }
 
         m_fadeSequenceLastTime = t;
-    } else if (m_fadetime >= 0.0) {
+    } else if (m_fadetime > 0.0f) {
         frac = (t - m_starttime) / m_fadetime;
 
         m_alpha = frac;
@@ -958,7 +1065,7 @@ void UIWidget::Motion(void)
     }
 
     if (m_direction) {
-        frac = (t - m_starttime) / m_motiontime;
+        frac = (m_motiontime > 0.0f) ? ((t - m_starttime) / m_motiontime) : 1.0f;
 
         if (m_motiontype == MOTION_OUT) {
             frac = 1.0 - frac;
@@ -1125,6 +1232,9 @@ void UIWidget::BringToFront(void)
                 != (m_flags & 0x30)) {
                 ArrangeWidgetList(m_parent->m_children);
             }
+            if (m_parent == &uWinMan) {
+                UI_MarkWinManVisibleDirty();
+            }
         }
     }
 }
@@ -1202,6 +1312,12 @@ void UIWidget::Shutdown(void)
     if (m_font) {
         delete m_font;
         m_font = NULL;
+    }
+
+    if (this == &uWinMan) {
+        s_uWinManVisibleChildren.clear();
+        UI_MarkWinManVisibleDirty();
+        UI_Reset2DStateCache();
     }
 }
 
@@ -1604,7 +1720,13 @@ void UIWidget::Enable(void)
     int i;
 
     setShow(true);
-    m_enabled = true;
+    if (!m_enabled) {
+        m_enabled = true;
+        ui_widgetVisGeneration++;
+        if (m_parent == &uWinMan) {
+            UI_MarkWinManVisibleDirty();
+        }
+    }
 
     n = m_children.NumObjects();
     for (i = 1; i <= n; i++) {
@@ -1618,7 +1740,13 @@ void UIWidget::Disable(void)
     int i;
 
     PostEvent(EV_Widget_Hide, 0);
-    m_enabled = false;
+    if (m_enabled) {
+        m_enabled = false;
+        ui_widgetVisGeneration++;
+        if (m_parent == &uWinMan) {
+            UI_MarkWinManVisibleDirty();
+        }
+    }
 
     n = m_children.NumObjects();
     for (i = 1; i <= n; i++) {
@@ -1631,24 +1759,27 @@ void UIWidget::Disable(void)
 
 bool UIWidget::isEnabled(void)
 {
-    if (!strcmp(m_enabledCvar.c_str(), "")) {
-        return m_enabled;
+    if (!m_enabled) {
+        return false;
     }
 
-    if (m_enabledCvar[0] == '!') {
-        //
-        // Added in 2.30
-        //  True if the cvar is 0
-        if (m_enabled) {
-            return !UI_GetCvarInt(m_enabledCvar.c_str() + 1, 0);
-        }
-    } else {
-        if (m_enabled) {
-            return UI_GetCvarInt(m_enabledCvar.c_str(), 0) != 0;
-        }
+    if (!m_enabledCvar.length()) {
+        return true;
     }
 
-    return false;
+    const char *cvarName = m_enabledCvarInverted ? (m_enabledCvar.c_str() + 1) : m_enabledCvar.c_str();
+    cvar_t     *cvar     = m_enabledCvarPtr;
+    if (!cvar || !cvar->name || Q_stricmp(cvar->name, cvarName)) {
+        cvar             = uii.Cvar_Find(cvarName);
+        m_enabledCvarPtr = cvar;
+    }
+
+    int val = 0;
+    if (cvar) {
+        val = cvar->latchedString ? atoi(cvar->latchedString) : cvar->integer;
+    }
+
+    return m_enabledCvarInverted ? (val == 0) : (val != 0);
 }
 
 bool UIWidget::IsDying(void)
@@ -1703,7 +1834,16 @@ void UIWidget::setFontVerticalAlignment(fontvertjustify_t alignment)
 
 void UIWidget::setShow(bool visible)
 {
+    if (m_visible == visible) {
+        return;
+    }
+
     m_visible = visible;
+    ui_widgetVisGeneration++;
+
+    if (m_parent == &uWinMan) {
+        UI_MarkWinManVisibleDirty();
+    }
 
     if (!visible) {
         if (IsThisOrChildActive()) {
@@ -1922,12 +2062,17 @@ void UIWidget::Display(const UIRect2D& drawframe, float parent_alpha)
     int    n;
     vec4_t col = {1, 1, 1, 1};
 
-    if (!isEnabled()) {
+    if (!m_enabled) {
         lastShowTime = -1;
         return;
     }
 
-    if (!m_enabledCvar.length() && !IsVisible()) {
+    if (!m_enabledCvar.length()) {
+        if (!m_visible) {
+            return;
+        }
+    } else if (!isEnabled()) {
+        lastShowTime = -1;
         return;
     }
 
@@ -1936,74 +2081,150 @@ void UIWidget::Display(const UIRect2D& drawframe, float parent_alpha)
     }
 
     m_local_alpha = m_alpha * parent_alpha;
-    set2D();
 
-    col[3] = m_local_alpha;
-    uii.Rend_SetColor(col);
+    const bool hasBg      = (m_background_color.a != 0.0f);
+    const bool hasBorder  = (m_borderStyle != border_none);
+    const bool hasMat     = (m_material != NULL);
+    const bool hasPressed = (m_pressedmaterial_active && m_pressedmaterial != NULL);
+    const bool hasHover   = (!hasPressed && m_hovermaterial_active && m_hovermaterial != NULL);
+    const bool hasOwnDraw = hasBg || hasBorder || hasMat || hasPressed || hasHover;
 
-    if (m_background_color.a != 0.0) {
-        DrawBox(
-            0, 0, m_frame.size.width, m_frame.size.height, m_background_color, m_background_color.a * m_local_alpha
-        );
-    }
-
-    if (m_borderStyle == border_outline) {
-        DrawBoxWithSolidBorder(
-            UIRect2D(0, 0, m_frame.size.width, m_frame.size.height),
-            UWhite,
-            m_border_color.original,
-            2,
-            2,
-            m_local_alpha
-        );
-    } else if (m_borderStyle) {
-        Draw3DBox(
-            0, 0, m_frame.size.width, m_frame.size.height, m_borderStyle == border_indent, m_border_color, m_local_alpha
-        );
-    }
-
-    if (m_material) {
-        col[0] = m_foreground_color.r;
-        col[1] = m_foreground_color.g;
-        col[2] = m_foreground_color.b;
-        col[3] = m_foreground_color.a * m_local_alpha;
-        uii.Rend_SetColor(col);
-
-        if (m_flags & WF_TILESHADER) {
-            if (m_bVirtual) {
-                float fvWidth =
-                    m_frame.size.width / m_vVirtualScale[0] / uii.Rend_GetShaderWidth(m_material->GetMaterial());
-                float fvHeight =
-                    m_frame.size.height / m_vVirtualScale[1] / uii.Rend_GetShaderHeight(m_material->GetMaterial());
-
-                uii.Rend_DrawPicStretched(
-                    0, 0, m_frame.size.width, m_frame.size.height, 0, 0, fvWidth, fvHeight, m_material->GetMaterial()
-                );
-            } else {
-                uii.Rend_DrawPicTiled(0, 0, m_frame.size.width, m_frame.size.height, m_material->GetMaterial());
-            }
+    if (!hasOwnDraw) {
+        ClassDef *ci = classinfo();
+        if (ci == &UIWidget::ClassInfo || ci == &UIWindowManager::ClassInfo) {
+            // Empty container/root with no own visuals and no-op Draw(); skip all 2D FFI setup.
+        } else if (ci == &UIWidgetContainer::ClassInfo) {
+            // UIWidgetContainer::Draw() returns immediately if m_bgfill.a == 0,
+            // and otherwise sets its own fullscreen 2D window/scissor and color.
+            Draw();
         } else {
-            uii.Rend_DrawPicStretched(
-                0, 0, m_frame.size.width, m_frame.size.height, 0, 0, 1, 1, m_material->GetMaterial()
+            set2D();
+            col[3] = m_local_alpha;
+            uii.Rend_SetColor(col);
+            s_uiInDrawDepth++;
+            Draw();
+            s_uiInDrawDepth--;
+        }
+    } else {
+        set2D();
+
+        if (!hasBg && !hasBorder && !hasMat) {
+            col[3] = m_local_alpha;
+            uii.Rend_SetColor(col);
+        }
+
+        if (hasBg) {
+            DrawBox(
+                0, 0, m_frame.size.width, m_frame.size.height, m_background_color, m_background_color.a * m_local_alpha
             );
         }
+
+        if (m_borderStyle == border_outline) {
+            DrawBoxWithSolidBorder(
+                UIRect2D(0, 0, m_frame.size.width, m_frame.size.height),
+                UWhite,
+                m_border_color.original,
+                2,
+                2,
+                m_local_alpha
+            );
+        } else if (hasBorder) {
+            Draw3DBox(
+                0, 0, m_frame.size.width, m_frame.size.height, m_borderStyle == border_indent, m_border_color, m_local_alpha
+            );
+        }
+
+        if (hasMat) {
+            const uihandle_t hMat = m_material->GetMaterial();
+            col[0]                = m_foreground_color.r;
+            col[1]                = m_foreground_color.g;
+            col[2]                = m_foreground_color.b;
+            col[3]                = m_foreground_color.a * m_local_alpha;
+            uii.Rend_SetColor(col);
+
+            if (m_flags & WF_TILESHADER) {
+                if (m_bVirtual) {
+                    float fvWidth =
+                        m_frame.size.width / m_vVirtualScale[0] / uii.Rend_GetShaderWidth(hMat);
+                    float fvHeight =
+                        m_frame.size.height / m_vVirtualScale[1] / uii.Rend_GetShaderHeight(hMat);
+
+                    uii.Rend_DrawPicStretched(
+                        0, 0, m_frame.size.width, m_frame.size.height, 0, 0, fvWidth, fvHeight, hMat
+                    );
+                } else {
+                    uii.Rend_DrawPicTiled(0, 0, m_frame.size.width, m_frame.size.height, hMat);
+                }
+            } else {
+                uii.Rend_DrawPicStretched(
+                    0, 0, m_frame.size.width, m_frame.size.height, 0, 0, 1, 1, hMat
+                );
+            }
+        }
+
+        if (hasPressed) {
+            uii.Rend_DrawPicStretched(
+                0, 0, m_frame.size.width, m_frame.size.height, 0, 0, 1, 1, m_pressedmaterial->GetMaterial()
+            );
+        } else if (hasHover) {
+            uii.Rend_DrawPicStretched(
+                0, 0, m_frame.size.width, m_frame.size.height, 0, 0, 1, 1, m_hovermaterial->GetMaterial()
+            );
+        }
+
+        s_uiInDrawDepth++;
+        Draw();
+        s_uiInDrawDepth--;
     }
 
-    if (m_pressedmaterial_active && m_pressedmaterial != NULL) {
-        uii.Rend_DrawPicStretched(
-            0, 0, m_frame.size.width, m_frame.size.height, 0, 0, 1, 1, m_pressedmaterial->GetMaterial()
-        );
-    } else if (m_hovermaterial_active && m_hovermaterial != NULL) {
-        uii.Rend_DrawPicStretched(
-            0, 0, m_frame.size.width, m_frame.size.height, 0, 0, 1, 1, m_hovermaterial->GetMaterial()
-        );
+    if (this == &uWinMan) {
+        if (s_uWinManVisibleDirty) {
+            s_uWinManVisibleChildren.clear();
+            n = m_children.NumObjects();
+            for (i = 1; i <= n; i++) {
+                UIWidget *child = m_children.ObjectAt(i);
+                if (child->m_enabled && (child->m_visible || child->m_enabledCvar.length())) {
+                    s_uWinManVisibleChildren.push_back({child, i});
+                }
+            }
+            s_uWinManVisibleDirty = false;
+        }
+
+        const size_t visCount = s_uWinManVisibleChildren.size();
+        for (size_t k = 0; k < visCount; k++) {
+            const unsigned int genBefore = s_uWinManVisibleGen;
+            UIWidget          *child     = s_uWinManVisibleChildren[k].widget;
+            const int          origIdx   = s_uWinManVisibleChildren[k].childIndex;
+
+            child->Display(m_frame, m_local_alpha);
+
+            if (s_uWinManVisibleGen != genBefore) {
+                int resumeIdx = origIdx + 1;
+                if (origIdx > m_children.NumObjects() || m_children.ObjectAt(origIdx) != child) {
+                    const int curIdx = m_children.IndexOfObject(child);
+                    if (curIdx > 0) {
+                        resumeIdx = curIdx + 1;
+                    }
+                }
+                for (i = resumeIdx; i <= m_children.NumObjects(); i++) {
+                    UIWidget *rem = m_children.ObjectAt(i);
+                    if (rem->m_enabled && !rem->m_visible && !rem->m_enabledCvar.length()) {
+                        continue;
+                    }
+                    rem->Display(m_frame, m_local_alpha);
+                }
+                break;
+            }
+        }
+        return;
     }
 
-    Draw();
-
-    n = m_children.NumObjects();
     for (i = 1; i <= m_children.NumObjects(); i++) {
-        m_children.ObjectAt(i)->Display(m_frame, m_local_alpha);
+        UIWidget *child = m_children.ObjectAt(i);
+        if (child->m_enabled && !child->m_visible && !child->m_enabledCvar.length()) {
+            continue;
+        }
+        child->Display(m_frame, m_local_alpha);
     }
 }
 
@@ -2252,6 +2473,9 @@ void UIWidget::setAlwaysOnBottom(bool b)
 
         if (m_parent) {
             ArrangeWidgetList(m_parent->m_children);
+            if (m_parent == &uWinMan) {
+                UI_MarkWinManVisibleDirty();
+            }
         }
     }
 }
@@ -2268,6 +2492,9 @@ void UIWidget::setAlwaysOnTop(bool b)
 
         if (m_parent) {
             ArrangeWidgetList(m_parent->m_children);
+            if (m_parent == &uWinMan) {
+                UI_MarkWinManVisibleDirty();
+            }
         }
     }
 }
@@ -2427,6 +2654,23 @@ const vec2_t& UIWidget::getHighResScale() const
 void UIWidget::SetEnabledCvar(Event *ev)
 {
     m_enabledCvar = ev->GetString(1);
+    if (m_enabledCvar.length()) {
+        if (m_enabledCvar[0] == '!') {
+            m_enabledCvarInverted = true;
+            m_enabledCvarPtr      = uii.Cvar_Find(m_enabledCvar.c_str() + 1);
+        } else {
+            m_enabledCvarInverted = false;
+            m_enabledCvarPtr      = uii.Cvar_Find(m_enabledCvar.c_str());
+        }
+    } else {
+        m_enabledCvarInverted = false;
+        m_enabledCvarPtr      = NULL;
+    }
+
+    ui_widgetVisGeneration++;
+    if (m_parent == &uWinMan) {
+        UI_MarkWinManVisibleDirty();
+    }
 }
 
 void UIWidget::SetScaleCvar(Event *ev)
@@ -2526,14 +2770,15 @@ void UIWidgetContainer::AlignPosition(void)
 
 void UIWidgetContainer::Draw(void)
 {
-    uii.Rend_Set2D(0, 0, uid.vidWidth, uid.vidHeight, 0, uid.vidWidth, uid.vidHeight, 0, -1.0, 1.0);
-    uii.Rend_Scissor(0, 0, uid.vidWidth, uid.vidHeight);
-
-    if (m_bgfill.a != 0.0) {
-        DrawBox(0, 0, uid.vidWidth, uid.vidHeight, m_bgfill, m_local_alpha);
+    if (m_bgfill.a == 0.0f) {
+        return;
     }
 
-    set2D();
+    UI_Apply2DWindowAndScissorCached(
+        0, 0, uid.vidWidth, uid.vidHeight, 0, uid.vidWidth, uid.vidHeight, 0, 0, 0, uid.vidWidth, uid.vidHeight
+    );
+
+    DrawBox(0, 0, uid.vidWidth, uid.vidHeight, m_bgfill, m_local_alpha);
 }
 
 void UIWidgetContainer::Realign(void)

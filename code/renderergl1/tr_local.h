@@ -49,6 +49,8 @@ QGL_3_0_PROCS;
 extern "C" {
 #endif
 
+extern void (APIENTRYP qglDrawRangeElements) (GLenum mode, GLuint start, GLuint end, GLsizei count, GLenum type, const GLvoid *indices);
+
 #define GL_INDEX_TYPE		GL_UNSIGNED_INT
 typedef unsigned int glIndex_t;
 
@@ -1256,6 +1258,21 @@ typedef struct {
 	long unsigned int glStateBits;
 	long unsigned int externalSetState;
 	vec4_t fFogColor;
+
+	// Cached GL client-array, TMU, color, and depth-range state
+	qboolean	colorArrayEnabled;
+	qboolean	texCoordArrayEnabled[2];
+	qboolean	texture2DEnabled[2];
+	const void	*vertexPtr;
+	GLint		vertexSize;
+	GLsizei		vertexStride;
+	const void	*colorPtr;
+	const void	*texCoordPtr[2];
+	GLsizei		texCoordStride[2];
+	qboolean	colorIsWhite;
+	qboolean	tmu1Active;
+	double		depthRangeNear;
+	double		depthRangeFar;
 } glstate_t;
 
 
@@ -1702,13 +1719,26 @@ void R_SetupFrustum(void);
 */
 void	GL_SetFogColor(const vec4_t fColor);
 void	GL_Bind( image_t *image );
+void	GL_BindUnit( int unit, image_t *image );
 void	GL_SetDefaultState (void);
 void	GL_SelectTexture( int unit );
 void	GL_TextureMode( const char *string );
 void	GL_CheckErrors( void );
 void	GL_State( unsigned long stateVector );
 void	GL_TexEnv( int env );
+void	GL_TexEnvUnit( int unit, int env );
 void	GL_Cull( int cullType );
+void	GL_SetVertexPointer( GLint size, GLsizei stride, const void *ptr );
+void	GL_SetColorArrayEnabled( qboolean enable );
+void	GL_SetColorPointer( const void *ptr );
+void	GL_DisableColorArrayWhite( void );
+void	GL_DisableColorArray4ub( const byte rgba[4] );
+void	GL_SetTexCoordArrayEnabled( int unit, qboolean enable );
+void	GL_SetTexCoordPointer( int unit, GLsizei stride, const void *ptr );
+void	GL_SetTexture2DEnabled( int unit, qboolean enable );
+void	GL_DisableMultitexture( void );
+void	GL_DepthRange( double nearVal, double farVal );
+void	RB_Flush2DBoxes( void );
 
 #define GLS_SRCBLEND_ZERO						0x00000001
 #define GLS_SRCBLEND_ONE						0x00000002

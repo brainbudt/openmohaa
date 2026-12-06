@@ -25,6 +25,64 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "cg_local.h"
 
+enum {
+    ZOOM_WEAPON_NONE = 0,
+    ZOOM_WEAPON_KAR98_SNIPER,
+    ZOOM_WEAPON_SPY_CAMERA,
+    ZOOM_WEAPON_BINOCULARS
+};
+
+static int       s_zoomType             = 0;
+static float     s_zoomAlpha            = 0.0f;
+static int       s_cachedZoomItem       = -2;
+static int       s_cachedZoomWeaponKind = ZOOM_WEAPON_NONE;
+
+static byte      s_hudDrawSlotActive[MAX_HUDDRAW_ELEMENTS];
+static int       s_hudDrawActiveCount   = 0;
+static int       s_hudDrawHighestActive = -1;
+static int       s_hudDrawLastLocalSnap = -1;
+
+static int       s_countdownMode         = -1;
+static int       s_countdownLastSeconds  = -1;
+static int       s_countdownCvarModCount = -1;
+
+static int       s_activeHudType         = -2;
+static int       s_lastStopwatchFraction = 0;
+static qboolean  s_hasStopwatchFraction  = qfalse;
+
+static qhandle_t s_crosshairShader         = 0;
+static int       s_crosshairModCount       = -1;
+static char      s_crosshairName[MAX_QPATH];
+static qhandle_t s_crosshairFriendShader   = 0;
+static int       s_crosshairFriendModCount = -1;
+static char      s_crosshairFriendName[MAX_QPATH];
+
+void CG_InvalidateZoomWeaponCache(void)
+{
+    s_cachedZoomItem = -2;
+}
+
+void CG_ResetDrawToolsState(void)
+{
+    s_zoomType                = 0;
+    s_zoomAlpha               = 0.0f;
+    s_cachedZoomItem          = -2;
+    s_cachedZoomWeaponKind    = ZOOM_WEAPON_NONE;
+    s_hudDrawLastLocalSnap    = -1;
+    s_countdownMode           = -1;
+    s_countdownLastSeconds    = -1;
+    s_countdownCvarModCount   = -1;
+    s_activeHudType           = -2;
+    s_lastStopwatchFraction   = 0;
+    s_hasStopwatchFraction    = qfalse;
+    s_crosshairShader         = 0;
+    s_crosshairModCount       = -1;
+    s_crosshairName[0]        = 0;
+    s_crosshairFriendShader   = 0;
+    s_crosshairFriendModCount = -1;
+    s_crosshairFriendName[0]  = 0;
+}
+
 /*
 ================
 CG_AdjustFrom640
@@ -494,32 +552,43 @@ void CG_DrawOverlayFullScreen(qhandle_t handle, float fAlpha)
 
 void CG_DrawZoomOverlay()
 {
-    static int   zoomType;
-    static float fAlpha;
-    const char  *weaponstring;
-    qboolean     bDrawOverlay;
+    const char *weaponstring;
+    qboolean    bDrawOverlay;
 
-    weaponstring = "";
     bDrawOverlay = qtrue;
 
     if (!cg.snap) {
         return;
     }
 
-    if (cg.snap->ps.activeItems[1] >= 0) {
-        weaponstring = CG_ConfigString(CS_WEAPONS + cg.snap->ps.activeItems[1]);
+    if (cg.snap->ps.activeItems[1] != s_cachedZoomItem) {
+        s_cachedZoomItem = cg.snap->ps.activeItems[1];
+        weaponstring     = "";
+        if (s_cachedZoomItem >= 0) {
+            weaponstring = CG_ConfigString(CS_WEAPONS + s_cachedZoomItem);
+        }
+
+        if (!Q_stricmp(weaponstring, "Spy Camera")) {
+            s_cachedZoomWeaponKind = ZOOM_WEAPON_SPY_CAMERA;
+        } else if (!Q_stricmp(weaponstring, "Binoculars")) {
+            s_cachedZoomWeaponKind = ZOOM_WEAPON_BINOCULARS;
+        } else if (!Q_stricmp(weaponstring, "KAR98 - Sniper")) {
+            s_cachedZoomWeaponKind = ZOOM_WEAPON_KAR98_SNIPER;
+        } else {
+            s_cachedZoomWeaponKind = ZOOM_WEAPON_NONE;
+        }
     }
 
-    if (!Q_stricmp(weaponstring, "Spy Camera")) {
-        zoomType = 2;
-    } else if (!Q_stricmp(weaponstring, "Binoculars")) {
-        zoomType = 3;
+    if (s_cachedZoomWeaponKind == ZOOM_WEAPON_SPY_CAMERA) {
+        s_zoomType = 2;
+    } else if (s_cachedZoomWeaponKind == ZOOM_WEAPON_BINOCULARS) {
+        s_zoomType = 3;
     } else {
         if (cg.snap->ps.stats[STAT_INZOOM] && cg.snap->ps.stats[STAT_INZOOM] <= 30) {
-            if (!Q_stricmp(weaponstring, "KAR98 - Sniper")) {
-                zoomType = 1;
+            if (s_cachedZoomWeaponKind == ZOOM_WEAPON_KAR98_SNIPER) {
+                s_zoomType = 1;
             } else {
-                zoomType = 0;
+                s_zoomType = 0;
             }
         } else {
             bDrawOverlay = qfalse;
@@ -527,31 +596,92 @@ void CG_DrawZoomOverlay()
     }
 
     if (bDrawOverlay) {
-        fAlpha += cg.frametime * 0.015;
-        if (fAlpha > 1.0) {
-            fAlpha = 1.0;
+        s_zoomAlpha += cg.frametime * 0.015;
+        if (s_zoomAlpha > 1.0) {
+            s_zoomAlpha = 1.0;
         }
     } else {
-        fAlpha -= cg.frametime * 0.015;
-        if (fAlpha < 0.0) {
-            fAlpha = 0.0;
+        s_zoomAlpha -= cg.frametime * 0.015;
+        if (s_zoomAlpha < 0.0) {
+            s_zoomAlpha = 0.0;
         }
 
-        if (!fAlpha) {
+        if (!s_zoomAlpha) {
             return;
         }
     }
 
-    switch (zoomType) {
+    switch (s_zoomType) {
     case 1:
-        CG_DrawOverlayTopBottom(cgs.media.kar98TopOverlayShader, cgs.media.kar98BottomOverlayShader, fAlpha);
+        CG_DrawOverlayTopBottom(cgs.media.kar98TopOverlayShader, cgs.media.kar98BottomOverlayShader, s_zoomAlpha);
         break;
     case 3:
-        CG_DrawOverlayFullScreen(cgs.media.binocularsOverlayShader, fAlpha);
+        CG_DrawOverlayFullScreen(cgs.media.binocularsOverlayShader, s_zoomAlpha);
         break;
     default:
-        CG_DrawOverlayMiddle(cgs.media.zoomOverlayShader, fAlpha);
+        CG_DrawOverlayMiddle(cgs.media.zoomOverlayShader, s_zoomAlpha);
         break;
+    }
+}
+
+static inline byte CG_HudDrawSlotIsActive(int iInfo)
+{
+    return ((cgi.HudDrawElements[iInfo].hShader || cgi.HudDrawElements[iInfo].string[0])
+            && cgi.HudDrawElements[iInfo].vColor[3] != 0.0f)
+             ? 1
+             : 0;
+}
+
+void CG_HudDrawUpdateSlot(int iInfo)
+{
+    byte active;
+
+    if (iInfo < 0 || iInfo >= MAX_HUDDRAW_ELEMENTS) {
+        return;
+    }
+
+    active = CG_HudDrawSlotIsActive(iInfo);
+    if (active == s_hudDrawSlotActive[iInfo]) {
+        return;
+    }
+
+    s_hudDrawSlotActive[iInfo] = active;
+    if (active) {
+        s_hudDrawActiveCount++;
+        if (iInfo > s_hudDrawHighestActive) {
+            s_hudDrawHighestActive = iInfo;
+        }
+    } else {
+        s_hudDrawActiveCount--;
+        if (s_hudDrawActiveCount <= 0) {
+            s_hudDrawActiveCount   = 0;
+            s_hudDrawHighestActive = -1;
+        } else if (iInfo == s_hudDrawHighestActive) {
+            int j;
+            s_hudDrawHighestActive = -1;
+            for (j = iInfo - 1; j >= 0; --j) {
+                if (s_hudDrawSlotActive[j]) {
+                    s_hudDrawHighestActive = j;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static void CG_HudDrawRebuildActive(void)
+{
+    int i;
+
+    s_hudDrawActiveCount   = 0;
+    s_hudDrawHighestActive = -1;
+    for (i = 0; i < MAX_HUDDRAW_ELEMENTS; ++i) {
+        byte active            = CG_HudDrawSlotIsActive(i);
+        s_hudDrawSlotActive[i] = active;
+        if (active) {
+            s_hudDrawActiveCount++;
+            s_hudDrawHighestActive = i;
+        }
     }
 }
 
@@ -562,6 +692,7 @@ void CG_HudDrawShader(int iInfo)
     } else {
         cgi.HudDrawElements[iInfo].hShader = 0;
     }
+    CG_HudDrawUpdateSlot(iInfo);
 }
 
 void CG_HudDrawFont(int iInfo)
@@ -571,9 +702,10 @@ void CG_HudDrawFont(int iInfo)
     } else {
         cgi.HudDrawElements[iInfo].pFont = nullptr;
     }
+    CG_HudDrawUpdateSlot(iInfo);
 }
 
-void CG_RefreshHudDrawElements()
+void CG_RefreshHudDrawElements(void)
 {
     int i;
 
@@ -581,9 +713,11 @@ void CG_RefreshHudDrawElements()
         CG_HudDrawShader(i);
         CG_HudDrawFont(i);
     }
+    CG_HudDrawRebuildActive();
+    s_hudDrawLastLocalSnap = -1;
 }
 
-void CG_HudDrawElements()
+void CG_HudDrawElements(void)
 {
     int    i;
     float  fX, fY;
@@ -594,10 +728,22 @@ void CG_HudDrawElements()
         return;
     }
 
+    if (cgs.localServer && cg.latestSnapshotNum != s_hudDrawLastLocalSnap) {
+        s_hudDrawLastLocalSnap = cg.latestSnapshotNum;
+        CG_HudDrawRebuildActive();
+    }
+
+    if (s_hudDrawActiveCount <= 0) {
+        return;
+    }
+
     virtualScale[0] = cgs.glconfig.vidWidth / 640.0;
     virtualScale[1] = cgs.glconfig.vidHeight / 480.0;
 
-    for (i = 0; i < MAX_HUDDRAW_ELEMENTS; i++) {
+    for (i = 0; i <= s_hudDrawHighestActive; i++) {
+        if (!s_hudDrawSlotActive[i]) {
+            continue;
+        }
         if ((!cgi.HudDrawElements[i].hShader && !cgi.HudDrawElements[i].string[0])
             || !cgi.HudDrawElements[i].vColor[3]) {
             // skip invisible elements
@@ -673,7 +819,7 @@ void CG_HudDrawElements()
     }
 }
 
-void CG_InitializeObjectives()
+void CG_InitializeObjectives(void)
 {
     int i;
 
@@ -681,6 +827,7 @@ void CG_InitializeObjectives()
     cg.ObjectivesBaseAlpha    = 0.0;
     cg.ObjectivesDesiredAlpha = 0.0;
     cg.ObjectivesCurrentAlpha = 0.0;
+    cg.ObjectivesCurrentIndex = 0;
 
     for (i = 0; i < MAX_OBJECTIVES; i++) {
         cg.Objectives[i].flags   = 0;
@@ -688,7 +835,7 @@ void CG_InitializeObjectives()
     }
 }
 
-void CG_DrawObjectives()
+void CG_DrawObjectives(void)
 {
     float        vColor[4];
     float        fX, fY;
@@ -704,12 +851,8 @@ void CG_DrawObjectives()
     const char  *pszLocalizedText;
     const char  *pszLine;
 
-    iTotalNumLines = 0;
-    for (i = CS_OBJECTIVES; i < CS_OBJECTIVES + MAX_OBJECTIVES; ++i) {
-        CG_ProcessConfigString(i, qfalse);
-    }
-
-    iCurrentObjective         = atoi(CG_ConfigString(CS_CURRENT_OBJECTIVE));
+    iTotalNumLines            = 0;
+    iCurrentObjective         = cg.ObjectivesCurrentIndex;
     fTimeDelta                = cg.ObjectivesAlphaTime - cg.time;
     cg.ObjectivesCurrentAlpha = cg.ObjectivesDesiredAlpha;
     if (fTimeDelta > 0) {
@@ -871,9 +1014,9 @@ void CG_DrawPlayerTeam()
 
     handle = 0;
     if (cg.snap->ps.stats[STAT_TEAM] == 3) {
-        handle = cgi.R_RegisterShader("textures/hud/allies");
+        handle = cgs.media.hudAlliesShader;
     } else if (cg.snap->ps.stats[STAT_TEAM] == 4) {
-        handle = cgi.R_RegisterShader("textures/hud/axis");
+        handle = cgs.media.hudAxisShader;
     }
 
     if (handle) {
@@ -923,9 +1066,9 @@ void CG_DrawPlayerEntInfo()
     fY = (float)cgs.glconfig.vidHeight * 0.5;
 
     if (cg.clientinfo[iClientNum].team == TEAM_ALLIES) {
-        handle = cgi.R_RegisterShader("textures/hud/allies");
+        handle = cgs.media.hudAlliesShader;
     } else if (cg.clientinfo[iClientNum].team == TEAM_AXIS) {
-        handle = cgi.R_RegisterShader("textures/hud/axis");
+        handle = cgs.media.hudAxisShader;
     }
 
     if (handle) {
@@ -983,9 +1126,9 @@ void CG_UpdateAttackerDisplay()
 
         handle = 0;
         if (cg.clientinfo[iClientNum].team == TEAM_ALLIES) {
-            handle = cgi.R_RegisterShader("textures/hud/allies");
+            handle = cgs.media.hudAlliesShader;
         } else if (cg.clientinfo[iClientNum].team == TEAM_AXIS) {
-            handle = cgi.R_RegisterShader("textures/hud/axis");
+            handle = cgs.media.hudAxisShader;
         }
 
         if (handle) {
@@ -1030,6 +1173,8 @@ void CG_UpdateAttackerDisplay()
 void CG_UpdateCountdown()
 {
     const char *message = "";
+    int         mode;
+    int         iSecondsLeft = 0;
 
     if (!cg.snap) {
         return;
@@ -1037,39 +1182,61 @@ void CG_UpdateCountdown()
 
     if (cg.matchStartTime != -1) {
         if (cgs.gametype != GT_LIBERATION) {
-            int iSecondsLeft, iMinutesLeft;
-
             iSecondsLeft = (cgs.matchEndTime - cg.time) / 1000;
             if (iSecondsLeft >= 0) {
-                iMinutesLeft = iSecondsLeft / 60;
-                message      = va("%s %2i:%02i", cgi.LV_ConvertString("Time Left:"), iMinutesLeft, iSecondsLeft % 60);
-            } else if (!cgs.matchEndTime) {
-                message = "";
+                mode = 2;
+            } else {
+                mode = 0;
             }
         } else {
             // No clock on liberation game mode
-            message = "";
+            mode = 0;
         }
     } else {
         // The match has not started yet
+        mode = 1;
+    }
+
+    if (mode == s_countdownMode && (mode != 2 || iSecondsLeft == s_countdownLastSeconds)
+        && ui_timemessage->modificationCount == s_countdownCvarModCount) {
+        return;
+    }
+
+    if (mode == 2) {
+        int iMinutesLeft = iSecondsLeft / 60;
+        message          = va("%s %2i:%02i", cgi.LV_ConvertString("Time Left:"), iMinutesLeft, iSecondsLeft % 60);
+    } else if (mode == 1) {
         message = "Waiting For Players";
+    } else {
+        message = "";
     }
 
     if (strcmp(ui_timemessage->string, message)) {
         cgi.Cvar_Set("ui_timemessage", message);
     }
+
+    s_countdownMode         = mode;
+    s_countdownLastSeconds  = iSecondsLeft;
+    s_countdownCvarModCount = ui_timemessage->modificationCount;
 }
 
-static void CG_RemoveStopwatch()
+static void CG_RemoveStopwatch(void)
 {
+    if (s_activeHudType == -1) {
+        return;
+    }
+
     cgi.Cmd_Execute(EXEC_NOW, "ui_removehud hud_stopwatch\n");
     cgi.Cmd_Execute(EXEC_NOW, "ui_removehud hud_fuse\n");
     cgi.Cmd_Execute(EXEC_NOW, "ui_removehud hud_fuse_wet\n");
+    s_activeHudType        = -1;
+    s_hasStopwatchFraction = qfalse;
 }
 
 void CG_DrawStopwatch()
 {
     int iFraction;
+    int desiredHudType;
 
     if (!cg_hud->integer) {
         CG_RemoveStopwatch();
@@ -1106,20 +1273,48 @@ void CG_DrawStopwatch()
         iFraction = cgi.stopWatch->iEndTime - cg.time;
     }
 
-    cgi.Cvar_Set("ui_stopwatch", va("%i", iFraction));
+    if (!s_hasStopwatchFraction || iFraction != s_lastStopwatchFraction) {
+        s_lastStopwatchFraction = iFraction;
+        s_hasStopwatchFraction  = qtrue;
+        cgi.Cvar_Set("ui_stopwatch", va("%i", iFraction));
+    }
 
     switch (cgi.stopWatch->eType) {
-    case SWT_NORMAL:
-    default:
-        cgi.Cmd_Execute(EXEC_NOW, "ui_addhud hud_stopwatch\n");
-        break;
     case SWT_FUSE:
-        cgi.Cmd_Execute(EXEC_NOW, "ui_addhud hud_fuse\n");
+        desiredHudType = SWT_FUSE;
         break;
     case SWT_FUSE_WET:
-        cgi.Cmd_Execute(EXEC_NOW, "ui_removehud hud_fuse\n");
-        cgi.Cmd_Execute(EXEC_NOW, "ui_addhud hud_fuse_wet\n");
+        desiredHudType = SWT_FUSE_WET;
         break;
+    case SWT_NORMAL:
+    default:
+        desiredHudType = SWT_NORMAL;
+        break;
+    }
+
+    if (s_activeHudType != desiredHudType) {
+        if (s_activeHudType == SWT_NORMAL) {
+            cgi.Cmd_Execute(EXEC_NOW, "ui_removehud hud_stopwatch\n");
+        } else if (s_activeHudType == SWT_FUSE) {
+            cgi.Cmd_Execute(EXEC_NOW, "ui_removehud hud_fuse\n");
+        } else if (s_activeHudType == SWT_FUSE_WET) {
+            cgi.Cmd_Execute(EXEC_NOW, "ui_removehud hud_fuse_wet\n");
+        }
+
+        switch (desiredHudType) {
+        case SWT_NORMAL:
+        default:
+            cgi.Cmd_Execute(EXEC_NOW, "ui_addhud hud_stopwatch\n");
+            break;
+        case SWT_FUSE:
+            cgi.Cmd_Execute(EXEC_NOW, "ui_addhud hud_fuse\n");
+            break;
+        case SWT_FUSE_WET:
+            cgi.Cmd_Execute(EXEC_NOW, "ui_removehud hud_fuse\n");
+            cgi.Cmd_Execute(EXEC_NOW, "ui_addhud hud_fuse_wet\n");
+            break;
+        }
+        s_activeHudType = desiredHudType;
     }
 }
 
@@ -1259,9 +1454,9 @@ void CG_DrawSpectatorView_ver_15()
         );
 
         if (cg.clientinfo[iClientNum].team == TEAM_ALLIES) {
-            hShader = cgi.R_RegisterShader("textures/hud/allies");
+            hShader = cgs.media.hudAlliesShader;
         } else if (cg.clientinfo[iClientNum].team == TEAM_AXIS) {
-            hShader = cgi.R_RegisterShader("textures/hud/axis");
+            hShader = cgs.media.hudAxisShader;
         }
 
         if (hShader) {
@@ -1346,6 +1541,28 @@ void CG_DrawSpectatorView()
     }
 }
 
+static qhandle_t CG_GetCrosshairShader(void)
+{
+    if (s_crosshairModCount != cg_crosshair->modificationCount
+        || strcmp(s_crosshairName, cg_crosshair->string) != 0) {
+        s_crosshairModCount = cg_crosshair->modificationCount;
+        Q_strncpyz(s_crosshairName, cg_crosshair->string, sizeof(s_crosshairName));
+        s_crosshairShader = cgi.R_RegisterShaderNoMip(cg_crosshair->string);
+    }
+    return s_crosshairShader;
+}
+
+static qhandle_t CG_GetCrosshairFriendShader(void)
+{
+    if (s_crosshairFriendModCount != cg_crosshair_friend->modificationCount
+        || strcmp(s_crosshairFriendName, cg_crosshair_friend->string) != 0) {
+        s_crosshairFriendModCount = cg_crosshair_friend->modificationCount;
+        Q_strncpyz(s_crosshairFriendName, cg_crosshair_friend->string, sizeof(s_crosshairFriendName));
+        s_crosshairFriendShader = cgi.R_RegisterShaderNoMip(cg_crosshair_friend->string);
+    }
+    return s_crosshairFriendShader;
+}
+
 void CG_DrawCrosshair()
 {
     centity_t *friendEnt;
@@ -1371,8 +1588,7 @@ void CG_DrawCrosshair()
         return;
     }
 
-    if (!cg.snap->ps.stats[STAT_CROSSHAIR]
-        && (!cg.snap->ps.stats[STAT_INZOOM] || cg.snap->ps.stats[STAT_INZOOM] > 30)) {
+    if (!cg.snap->ps.stats[STAT_CROSSHAIR]) {
         return;
     }
 
@@ -1405,30 +1621,22 @@ void CG_DrawCrosshair()
             if (((myFlags & EF_ALLIES) && (friendEnt->currentState.eFlags & EF_ALLIES))
                 || ((myFlags & EF_AXIS) && (friendEnt->currentState.eFlags & EF_AXIS))) {
                 // friend
-                if (cg.snap->ps.stats[STAT_CROSSHAIR]) {
-                    shader = cgi.R_RegisterShaderNoMip(cg_crosshair_friend->string);
-                    if (!shader) {
-                        // Fixed in OPM
-                        //  Fallback to normal crosshair texture if it doesn't exist
-                        shader = cgi.R_RegisterShaderNoMip(cg_crosshair->string);
-                    }
+                shader = CG_GetCrosshairFriendShader();
+                if (!shader) {
+                    // Fixed in OPM
+                    //  Fallback to normal crosshair texture if it doesn't exist
+                    shader = CG_GetCrosshairShader();
                 }
             } else {
                 // enemy
-                if (cg.snap->ps.stats[STAT_CROSSHAIR]) {
-                    shader = cgi.R_RegisterShaderNoMip(cg_crosshair->string);
-                }
+                shader = CG_GetCrosshairShader();
             }
         } else {
-            if (cg.snap->ps.stats[STAT_CROSSHAIR]) {
-                shader = cgi.R_RegisterShaderNoMip(cg_crosshair->string);
-            }
+            shader = CG_GetCrosshairShader();
         }
     } else {
         // FFA
-        if (cg.snap->ps.stats[STAT_CROSSHAIR]) {
-            shader = cgi.R_RegisterShaderNoMip(cg_crosshair->string);
-        }
+        shader = CG_GetCrosshairShader();
     }
 
     if (shader) {
@@ -1446,6 +1654,7 @@ void CG_DrawVote()
 {
     const char *text;
     int         seconds;
+    int         totalVotes;
     int         percentYes;
     int         percentNo;
     int         percentUndecided;
@@ -1465,9 +1674,16 @@ void CG_DrawVote()
         seconds = 0;
     }
 
-    percentYes       = cgs.numVotesYes * 100 / (cgs.numUndecidedVotes + cgs.numVotesNo + cgs.numVotesYes);
-    percentNo        = cgs.numVotesNo * 100 / (cgs.numUndecidedVotes + cgs.numVotesNo + cgs.numVotesYes);
-    percentUndecided = cgs.numUndecidedVotes * 100 / (cgs.numUndecidedVotes + cgs.numVotesNo + cgs.numVotesYes);
+    totalVotes = cgs.numUndecidedVotes + cgs.numVotesNo + cgs.numVotesYes;
+    if (totalVotes > 0) {
+        percentYes       = cgs.numVotesYes * 100 / totalVotes;
+        percentNo        = cgs.numVotesNo * 100 / totalVotes;
+        percentUndecided = cgs.numUndecidedVotes * 100 / totalVotes;
+    } else {
+        percentYes       = 0;
+        percentNo        = 0;
+        percentUndecided = 0;
+    }
 
     x = 8 * cgs.uiHiResScale[0];
     y = ((cgs.glconfig.vidHeight > 480) ? (cgs.glconfig.vidHeight * 0.725f) : (cgs.glconfig.vidHeight * 0.75f));

@@ -314,16 +314,27 @@ void MSG_WriteBits( msg_t *msg, int value, int bits ) {
 			uvalue &= (0xffffffffu >> (32 - bits));
 		}
 		if (bits&7) {
-			int nbits;
-			nbits = bits&7;
-			if ( msg->bit + nbits >= msg->maxsize << 3 ) {
+			const int nbits = bits&7;
+			const int bit = msg->bit;
+			if ( bit < 0 || bit + nbits >= (msg->maxsize << 3) ) {
 				msg->overflowed = qtrue;
 				return;
 			}
-			for(i=0;i<nbits;i++) {
-				Huff_putBit((uvalue&1u), msg->data, &msg->bit);
-				uvalue >>= 1;
+			const int byteIdx = bit >> 3;
+			const int rem = bit & 7;
+			const uint32_t masked = uvalue & ((1u << nbits) - 1u);
+			if ( rem == 0 ) {
+				msg->data[byteIdx] = static_cast<byte>(masked);
+			} else {
+				msg->data[byteIdx] = static_cast<byte>(
+					(msg->data[byteIdx] & ((1u << rem) - 1u)) | (masked << rem)
+				);
+				if ( rem + nbits > 8 ) {
+					msg->data[byteIdx + 1] = static_cast<byte>(masked >> (8 - rem));
+				}
 			}
+			msg->bit = bit + nbits;
+			uvalue >>= nbits;
 			bits = bits - nbits;
 		}
 		if (bits) {
@@ -437,13 +448,19 @@ int MSG_ReadBits( msg_t *msg, int bits ) {
 		nbits = 0;
 		if (bits&7) {
 			nbits = bits&7;
-			if (msg->bit + nbits > msg->cursize << 3) {
+			const int bit = msg->bit;
+			if ( bit < 0 || bit + nbits > (msg->cursize << 3) ) {
 				msg->readcount = msg->cursize + 1;
 				return 0;
 			}
-			for(i=0;i<nbits;i++) {
-				uvalue |= (static_cast<uint32_t>(Huff_getBit(msg->data, &msg->bit))<<i);
+			const int byteIdx = bit >> 3;
+			const int rem = bit & 7;
+			uint32_t raw = static_cast<uint32_t>(msg->data[byteIdx]) >> rem;
+			if ( rem + nbits > 8 ) {
+				raw |= static_cast<uint32_t>(msg->data[byteIdx + 1]) << (8 - rem);
 			}
+			uvalue = raw & ((1u << nbits) - 1u);
+			msg->bit = bit + nbits;
 			bits = bits - nbits;
 		}
 		if (bits) {
@@ -579,13 +596,13 @@ void MSG_WriteString( msg_t *sb, const char *s ) {
 			MSG_WriteByte(sb, 0);
 			return;
 		}
-		Q_strncpyz( string, s, sizeof( string ) );
-
 #ifdef USE_RUST_CORE
-        if (MSG_TryWriteSpan(sb, string, l + 1, true)) {
+        if (MSG_TryWriteSpan(sb, s, l + 1, true)) {
             return;
         }
 #endif
+		Q_strncpyz( string, s, sizeof( string ) );
+
 		for ( i = 0 ; i <= l ; i++ ) {
 			MSG_WriteByte(sb, (signed char)string[i]);
 		}
@@ -606,13 +623,13 @@ void MSG_WriteBigString( msg_t *sb, const char *s ) {
 			MSG_WriteByte(sb, 0);
 			return;
 		}
-		Q_strncpyz( string, s, sizeof( string ) );
-
 #ifdef USE_RUST_CORE
-        if (MSG_TryWriteSpan(sb, string, l + 1, true)) {
+        if (MSG_TryWriteSpan(sb, s, l + 1, true)) {
             return;
         }
 #endif
+		Q_strncpyz( string, s, sizeof( string ) );
+
 		for ( i = 0 ; i <= l ; i++ ) {
 			MSG_WriteByte(sb, (signed char)string[i]);
 		}

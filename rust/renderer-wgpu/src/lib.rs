@@ -10,8 +10,6 @@ mod mipgen;
 mod platform;
 mod post;
 mod renderer;
-mod rt_bvh;
-mod rt_screen;
 mod scene;
 mod sky;
 mod stubs;
@@ -21,17 +19,100 @@ mod tiki;
 mod world;
 mod world_gpu;
 use abi::*;
+use font::Font;
 use renderer::{EMPTY, Renderer};
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
+    collections::HashMap,
     ffi::{CString, c_char, c_int},
     ptr,
 };
 
 // SDL video and the renderer callbacks belong to the client main thread.
 thread_local! {
-    static IMPORTS:Cell<RefImport>=const{Cell::new(unsafe{std::mem::zeroed()})};
-    static STATE:RefCell<Option<Renderer>>=const{RefCell::new(None)};
+    static IMPORTS: Cell<RefImport> = const { Cell::new(unsafe { std::mem::zeroed() }) };
+    static COM_SPEEDS: Cell<*const cvar_t> = const { Cell::new(ptr::null()) };
+    // Raw single-thread owner instead of RefCell so a C `longjmp` (Com_Error(ERR_DROP))
+    // cannot permanently poison a RefCell borrow counter.
+    static STATE: Cell<*mut Renderer> = const { Cell::new(ptr::null_mut()) };
+    // Stack address of the active `with()` frame (0 = not borrowed).
+    static BORROW_SP: Cell<usize> = const { Cell::new(0) };
+    // Stable heap-backed font header pointers (Font.header is Box<fontheader_t>,
+    // never moved or freed until Shutdown(1) drops Renderer). Allows re-entrant
+    // LoadFont calls (e.g. TIKI -> UI_LoadResource -> SCR_UpdateScreen -> UI_Update,
+    // or Com_Printf -> UI_PrintConsole -> CheckRefreshFont) to succeed without
+    // aliasing `&mut Renderer`.
+    static FONT_PTR_CACHE: RefCell<HashMap<String, *mut fontheader_t>> = RefCell::new(HashMap::new());
+}
+fn cache_com_speeds(ri: &RefImport) {
+    COM_SPEEDS.set(ri.Cvar_Get.map_or(ptr::null(), |get| unsafe {
+        get(c"com_speeds".as_ptr(), c"0".as_ptr(), 0)
+    }));
+}
+#[inline]
+fn com_speeds_enabled() -> bool {
+    unsafe { COM_SPEEDS.get().as_ref() }.is_some_and(|cv| cv.integer != 0)
+}
+fn try_acquire_state_borrow(sp: usize) -> bool {
+    let prev = BORROW_SP.get();
+    if prev != 0 {
+        // On downward-growing stacks, a live outer `with()` frame sits strictly
+        // above any callee (`sp < prev`). Reaching `sp >= prev` while `prev != 0`
+        // proves a C `longjmp` (Com_Error(ERR_DROP)) unwound past the outer frame
+        // without running `BorrowGuard::drop()`, so the stale lock is safe to clear.
+        #[cfg(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "riscv64"
+        ))]
+        if sp >= prev {
+            BORROW_SP.set(0);
+        } else {
+            return false;
+        }
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "riscv64"
+        )))]
+        return false;
+    }
+    BORROW_SP.set(sp.max(1));
+    true
+}
+struct BorrowGuard;
+impl Drop for BorrowGuard {
+    fn drop(&mut self) {
+        BORROW_SP.set(0);
+    }
+}
+#[inline]
+fn cached_font_ptr(key: &str) -> Option<*mut fontheader_t> {
+    if STATE.get().is_null() {
+        return None;
+    }
+    FONT_PTR_CACHE.with(|cache| cache.try_borrow().ok()?.get(key).copied())
+}
+fn cache_font_ptr(key: String, ptr: *mut fontheader_t) {
+    if !ptr.is_null() {
+        FONT_PTR_CACHE.with(|cache| {
+            if let Ok(mut map) = cache.try_borrow_mut() {
+                map.insert(key, ptr);
+            }
+        });
+    }
+}
+fn clear_font_ptr_cache() {
+    FONT_PTR_CACHE.with(|cache| {
+        if let Ok(mut map) = cache.try_borrow_mut() {
+            map.clear();
+        }
+    });
 }
 pub(crate) fn guard<T>(fallback: T, f: impl FnOnce() -> T) -> T {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
@@ -87,21 +168,28 @@ pub(crate) fn emit_timing(phase: &str, duration: std::time::Duration, detail: &s
         eprint!("{line}");
     }
 }
+#[inline(never)]
 fn with<T: Default>(f: impl FnOnce(&mut Renderer) -> T) -> T {
-    STATE.with(|state| {
-        state
-            .try_borrow_mut()
-            .ok()
-            .and_then(|mut s| {
-                s.as_mut().map(|r| {
-                    let start = std::time::Instant::now();
-                    let result = f(r);
-                    r.front += start.elapsed();
-                    result
-                })
-            })
-            .unwrap_or_default()
-    })
+    let ptr = STATE.get();
+    if ptr.is_null() {
+        return T::default();
+    }
+    let marker = 0u8;
+    let sp = std::hint::black_box(&raw const marker) as usize;
+    if !try_acquire_state_borrow(sp) {
+        return T::default();
+    }
+    let _guard = BorrowGuard;
+    let start = com_speeds_enabled().then(std::time::Instant::now);
+    // SAFETY: Single-threaded client main thread; `ptr` is non-null, owned by `STATE`,
+    // and `BORROW_SP` guarantees no live outer `&mut Renderer` aliases this borrow.
+    let r = unsafe { &mut *ptr };
+    let result = f(r);
+    if let Some(start) = start {
+        r.front += start.elapsed();
+    }
+    let _ = std::hint::black_box(&raw const marker);
+    result
 }
 /// # Safety
 /// For API 14, the client supplies its native refimport_t on the main thread.
@@ -167,14 +255,17 @@ pub unsafe extern "C" fn GetRefAPI(api_version: c_int, rimp: *mut RefImport) -> 
 }
 
 fn ensure_renderer(ri: &RefImport) -> bool {
-    if STATE.with_borrow(Option::is_some) {
+    cache_com_speeds(ri);
+    if !STATE.get().is_null() {
         capture::register(ri);
         return true;
     }
     match Renderer::new(ri) {
         Ok(r) => {
             let window = r.ui.gpu.window();
-            STATE.with(|s| *s.borrow_mut() = Some(r));
+            clear_font_ptr_cache();
+            BORROW_SP.set(0);
+            STATE.set(Box::into_raw(Box::new(r)));
             if let Some(init) = ri.IN_Init {
                 unsafe { init(window) }
             }
@@ -223,24 +314,30 @@ extern "C" fn Shutdown(destroy: qboolean) {
     guard_void(|| {
         capture::unregister(&IMPORTS.get());
         scene::FreeModels();
+        // Top-level non-reentrant boundary (including Com_Error(ERR_DROP) recovery):
+        // clear any stale BORROW_SP left behind by a C `longjmp`.
+        BORROW_SP.set(0);
         if destroy == 0 {
             with(Renderer::reset);
             return;
         }
-        let renderer = STATE.with(|s| s.borrow_mut().take());
-        if renderer.is_some()
-            && let Some(stop) = IMPORTS.get().IN_Shutdown
-        {
-            unsafe { stop() }
+        clear_font_ptr_cache();
+        COM_SPEEDS.set(ptr::null());
+        let ptr = STATE.replace(ptr::null_mut());
+        if !ptr.is_null() {
+            if let Some(stop) = IMPORTS.get().IN_Shutdown {
+                unsafe { stop() }
+            }
+            // SAFETY: `STATE` owned this boxed `Renderer`; it has now been taken out.
+            drop(unsafe { Box::from_raw(ptr) });
         }
-        drop(renderer);
     });
 }
 extern "C" fn BeginFrame(_: stereoFrame_t) {
     guard_void(|| {
         with(|r| {
             r.front = Default::default();
-            r.submission = Default::default();
+            r.submission.clear();
             r.frame_entities.clear();
             r.first_3d_scene_start = None;
             r.ui.gpu.flush_upload_batch();
@@ -250,13 +347,24 @@ extern "C" fn BeginFrame(_: stereoFrame_t) {
 }
 unsafe extern "C" fn EndFrame(front: *mut i32, back: *mut i32) {
     guard_void(|| {
-        let (f, b) = with(|r| {
-            let ms = |d: std::time::Duration| d.as_millis().min(i32::MAX as u128) as i32;
-            let front = ms(r.front);
-            let start = std::time::Instant::now();
-            r.end_frame(&IMPORTS.get());
-            (front, ms(start.elapsed()))
+        let timed = com_speeds_enabled();
+        let (f, b, needs_input_restart) = with(|r| {
+            if timed {
+                let ms = |d: std::time::Duration| d.as_millis().min(i32::MAX as u128) as i32;
+                let front_ms = ms(r.front);
+                let start = std::time::Instant::now();
+                let restart = r.end_frame(&IMPORTS.get());
+                (front_ms, ms(start.elapsed()), restart)
+            } else {
+                let restart = r.end_frame(&IMPORTS.get());
+                (0, 0, restart)
+            }
         });
+        if needs_input_restart
+            && let Some(restart) = IMPORTS.get().IN_Restart
+        {
+            unsafe { restart() };
+        }
         unsafe {
             if !front.is_null() {
                 front.write(f)
@@ -419,24 +527,27 @@ unsafe extern "C" fn UploadCinematic(
 }
 extern "C" fn RefreshShaderNoMip(name: *const c_char) -> i32 {
     guard(0, || {
-        with(|r| r.refresh(&IMPORTS.get(), &assets::name(name)))
+        let name = unsafe { assets::name_cow(name) };
+        with(|r| r.refresh(&IMPORTS.get(), &name))
     })
 }
 extern "C" fn RegisterShader(name: *const c_char) -> i32 {
     guard(0, || {
-        with(|r| r.shader(&IMPORTS.get(), &assets::name(name)))
+        let name = unsafe { assets::name_cow(name) };
+        with(|r| r.shader(&IMPORTS.get(), &name))
     })
 }
 extern "C" fn RegisterShaderNoMip(name: *const c_char) -> i32 {
     guard(0, || {
-        with(|r| r.shader_nomip(&IMPORTS.get(), &assets::name(name)))
+        let name = unsafe { assets::name_cow(name) };
+        with(|r| r.shader_nomip(&IMPORTS.get(), &name))
     })
 }
 unsafe extern "C" fn RemapShader(old: *const c_char, new: *const c_char, offset: *const c_char) {
     guard_void(|| {
-        let old = assets::name(old);
-        let new = assets::name(new);
-        let offset = assets::name(offset);
+        let old = unsafe { assets::name_cow(old) };
+        let new = unsafe { assets::name_cow(new) };
+        let offset = unsafe { assets::name_cow(offset) };
         with(|r| r.remap_shader(&old, &new, &offset));
     });
 }
@@ -535,7 +646,7 @@ fn active_image_options(ri: &RefImport) -> assets::ImageOptions {
 }
 extern "C" fn ImageExists(name: *const c_char) -> i32 {
     guard(0, || {
-        let name = assets::name(name);
+        let name = unsafe { assets::name_cow(name) };
         with(|r| r.cached_shader(&name)).unwrap_or(false).into()
     })
 }
@@ -564,7 +675,8 @@ unsafe extern "C" fn LoadRawImage(
         let (Some(alloc), Some(_)) = (ri.Malloc, ri.Free) else {
             return 0;
         };
-        let Some(img) = assets::decode(&ri, &assets::name(name), active_image_options(&ri)) else {
+        let name = unsafe { assets::name_cow(name) };
+        let Some(img) = assets::decode(&ri, &name, active_image_options(&ri)) else {
             return 0;
         };
         let Ok(size) = i32::try_from(img.len()) else {
@@ -594,28 +706,33 @@ unsafe extern "C" fn FreeRawImage(pic: *mut u8) {
 }
 extern "C" fn LoadFont(name: *const c_char) -> *mut fontheader_t {
     guard(ptr::null_mut(), || {
-        with(|r| r.font(&IMPORTS.get(), &assets::name(name)))
+        let name = unsafe { assets::name_cow(name) };
+        let key = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(name.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(name.as_ref())
+        };
+        if let Some(cached) = cached_font_ptr(&key) {
+            return cached;
+        }
+        let ptr = with(|r| r.font(&IMPORTS.get(), &name));
+        if !ptr.is_null() {
+            cache_font_ptr(key.into_owned(), ptr);
+        }
+        ptr
     })
 }
 extern "C" fn GetFontHeight(font: *const fontheader_t) -> f32 {
     guard(0., || {
-        with(|r| {
-            r.fonts
-                .values()
-                .find(|f| ptr::eq(&*f.header, font))
-                .map_or(0., |f| f.height())
-        })
+        with(|r| r.font_by_ptr(font).map_or(0., Font::height))
     })
 }
 extern "C" fn GetFontStringWidth(font: *const fontheader_t, text: *const c_char) -> f32 {
     guard(0., || {
         with(|r| {
-            r.fonts
-                .values()
-                .find(|f| ptr::eq(&*f.header, font))
-                .map_or(0., |f| {
-                    f.layout(unsafe { assets::bytes(text) }, |_, _, _| {})
-                })
+            r.font_by_ptr(font).map_or(0., |f| {
+                f.layout(unsafe { assets::bytes(text) }, |_, _, _| {})
+            })
         })
     })
 }
@@ -645,4 +762,38 @@ unsafe extern "C" fn DrawString(
             r.draw_string(font, text, x, y, scale);
         });
     });
+}
+
+#[cfg(test)]
+mod lib_tests {
+    use super::*;
+
+    #[test]
+    fn borrow_guard_rejects_reentrancy_and_recovers_after_longjmp() {
+        BORROW_SP.set(0);
+        assert!(try_acquire_state_borrow(1000));
+        assert_eq!(BORROW_SP.get(), 1000);
+        // Deeper stack address indicates genuine re-entrancy -> rejected.
+        assert!(!try_acquire_state_borrow(900));
+        assert_eq!(BORROW_SP.get(), 1000);
+        // Shallower or equal stack address proves a longjmp unwound past outer frame -> recovers.
+        assert!(try_acquire_state_borrow(1000));
+        assert_eq!(BORROW_SP.get(), 1000);
+        assert!(try_acquire_state_borrow(1200));
+        assert_eq!(BORROW_SP.get(), 1200);
+        BORROW_SP.set(0);
+    }
+
+    #[test]
+    fn com_speeds_cvar_gates_timing() {
+        COM_SPEEDS.set(ptr::null());
+        assert!(!com_speeds_enabled());
+        let mut cv: cvar_t = unsafe { std::mem::zeroed() };
+        let cv_ptr = &raw mut cv;
+        COM_SPEEDS.set(cv_ptr.cast_const());
+        assert!(!com_speeds_enabled());
+        unsafe { (*cv_ptr).integer = 1 };
+        assert!(com_speeds_enabled());
+        COM_SPEEDS.set(ptr::null());
+    }
 }

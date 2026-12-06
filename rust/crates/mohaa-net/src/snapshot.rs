@@ -173,19 +173,14 @@ pub fn field_matches(
 }
 
 pub fn changed_field_mask(old: &EntityState, new: &EntityState, protocol: Protocol) -> FieldMask {
-    let mut mask = FieldMask::default();
-    // Fixed-size u32 chunk comparison; LLVM can lower this to vector loads or
-    // memcmp. Non-networked differences merely trigger the precise fallback.
-    if old.words == new.words {
-        return mask;
+    // SAFETY: EntityState is #[repr(C)], 612 bytes, and fully initialized.
+    unsafe {
+        native_field_mask(
+            (old as *const EntityState).cast(),
+            (new as *const EntityState).cast(),
+            protocol,
+        )
     }
-    let packed = protocol == Protocol::Expansion15;
-    for (i, field) in protocol_fields(protocol).enumerate() {
-        if field.changed(old, new, packed) {
-            mask.bits[i / 64] |= 1 << (i % 64);
-        }
-    }
-    mask
 }
 
 pub fn last_changed_field(old: &EntityState, new: &EntityState, protocol: Protocol) -> usize {
@@ -286,7 +281,196 @@ const fn field_runs<const N: usize>(demo: bool) -> [(usize, usize); N] {
         }
     }
     assert!(count == N);
+    let mut r = 0;
+    while r < N {
+        assert!(runs[r].0 % 4 == 0 && runs[r].1 % 4 == 0);
+        r += 1;
+    }
     runs
+}
+
+const fn demo_fields() -> [Field; 142] {
+    let mut out = [FIELDS[0]; 142];
+    let mut src = 0;
+    let mut dst = 0;
+    while src < FIELDS.len() {
+        if !(src >= 54 && src < 58) {
+            out[dst] = FIELDS[src];
+            dst += 1;
+        }
+        src += 1;
+    }
+    assert!(dst == 142);
+    out
+}
+
+// Map each 4-byte word in entityState_t (0..153) to its protocol field index(es):
+// - [u8::MAX; 4]: unsent hole
+// - [fi, u8::MAX, u8::MAX, u8::MAX]: single 4-byte field
+// - [f0, f1, f2, f3]: four 1-byte fields (surfaces[])
+const fn word_to_fields(demo: bool) -> [[u8; 4]; 153] {
+    let mut table = [[u8::MAX; 4]; 153];
+    let mut src = 0;
+    let mut fi = 0usize;
+    while src < FIELDS.len() {
+        if !(demo && src >= 54 && src < 58) {
+            let Field(offset, width, _, _) = FIELDS[src];
+            let off = offset as usize;
+            let word = off / 4;
+            let lane = off % 4;
+            assert!(word < 153);
+            assert!(fi < u8::MAX as usize);
+            if width == 4 {
+                assert!(lane == 0);
+                assert!(table[word][0] == u8::MAX);
+                table[word][0] = fi as u8;
+            } else {
+                assert!(width == 1);
+                assert!(table[word][lane] == u8::MAX);
+                table[word][lane] = fi as u8;
+            }
+            fi += 1;
+        }
+        src += 1;
+    }
+    let mut w = 0;
+    while w < 153 {
+        let e = table[w];
+        let is_empty = e[0] == u8::MAX && e[1] == u8::MAX && e[2] == u8::MAX && e[3] == u8::MAX;
+        let is_word = e[0] != u8::MAX && e[1] == u8::MAX && e[2] == u8::MAX && e[3] == u8::MAX;
+        let is_bytes = e[0] != u8::MAX && e[1] != u8::MAX && e[2] != u8::MAX && e[3] != u8::MAX;
+        assert!(is_empty || is_word || is_bytes);
+        w += 1;
+    }
+    table
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn set_diff_bits_4(diff_words: &mut [u64; 3], word_idx: usize, bits: u64) {
+    let bucket = word_idx >> 6;
+    let shift = word_idx & 63;
+    diff_words[bucket] |= bits << shift;
+    if shift > 60 {
+        diff_words[bucket + 1] |= bits >> (64 - shift);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn scan_run_neon(
+    old: *const u8,
+    new: *const u8,
+    start: usize,
+    len: usize,
+    diff_words: &mut [u64; 3],
+) {
+    use std::arch::aarch64::*;
+    const LANE_BITS: [u32; 4] = [1, 2, 4, 8];
+    // SAFETY: Caller guarantees `start..start + len` is readable & initialized in both
+    // `old` and `new`, and `start`/`len` are multiples of 4. `vld1q_u8` accepts 1-byte alignment.
+    unsafe {
+        let lane_bits = vld1q_u32(LANE_BITS.as_ptr());
+        let mut off = start;
+        let end = start + len;
+
+        while off + 64 <= end {
+            let d0 = veorq_u32(
+                vreinterpretq_u32_u8(vld1q_u8(old.add(off))),
+                vreinterpretq_u32_u8(vld1q_u8(new.add(off))),
+            );
+            let d1 = veorq_u32(
+                vreinterpretq_u32_u8(vld1q_u8(old.add(off + 16))),
+                vreinterpretq_u32_u8(vld1q_u8(new.add(off + 16))),
+            );
+            let d2 = veorq_u32(
+                vreinterpretq_u32_u8(vld1q_u8(old.add(off + 32))),
+                vreinterpretq_u32_u8(vld1q_u8(new.add(off + 32))),
+            );
+            let d3 = veorq_u32(
+                vreinterpretq_u32_u8(vld1q_u8(old.add(off + 48))),
+                vreinterpretq_u32_u8(vld1q_u8(new.add(off + 48))),
+            );
+            let any = vorrq_u32(vorrq_u32(d0, d1), vorrq_u32(d2, d3));
+            if vmaxvq_u32(any) != 0 {
+                let base_word = off >> 2;
+                for (k, d) in [d0, d1, d2, d3].into_iter().enumerate() {
+                    let nz = vtstq_u32(d, d);
+                    let bits = vaddvq_u32(vandq_u32(nz, lane_bits)) as u64;
+                    if bits != 0 {
+                        set_diff_bits_4(diff_words, base_word + k * 4, bits);
+                    }
+                }
+            }
+            off += 64;
+        }
+
+        while off + 16 <= end {
+            let d = veorq_u32(
+                vreinterpretq_u32_u8(vld1q_u8(old.add(off))),
+                vreinterpretq_u32_u8(vld1q_u8(new.add(off))),
+            );
+            if vmaxvq_u32(d) != 0 {
+                let nz = vtstq_u32(d, d);
+                let bits = vaddvq_u32(vandq_u32(nz, lane_bits)) as u64;
+                set_diff_bits_4(diff_words, off >> 2, bits);
+            }
+            off += 16;
+        }
+
+        while off < end {
+            let a = old.add(off).cast::<u32>().read_unaligned();
+            let b = new.add(off).cast::<u32>().read_unaligned();
+            if a != b {
+                let w = off >> 2;
+                diff_words[w >> 6] |= 1_u64 << (w & 63);
+            }
+            off += 4;
+        }
+    }
+}
+
+#[cfg(any(test, not(target_arch = "aarch64")))]
+#[inline]
+unsafe fn scan_run_scalar(
+    old: *const u8,
+    new: *const u8,
+    start: usize,
+    len: usize,
+    diff_words: &mut [u64; 3],
+) {
+    let mut off = start;
+    let end = start + len;
+    unsafe {
+        while off + 8 <= end {
+            let a = old.add(off).cast::<u64>().read_unaligned();
+            let b = new.add(off).cast::<u64>().read_unaligned();
+            if a != b {
+                let a0 = old.add(off).cast::<u32>().read_unaligned();
+                let b0 = new.add(off).cast::<u32>().read_unaligned();
+                if a0 != b0 {
+                    let w = off >> 2;
+                    diff_words[w >> 6] |= 1_u64 << (w & 63);
+                }
+                let a1 = old.add(off + 4).cast::<u32>().read_unaligned();
+                let b1 = new.add(off + 4).cast::<u32>().read_unaligned();
+                if a1 != b1 {
+                    let w = (off + 4) >> 2;
+                    diff_words[w >> 6] |= 1_u64 << (w & 63);
+                }
+            }
+            off += 8;
+        }
+        while off < end {
+            let a = old.add(off).cast::<u32>().read_unaligned();
+            let b = new.add(off).cast::<u32>().read_unaligned();
+            if a != b {
+                let w = off >> 2;
+                diff_words[w >> 6] |= 1_u64 << (w & 63);
+            }
+            off += 4;
+        }
+    }
 }
 
 /// Compare native entity storage without materializing a reference to an
@@ -296,31 +480,68 @@ const fn field_runs<const N: usize>(demo: bool) -> [(usize, usize); N] {
 /// Each pointer addresses a live native 612-byte entityState_t. Only the
 /// selected protocol's field bytes need to be initialized and readable.
 pub unsafe fn native_field_mask(old: *const u8, new: *const u8, protocol: Protocol) -> FieldMask {
-    const DEMO: [(usize, usize); 6] = field_runs(true);
-    const FULL: [(usize, usize); 5] = field_runs(false);
-    let runs = if protocol == Protocol::Demo6 {
-        &DEMO[..]
+    const DEMO_RUNS: [(usize, usize); 6] = field_runs(true);
+    const FULL_RUNS: [(usize, usize); 5] = field_runs(false);
+    const DEMO_FIELDS: [Field; 142] = demo_fields();
+    const DEMO_WORD_MAP: [[u8; 4]; 153] = word_to_fields(true);
+    const FULL_WORD_MAP: [[u8; 4]; 153] = word_to_fields(false);
+
+    let (runs, fields, word_map) = if protocol == Protocol::Demo6 {
+        (&DEMO_RUNS[..], &DEMO_FIELDS[..], &DEMO_WORD_MAP)
     } else {
-        &FULL[..]
+        (&FULL_RUNS[..], &FIELDS[..], &FULL_WORD_MAP)
     };
+
+    let mut diff_words = [0_u64; 3];
+    for &(start, len) in runs {
+        #[cfg(target_arch = "aarch64")]
+        unsafe {
+            scan_run_neon(old, new, start, len, &mut diff_words);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        unsafe {
+            scan_run_scalar(old, new, start, len, &mut diff_words);
+        }
+    }
+
     let mut mask = FieldMask::default();
-    if runs.iter().all(|&(start, len)| unsafe {
-        std::slice::from_raw_parts(old.add(start), len)
-            == std::slice::from_raw_parts(new.add(start), len)
-    }) {
+    if (diff_words[0] | diff_words[1] | diff_words[2]) == 0 {
         return mask;
     }
-    for (i, field) in protocol_fields(protocol).enumerate() {
-        let value = |base: *const u8| unsafe {
-            let ptr = base.add(usize::from(field.0));
-            if field.1 == 1 {
-                u32::from(ptr.read())
+
+    let packed = protocol == Protocol::Expansion15;
+    for (bucket, mut bits) in diff_words.into_iter().enumerate() {
+        while bits != 0 {
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let word_idx = bucket * 64 + bit;
+            let off = word_idx * 4;
+            let a = unsafe { old.add(off).cast::<u32>().read_unaligned() };
+            let b = unsafe { new.add(off).cast::<u32>().read_unaligned() };
+            let mapped = word_map[word_idx];
+            if mapped[1] == u8::MAX {
+                let fi = mapped[0] as usize;
+                if !packed || fields[fi].changed_values(a, b, true) {
+                    mask.bits[fi / 64] |= 1 << (fi % 64);
+                }
             } else {
-                ptr.cast::<u32>().read_unaligned()
+                let ab = a.to_ne_bytes();
+                let bb = b.to_ne_bytes();
+                for lane in 0..4 {
+                    if ab[lane] != bb[lane] {
+                        let fi = mapped[lane] as usize;
+                        if !packed
+                            || fields[fi].changed_values(
+                                u32::from(ab[lane]),
+                                u32::from(bb[lane]),
+                                true,
+                            )
+                        {
+                            mask.bits[fi / 64] |= 1 << (fi % 64);
+                        }
+                    }
+                }
             }
-        };
-        if field.changed_values(value(old), value(new), protocol == Protocol::Expansion15) {
-            mask.bits[i / 64] |= 1 << (i % 64);
         }
     }
     mask
@@ -404,6 +625,83 @@ mod native_tests {
                 mohaa_net_changed_field_mask(zero.as_ptr(), std::ptr::null(), 15),
                 FieldMask::default()
             );
+        }
+    }
+
+    #[test]
+    fn neon_prefilter_matches_scalar_on_unaligned_and_multi_field_diffs() {
+        let mut old_buf = [0_u8; 615];
+        let mut new_buf = [0_u8; 615];
+        let mut state = 0x517c_c1b7_2722_0a95_u64;
+        for align_offset in 0..4 {
+            let old = &mut old_buf[align_offset..align_offset + 612];
+            let new = &mut new_buf[align_offset..align_offset + 612];
+            for protocol in [
+                Protocol::Demo6,
+                Protocol::AlliedAssault8,
+                Protocol::Expansion15,
+            ] {
+                for _ in 0..64 {
+                    old.fill(0);
+                    new.fill(0);
+                    for _ in 0..8 {
+                        state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        let byte_idx = (state as usize >> 16) % 612;
+                        new[byte_idx] ^= (state >> 8) as u8 | 1;
+                    }
+                    // Compare NEON+scalar native_field_mask against brute-force field scan.
+                    let mut expected = FieldMask::default();
+                    let packed = protocol == Protocol::Expansion15;
+                    for (i, field) in protocol_fields(protocol).enumerate() {
+                        let read_val = |buf: &[u8]| {
+                            let at = usize::from(field.0);
+                            if field.1 == 1 {
+                                u32::from(buf[at])
+                            } else {
+                                u32::from_ne_bytes(buf[at..at + 4].try_into().unwrap())
+                            }
+                        };
+                        if field.changed_values(read_val(old), read_val(new), packed) {
+                            expected.bits[i / 64] |= 1 << (i % 64);
+                        }
+                    }
+                    let got = unsafe { native_field_mask(old.as_ptr(), new.as_ptr(), protocol) };
+                    assert_eq!(got, expected);
+
+                    // Also verify scalar run scanner produces identical diff_words on aarch64.
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        const DEMO_RUNS: [(usize, usize); 6] = field_runs(true);
+                        const FULL_RUNS: [(usize, usize); 5] = field_runs(false);
+                        let runs = if protocol == Protocol::Demo6 {
+                            &DEMO_RUNS[..]
+                        } else {
+                            &FULL_RUNS[..]
+                        };
+                        let mut neon_words = [0_u64; 3];
+                        let mut scalar_words = [0_u64; 3];
+                        for &(start, len) in runs {
+                            unsafe {
+                                scan_run_neon(
+                                    old.as_ptr(),
+                                    new.as_ptr(),
+                                    start,
+                                    len,
+                                    &mut neon_words,
+                                );
+                                scan_run_scalar(
+                                    old.as_ptr(),
+                                    new.as_ptr(),
+                                    start,
+                                    len,
+                                    &mut scalar_words,
+                                );
+                            }
+                        }
+                        assert_eq!(neon_words, scalar_words);
+                    }
+                }
+            }
         }
     }
 }

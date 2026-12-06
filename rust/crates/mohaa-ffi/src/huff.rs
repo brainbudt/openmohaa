@@ -1,7 +1,7 @@
 use mohaa_huff::{self as huff, HuffError};
 
 use crate::{
-    Result, Status, borrow_mut, byte_sink, bytes_mut, check_span, ffi, ffi_value, input, output,
+    Result, Status, borrow_mut, byte_slots, bytes_mut, check_span, ffi, ffi_value, input, output,
 };
 
 fn offset(value: i32, capacity: usize) -> Result<usize> {
@@ -21,6 +21,34 @@ fn status(err: HuffError) -> Status {
     }
 }
 
+unsafe fn encode_bytes_inner(
+    buffer: *mut u8,
+    capacity: usize,
+    at: usize,
+    src: &[u8],
+) -> Result<usize> {
+    check_span(buffer, capacity)?;
+    let partial = if !at.is_multiple_of(8) && !src.is_empty() {
+        unsafe { buffer.add(at / 8).read() }
+    } else {
+        0
+    };
+    huff::encode_to(capacity, at, partial, src, |i, b| unsafe {
+        buffer.add(i).write(b)
+    })
+    .map_err(status)
+}
+
+unsafe fn decode_bytes_inner(
+    buffer: &[u8],
+    at: usize,
+    dst: *mut u8,
+    dst_len: usize,
+) -> Result<usize> {
+    let dst = unsafe { byte_slots(dst, dst_len)? };
+    huff::decode_bytes_uninit(buffer, at, dst).map_err(status)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mohaa_huff_encode_byte_at(
     buffer: *mut u8,
@@ -28,7 +56,13 @@ pub unsafe extern "C" fn mohaa_huff_encode_byte_at(
     bit_offset: *mut i32,
     value: u8,
 ) -> Status {
-    unsafe { mohaa_huff_encode_bytes_at(buffer, capacity, bit_offset, &value, 1) }
+    ffi(|| {
+        let cursor = unsafe { borrow_mut(bit_offset)? };
+        let at = offset(*cursor, capacity)?;
+        let buffer = unsafe { bytes_mut(buffer, capacity)? };
+        *cursor = huff::encode_byte_at(buffer, at, value).map_err(status)? as i32;
+        Ok(())
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -62,16 +96,7 @@ pub unsafe extern "C" fn mohaa_huff_encode_bytes_at(
         let cursor = unsafe { borrow_mut(bit_offset)? };
         let at = offset(*cursor, capacity)?;
         let src = unsafe { input(src, src_len)? };
-        check_span(buffer, capacity)?;
-        let partial = if at % 8 != 0 && !src.is_empty() {
-            unsafe { buffer.add(at / 8).read() }
-        } else {
-            0
-        };
-        *cursor = huff::encode_to(capacity, at, partial, src, |i, b| unsafe {
-            buffer.add(i).write(b)
-        })
-        .map_err(status)? as i32;
+        *cursor = unsafe { encode_bytes_inner(buffer, capacity, at, src)? } as i32;
         Ok(())
     })
 }
@@ -88,8 +113,7 @@ pub unsafe extern "C" fn mohaa_huff_decode_bytes_at(
         let cursor = unsafe { borrow_mut(bit_offset)? };
         let at = offset(*cursor, capacity)?;
         let buffer = unsafe { input(buffer, capacity)? };
-        let dst = unsafe { byte_sink(dst, dst_len)? };
-        *cursor = huff::decode_bytes_at(buffer, at, dst).map_err(status)? as i32;
+        *cursor = unsafe { decode_bytes_inner(buffer, at, dst, dst_len)? } as i32;
         Ok(())
     })
 }
@@ -155,15 +179,15 @@ pub unsafe extern "C" fn mohaa_msg_try_write_span(
             return 0;
         }
         let at = unsafe { *cursor };
-        if offset(at, capacity).is_err() || overlaps(packet, capacity, src, len) {
+        let Ok(at_usize) = offset(at, capacity) else {
+            return 0;
+        };
+        if overlaps(packet, capacity, src, len) {
             return 0;
         }
+        let src_slice = unsafe { std::slice::from_raw_parts(src, len) };
         // Legacy signed string writes have per-byte range diagnostics on high bytes.
-        if signed_chars != 0
-            && unsafe { std::slice::from_raw_parts(src, len) }
-                .iter()
-                .any(|&b| b >= 128)
-        {
+        if signed_chars != 0 && src_slice.iter().any(|&b| b >= 128) {
             return 0;
         }
         if oob != 0 {
@@ -177,29 +201,31 @@ pub unsafe extern "C" fn mohaa_msg_try_write_span(
                 *cursor = bit;
             }
         } else {
-            if at % 8 != 0 {
+            if !at_usize.is_multiple_of(8) {
                 // Only the already-started byte is initialized by the caller.
-                let Ok(partial) = (unsafe { bytes_mut(packet.add(at as usize / 8), 1) }) else {
+                let Ok(partial) = (unsafe { bytes_mut(packet.add(at_usize / 8), 1) }) else {
                     return 0;
                 };
-                partial[0] &= (1 << (at % 8)) - 1;
+                partial[0] &= (1 << (at_usize % 8)) - 1;
             }
-            let mut end = at;
-            let status =
-                unsafe { mohaa_huff_encode_bytes_at(packet, capacity, &mut end, src, len) };
+            let Ok(end_usize) = (unsafe { encode_bytes_inner(packet, capacity, at_usize, src_slice) })
+            else {
+                return 0;
+            };
             // Exact fit sets overflow on the final scalar write, retaining its
             // predecessor's cursize. Replay those rare boundary cases in the caller.
-            if !matches!(status, Status::Ok) || end as usize == capacity * 8 {
+            if end_usize == capacity * 8 {
                 return 0;
             }
+            let end = end_usize as i32;
             unsafe {
-                if end % 8 == 0 {
-                    packet.add(end as usize / 8).write(0);
+                if end_usize.is_multiple_of(8) {
+                    packet.add(end_usize / 8).write(0);
                 }
-                *size = end as usize / 8 + 1;
+                *size = end_usize / 8 + 1;
                 *cursor = end;
                 if !histogram.is_null() {
-                    for &symbol in std::slice::from_raw_parts(src, len) {
+                    for &symbol in src_slice {
                         let count = &mut *histogram.add(usize::from(symbol));
                         *count = count.wrapping_add(1);
                     }
@@ -235,7 +261,10 @@ pub unsafe extern "C" fn mohaa_msg_try_read_span(
             return 0;
         };
         let at = unsafe { *cursor };
-        if count > size || offset(at, size).is_err() || overlaps(packet, size, dst, len) {
+        let Ok(at_usize) = offset(at, size) else {
+            return 0;
+        };
+        if count > size || overlaps(packet, size, dst, len) {
             return 0;
         }
         if oob != 0 {
@@ -248,11 +277,17 @@ pub unsafe extern "C" fn mohaa_msg_try_read_span(
                 *cursor = bit;
             }
         } else {
-            let mut end = at;
-            let status = unsafe { mohaa_huff_decode_bytes_at(packet, size, &mut end, dst, len) };
-            if !matches!(status, Status::Ok) || end as usize == size * 8 {
+            let Ok(packet_slice) = (unsafe { input(packet, size) }) else {
+                return 0;
+            };
+            let Ok(end_usize) = (unsafe { decode_bytes_inner(packet_slice, at_usize, dst, len) })
+            else {
+                return 0;
+            };
+            if end_usize == size * 8 {
                 return 0;
             }
+            let end = end_usize as i32;
             unsafe {
                 *cursor = end;
                 *readcount = end / 8 + 1;
@@ -260,4 +295,87 @@ pub unsafe extern "C" fn mohaa_msg_try_read_span(
         }
         1
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::MaybeUninit;
+
+    #[test]
+    fn huff_byte_and_span_ffi_round_trip_into_uninit_dst() {
+        let plain = [0u8, 1, 42, 127, 3, 19, 0, 88, 7, 11, 55, 12];
+        let mut packet = [0u8; 64];
+        let mut bit = 3_i32;
+        for &b in &plain {
+            assert!(matches!(
+                unsafe { mohaa_huff_encode_byte_at(packet.as_mut_ptr(), packet.len(), &mut bit, b) },
+                Status::Ok
+            ));
+        }
+
+        let mut dst = [MaybeUninit::<u8>::uninit(); 12];
+        let mut read_bit = 3_i32;
+        assert!(matches!(
+            unsafe {
+                mohaa_huff_decode_bytes_at(
+                    packet.as_ptr(),
+                    packet.len(),
+                    &mut read_bit,
+                    dst.as_mut_ptr().cast(),
+                    plain.len(),
+                )
+            },
+            Status::Ok
+        ));
+        assert_eq!(read_bit, bit);
+        let decoded = unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), plain.len()) };
+        assert_eq!(decoded, plain);
+
+        let mut span_pkt = [0u8; 64];
+        let mut size = 0_usize;
+        let mut write_cursor = 5_i32;
+        let mut hist = [0_i32; 256];
+        assert_eq!(
+            unsafe {
+                mohaa_msg_try_write_span(
+                    span_pkt.as_mut_ptr(),
+                    span_pkt.len(),
+                    &mut size,
+                    &mut write_cursor,
+                    0,
+                    plain.as_ptr(),
+                    plain.len(),
+                    1,
+                    hist.as_mut_ptr(),
+                )
+            },
+            1
+        );
+        assert_eq!(hist[0], 2);
+        assert_eq!(hist[42], 1);
+
+        let mut read_dst = [MaybeUninit::<u8>::uninit(); 12];
+        let mut readcount = 0_i32;
+        let mut read_cursor = 5_i32;
+        assert_eq!(
+            unsafe {
+                mohaa_msg_try_read_span(
+                    span_pkt.as_ptr(),
+                    size,
+                    &mut readcount,
+                    &mut read_cursor,
+                    0,
+                    read_dst.as_mut_ptr().cast(),
+                    plain.len(),
+                )
+            },
+            1
+        );
+        assert_eq!(read_cursor, write_cursor);
+        assert_eq!(readcount as usize, size);
+        let span_decoded =
+            unsafe { std::slice::from_raw_parts(read_dst.as_ptr().cast::<u8>(), plain.len()) };
+        assert_eq!(span_decoded, plain);
+    }
 }

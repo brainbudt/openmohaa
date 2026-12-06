@@ -26,7 +26,11 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../server/server.h"
 #include "snd_codec.h"
 #include <algorithm>
+#include <cstdint>
 #include <map>
+#if defined(_MSC_VER) && defined(_M_X64)
+#    include <intrin.h>
+#endif
 
 int S_ResidentLoopFrame(const sfx_t *sfx, int frame);
 
@@ -190,7 +194,193 @@ static void S_OPENAL_reverb(int iChannel);
 static bool   S_OPENAL_LoadMP3_Codec(const char *_path, sfx_t *pSfx);
 static ALuint S_OPENAL_Format(float width, int channels);
 
-#define alDieIfError() __alDieIfError(__FILE__, __LINE__)
+#ifdef _DEBUG
+#    define alDieIfError() __alDieIfError(__FILE__, __LINE__)
+#else
+#    define alDieIfError()                                                                     \
+        do {                                                                                   \
+            if (s_show_sounds && s_show_sounds->integer) {                                     \
+                __alDieIfError(__FILE__, __LINE__);                                            \
+            }                                                                                  \
+        } while (0)
+#endif
+
+static constexpr int S_OPENAL_UPDATE_INTERVAL_MS = 4;
+
+enum al_channel_state_t : uint8_t {
+    AL_CHAN_INITIAL = 0,
+    AL_CHAN_STOPPED = 1,
+    AL_CHAN_PLAYING = 2,
+    AL_CHAN_PAUSED  = 3,
+};
+
+static_assert(MAX_SOUNDSYSTEM_CHANNELS <= 128, "Channel bitmask expects <= 128 channels");
+static_assert(MAX_SOUNDSYSTEM_POSITION_CHANNELS == 96, "Position channel bitmask expects 96 channels");
+static_assert(
+    MAX_SOUNDSYSTEM_CHANNELS - (MAX_SOUNDSYSTEM_CHANNELS_3D + MAX_SOUNDSYSTEM_CHANNELS_2D) <= 64,
+    "Stream channel bitmask expects <= 64 stream channels"
+);
+static_assert(MAX_SOUNDSYSTEM_LOOP_SOUNDS <= 64, "Loop sound bitmask expects <= 64 loop slots");
+
+// Cached OpenAL listener state (eliminates redundant qalListenerfv updates and qalGetListenerfv readbacks)
+static bool  s_alListenerPosValid       = false;
+static bool  s_alListenerVelValid       = false;
+static bool  s_alListenerOriValid       = false;
+static float s_alListenerOrigin[3]      = {0.f, 0.f, 0.f};
+static float s_alListenerVelocity[3]    = {0.f, 0.f, 0.f};
+static float s_alListenerOrientation[6] = {0.f, 0.f, -1.f, 0.f, 1.f, 0.f};
+
+// Channel state tracking and active channel bitmasks
+static al_channel_state_t s_alChannelState[MAX_SOUNDSYSTEM_CHANNELS]      = {};
+static float              s_alChannelPitch[MAX_SOUNDSYSTEM_CHANNELS]      = {};
+static bool               s_alChannelPitchValid[MAX_SOUNDSYSTEM_CHANNELS] = {};
+static uint64_t           s_alPlayingMask[2]                              = {0, 0};
+static uint64_t           s_alPausedMask[2]                               = {0, 0};
+static uint64_t           s_alStreamingMask                               = 0;
+static uint64_t           s_alLoopSlotMask                                = 0;
+
+// High-FPS (>250 Hz) maintenance throttling & dirty flags
+static int  s_iLastUpdateTime       = 0;
+static int  s_iLastRespatializeTime = 0;
+static bool s_bUpdateDirty          = true;
+static bool s_bRespatializeDirty    = true;
+
+static inline int S_OPENAL_Ctz64(uint64_t v)
+{
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_ctzll(v);
+#elif defined(_MSC_VER) && defined(_M_X64)
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, v);
+    return (int)idx;
+#else
+    int idx = 0;
+    while ((v & 1ULL) == 0) {
+        v >>= 1;
+        ++idx;
+    }
+    return idx;
+#endif
+}
+
+static inline int S_OPENAL_ChannelIndex(const openal_channel *chan)
+{
+    if (!chan) {
+        return -1;
+    }
+
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(chan);
+
+    const uintptr_t base3D = reinterpret_cast<uintptr_t>(&openal.chan_3D[0]);
+    if (addr >= base3D && addr < base3D + sizeof(openal.chan_3D)) {
+        return (int)((addr - base3D) / sizeof(openal.chan_3D[0]));
+    }
+
+    const uintptr_t base2D = reinterpret_cast<uintptr_t>(&openal.chan_2D[0]);
+    if (addr >= base2D && addr < base2D + sizeof(openal.chan_2D)) {
+        return MAX_SOUNDSYSTEM_CHANNELS_3D + (int)((addr - base2D) / sizeof(openal.chan_2D[0]));
+    }
+
+    const uintptr_t baseStream = reinterpret_cast<uintptr_t>(
+        static_cast<const openal_channel *>(&openal.chan_2D_stream[0])
+    );
+    if (addr >= baseStream && addr < baseStream + sizeof(openal.chan_2D_stream)) {
+        return MAX_SOUNDSYSTEM_CHANNELS_3D + MAX_SOUNDSYSTEM_CHANNELS_2D
+             + (int)((addr - baseStream) / sizeof(openal.chan_2D_stream[0]));
+    }
+
+    const uintptr_t baseSong = reinterpret_cast<uintptr_t>(
+        static_cast<const openal_channel *>(&openal.chan_song[0])
+    );
+    if (addr >= baseSong && addr < baseSong + sizeof(openal.chan_song)) {
+        return MAX_SOUNDSYSTEM_POSITION_CHANNELS + (int)((addr - baseSong) / sizeof(openal.chan_song[0]));
+    }
+
+    if (chan == static_cast<const openal_channel *>(&openal.chan_mp3)) {
+        return SOUNDSYSTEM_CHANNEL_MP3_ID;
+    }
+    if (chan == static_cast<const openal_channel *>(&openal.chan_trig_music)) {
+        return SOUNDSYSTEM_CHANNEL_TRIGGER_MUSIC_ID;
+    }
+    if (chan == static_cast<const openal_channel *>(&openal.chan_movie)) {
+        return SOUNDSYSTEM_CHANNEL_MOVIE_ID;
+    }
+
+    return -1;
+}
+
+static inline void S_OPENAL_SetChannelStateIdx(int idx, al_channel_state_t state)
+{
+    if (idx < 0 || idx >= MAX_SOUNDSYSTEM_CHANNELS) {
+        return;
+    }
+
+    s_alChannelState[idx] = state;
+
+    const int      word = idx >> 6;
+    const uint64_t bit  = 1ULL << (idx & 63);
+    if (state == AL_CHAN_PLAYING) {
+        s_alPlayingMask[word] |= bit;
+        s_alPausedMask[word] &= ~bit;
+    } else if (state == AL_CHAN_PAUSED) {
+        s_alPlayingMask[word] &= ~bit;
+        s_alPausedMask[word] |= bit;
+    } else {
+        s_alPlayingMask[word] &= ~bit;
+        s_alPausedMask[word] &= ~bit;
+    }
+}
+
+static inline void S_OPENAL_SetChannelState(const openal_channel *chan, al_channel_state_t state)
+{
+    S_OPENAL_SetChannelStateIdx(S_OPENAL_ChannelIndex(chan), state);
+}
+
+static inline void S_OPENAL_SetChannelStreaming(const openal_channel *chan, bool active)
+{
+    const int idx = S_OPENAL_ChannelIndex(chan);
+    const int firstStream = MAX_SOUNDSYSTEM_CHANNELS_3D + MAX_SOUNDSYSTEM_CHANNELS_2D;
+    if (idx < firstStream || idx >= MAX_SOUNDSYSTEM_CHANNELS) {
+        return;
+    }
+
+    const uint64_t bit = 1ULL << (idx - firstStream);
+    if (active) {
+        s_alStreamingMask |= bit;
+    } else {
+        s_alStreamingMask &= ~bit;
+    }
+}
+
+static void S_OPENAL_ResetRuntimeState()
+{
+    s_alListenerPosValid = false;
+    s_alListenerVelValid = false;
+    s_alListenerOriValid = false;
+    VectorClear(s_alListenerOrigin);
+    VectorClear(s_alListenerVelocity);
+    s_alListenerOrientation[0] = 0.f;
+    s_alListenerOrientation[1] = 0.f;
+    s_alListenerOrientation[2] = -1.f;
+    s_alListenerOrientation[3] = 0.f;
+    s_alListenerOrientation[4] = 1.f;
+    s_alListenerOrientation[5] = 0.f;
+
+    memset(s_alChannelState, 0, sizeof(s_alChannelState));
+    memset(s_alChannelPitch, 0, sizeof(s_alChannelPitch));
+    memset(s_alChannelPitchValid, 0, sizeof(s_alChannelPitchValid));
+    s_alPlayingMask[0] = 0;
+    s_alPlayingMask[1] = 0;
+    s_alPausedMask[0]  = 0;
+    s_alPausedMask[1]  = 0;
+    s_alStreamingMask  = 0;
+    s_alLoopSlotMask   = 0;
+
+    s_iLastUpdateTime       = 0;
+    s_iLastRespatializeTime = 0;
+    s_bUpdateDirty          = true;
+    s_bRespatializeDirty    = true;
+}
 
 #if defined(_WIN64)
 #    define ALDRIVER_DEFAULT "OpenAL64.dll"
@@ -220,7 +410,7 @@ static void __alDieIfError(const char *file, int line)
 {
     ALint alErr = qalGetError();
     if (alErr) {
-        if (s_show_sounds->integer) {
+        if (s_show_sounds && s_show_sounds->integer) {
             Com_DPrintf("OpenAL error, %s, line %i: [%s].\n", file, line, qalGetString(alErr));
         }
     }
@@ -281,7 +471,7 @@ static void S_OPENAL_NukeBuffer(ALuint *bufptr)
 
 void S_OPENAL_ReleaseSfx(sfx_t *sfx)
 {
-    if (!al_initialized) return;
+    if (!al_initialized || !sfx) return;
     for (auto *channel : openal.channel) {
         if (channel && (channel->pSfx == sfx || (sfx->buffer && channel->boundBuffer == sfx->buffer))) {
             channel->force_free();
@@ -290,10 +480,15 @@ void S_OPENAL_ReleaseSfx(sfx_t *sfx)
             channel->pSfx = nullptr;
         }
     }
-    for (auto& loop : openal.loop_sounds) {
-        if (loop.pSfx == sfx) loop = {};
+    for (int i = 0; i < MAX_SOUNDSYSTEM_LOOP_SOUNDS; i++) {
+        if (openal.loop_sounds[i].pSfx == sfx) {
+            openal.loop_sounds[i] = {};
+            s_alLoopSlotMask &= ~(1ULL << i);
+        }
     }
     S_OPENAL_NukeBuffer(&sfx->buffer);
+    s_bRespatializeDirty = true;
+    s_bUpdateDirty       = true;
 }
 
 /*
@@ -663,6 +858,10 @@ static bool S_OPENAL_InitChannel(int idx, openal_channel *chan)
     alDieIfError();
 #endif
 
+    S_OPENAL_SetChannelStateIdx(idx, AL_CHAN_INITIAL);
+    s_alChannelPitch[idx]      = 1.0f;
+    s_alChannelPitchValid[idx] = true;
+
     S_OPENAL_reverb(idx);
     return true;
 }
@@ -713,6 +912,8 @@ qboolean S_OPENAL_Init()
         return qtrue;
     }
 
+    S_OPENAL_ResetRuntimeState();
+
     for (i = 0; i < MAX_SOUNDSYSTEM_CHANNELS; i++) {
         openal.channel[i] = NULL;
     }
@@ -734,13 +935,13 @@ qboolean S_OPENAL_Init()
     //  Initialize the AL driver DLL
     s_openaldriver = Cvar_Get("s_openaldriver", ALDRIVER_DEFAULT, CVAR_LATCH | CVAR_PROTECTED);
 
-    if (!S_OPENAL_LoadDriver(s_openaldriver->string)) {
+    if (!Cvar_Get("s_initsound", "1", 0)->integer) {
+        Com_Printf("OpenAL: s_initsound set to zero...disabling audio.\n");
         return qfalse;
     }
 
-    if (!Cvar_Get("s_initsound", "1", 0)->integer) {
-        Com_Printf("OpenAL: s_initsound set to zero...disabling audio.\n");
-        return true;
+    if (!S_OPENAL_LoadDriver(s_openaldriver->string)) {
+        return qfalse;
     }
 
     if (!S_OPENAL_InitContext()) {
@@ -886,6 +1087,7 @@ void S_OPENAL_Shutdown()
     Cmd_RemoveCommand("tmvolume");
 
     S_OPENAL_NukeContext();
+    S_OPENAL_ResetRuntimeState();
 
     s_bProvidersEmunerated = false;
     al_initialized         = false;
@@ -915,6 +1117,9 @@ void S_FadeSound(float fTime)
         //  in case the map restarts immediately after the intermission
         music_volume_changed = true;
     }
+
+    s_bUpdateDirty       = true;
+    s_bRespatializeDirty = true;
 }
 
 /*
@@ -984,6 +1189,10 @@ static void S_DumpStatus(const char *pszChanName, int iChanNum, openal_channel *
     sfx_t *sfx;
     ALint  status;
 
+    if (!al_initialized || !channel || !channel->source) {
+        return;
+    }
+
     sfx = channel->pSfx;
 
     qalGetSourceiv(channel->source, AL_SOURCE_STATE, &status);
@@ -1012,6 +1221,10 @@ S_DumpInfo
 void S_DumpInfo()
 {
     int i;
+
+    if (!s_bSoundStarted || !al_initialized) {
+        return;
+    }
 
     for (i = 0; i < MAX_SOUNDSYSTEM_CHANNELS_3D; i++) {
         S_DumpStatus("3D", i, openal.channel[i]);
@@ -1054,6 +1267,10 @@ static void S_OPENAL_PlayMP3()
 {
     const char *path;
 
+    if (!s_bSoundStarted || !al_initialized) {
+        return;
+    }
+
     if (Cmd_Argc() != 2) {
         Com_Printf("playmp3 <mp3 file>\n");
         return;
@@ -1070,6 +1287,7 @@ static void S_OPENAL_PlayMP3()
 
     openal.chan_mp3.set_no_3d();
     openal.chan_mp3.play();
+    s_bUpdateDirty = true;
     Com_Printf("Playing mp3 - %s\n", path);
 }
 
@@ -1080,7 +1298,12 @@ S_OPENAL_StopMP3
 */
 static void S_OPENAL_StopMP3()
 {
+    if (!s_bSoundStarted || !al_initialized) {
+        return;
+    }
+
     openal.chan_mp3.stop();
+    s_bUpdateDirty = true;
 }
 
 /*
@@ -1092,9 +1315,15 @@ void MUSIC_Pause()
 {
     int i;
 
+    if (!s_bSoundStarted || !al_initialized) {
+        return;
+    }
+
     for (i = 0; i < MAX_SOUNDSYSTEM_SONGS; i++) {
         openal.chan_song[i].pause();
     }
+
+    s_bUpdateDirty = true;
 }
 
 /*
@@ -1106,11 +1335,17 @@ void MUSIC_Unpause()
 {
     int i;
 
+    if (!s_bSoundStarted || !al_initialized) {
+        return;
+    }
+
     for (i = 0; i < MAX_SOUNDSYSTEM_SONGS; i++) {
         if (openal.chan_song[i].is_paused()) {
             openal.chan_song[i].play();
         }
     }
+
+    s_bUpdateDirty = true;
 }
 
 /*
@@ -1120,29 +1355,33 @@ S_PauseSound
 */
 void S_PauseSound()
 {
-    int i;
-
-    if (!s_bSoundStarted) {
+    if (!s_bSoundStarted || !al_initialized) {
         return;
     }
 
     s_bSoundPaused = true;
 
-    for (i = 0; i < MAX_SOUNDSYSTEM_POSITION_CHANNELS; i++) {
-        openal_channel *pChannel = openal.channel[i];
-        if (!pChannel) {
-            continue;
-        }
+    for (int word = 0; word < 2; ++word) {
+        uint64_t mask = (word == 0) ? s_alPlayingMask[0] : (s_alPlayingMask[1] & 0xFFFFFFFFULL);
+        while (mask) {
+            const int       bit      = S_OPENAL_Ctz64(mask);
+            mask &= mask - 1;
+            const int       i        = (word << 6) + bit;
+            openal_channel *pChannel = openal.channel[i];
+            if (!pChannel) {
+                continue;
+            }
 
-        if (pChannel->iEntChannel == CHAN_MENU) {
-            continue;
-        }
+            if (pChannel->iEntChannel == CHAN_MENU) {
+                continue;
+            }
 
-        if (!pChannel->is_playing()) {
-            continue;
-        }
+            if (!pChannel->is_playing()) {
+                continue;
+            }
 
-        pChannel->pause();
+            pChannel->pause();
+        }
     }
 
     if (openal.chan_mp3.is_playing()) {
@@ -1151,6 +1390,9 @@ void S_PauseSound()
 
     MUSIC_Pause();
     S_TriggeredMusic_Pause();
+
+    s_bUpdateDirty       = true;
+    s_bRespatializeDirty = true;
 }
 
 /*
@@ -1162,7 +1404,7 @@ void S_UnpauseSound()
 {
     int i;
 
-    if (!s_bSoundStarted) {
+    if (!s_bSoundStarted || !al_initialized) {
         return;
     }
 
@@ -1180,13 +1422,15 @@ void S_UnpauseSound()
 
     if (openal.chan_mp3.is_paused()) {
         openal.chan_mp3.set_no_3d();
-    openal.chan_mp3.play();
+        openal.chan_mp3.play();
     }
 
     MUSIC_Unpause();
     S_TriggeredMusic_Unpause();
 
-    s_bSoundPaused = false;
+    s_bSoundPaused       = false;
+    s_bUpdateDirty       = true;
+    s_bRespatializeDirty = true;
 }
 
 /*
@@ -1200,21 +1444,24 @@ static qboolean S_OPENAL_ShouldPlay(sfx_t *pSfx)
         return qtrue;
     }
 
-    int iRemainingTimesToPlay;
-    int i;
+    int iRemainingTimesToPlay = sfx_infos[pSfx->sfx_info_index].max_number_playing;
 
-    iRemainingTimesToPlay = sfx_infos[pSfx->sfx_info_index].max_number_playing;
+    for (int word = 0; word < 2; ++word) {
+        uint64_t mask = (word == 0) ? s_alPlayingMask[0] : (s_alPlayingMask[1] & 0xFFFFFFFFULL);
+        while (mask) {
+            const int       bit      = S_OPENAL_Ctz64(mask);
+            mask &= mask - 1;
+            const int       i        = (word << 6) + bit;
+            openal_channel *pChannel = openal.channel[i];
+            if (!pChannel) {
+                continue;
+            }
 
-    for (i = 0; i < MAX_SOUNDSYSTEM_POSITION_CHANNELS; i++) {
-        openal_channel *pChannel = openal.channel[i];
-        if (!pChannel) {
-            continue;
-        }
-
-        if (pChannel->pSfx == pSfx && pChannel->is_playing()) {
-            iRemainingTimesToPlay--;
-            if (!iRemainingTimesToPlay) {
-                return qfalse;
+            if (pChannel->pSfx == pSfx && pChannel->is_playing()) {
+                iRemainingTimesToPlay--;
+                if (!iRemainingTimesToPlay) {
+                    return qfalse;
+                }
             }
         }
     }
@@ -1230,17 +1477,12 @@ S_OPENAL_ShouldStart
 static qboolean S_OPENAL_ShouldStart(const vec3_t vOrigin, float fMinDist, float fMaxDist)
 {
     vec3_t vDir;
-    vec3_t vListenerOrigin;
-    vec3_t alvec;
 
     if (!al_initialized) {
         return false;
     }
 
-    qalGetListenerfv(AL_POSITION, alvec);
-
-    VectorCopy(alvec, vListenerOrigin);
-    VectorSubtract(vOrigin, vListenerOrigin, vDir);
+    VectorSubtract(vOrigin, s_alListenerOrigin, vDir);
 
     return Square(fMaxDist) > VectorLengthSquared(vDir);
 }
@@ -1521,8 +1763,10 @@ static void S_OPENAL_Start2DSound(
 
     pChannel->set_gain(fRealVolume);
     pChannel->play();
+    s_bRespatializeDirty = true;
+    s_bUpdateDirty       = true;
 
-    if (s_show_sounds->integer > 0) {
+    if (s_show_sounds && s_show_sounds->integer > 0) {
         Com_DPrintf(
             "OpenAL: 2D - %d (#%i) - %s (vol %f, mindist %f, maxdist %f)\n",
             cl.serverTime,
@@ -1559,6 +1803,10 @@ void S_OPENAL_StartSound(
     ALint           state;
     bool            bOnlyUpdate;
     bool            bSupportWaitTillSoundDone;
+
+    if (!al_initialized) {
+        return;
+    }
 
     bOnlyUpdate = false;
     pSfx        = &s_knownSfx[sfxHandle];
@@ -1642,7 +1890,7 @@ void S_OPENAL_StartSound(
     //  Setup the channel for 3D
     pChannel->set_3d();
 
-    if (s_show_sounds->integer > 0) {
+    if (s_show_sounds && s_show_sounds->integer > 0) {
         Com_DPrintf(
             "OpenAL: %d (#%i) - %s (vol %f, mindist %f, maxdist %f)\n",
             cl.serverTime,
@@ -1697,7 +1945,7 @@ void S_OPENAL_StartSound(
         pChannel->set_sample_loop_count(0);
 
         pChannel->iFlags |= CHANNEL_FLAG_LOOPING;
-        if (s_show_sounds->integer) {
+        if (s_show_sounds && s_show_sounds->integer) {
             Com_DPrintf("OpenAL: loopblock - %d to %d\n", pSfxInfo->loop_start, pSfxInfo->loop_end);
         }
     } else {
@@ -1715,6 +1963,9 @@ void S_OPENAL_StartSound(
         pChannel->iEndTime   = cl.serverTime + (int)pChannel->pSfx->time_length + 250;
         pChannel->iStartTime = cl.serverTime;
     }
+
+    s_bRespatializeDirty = true;
+    s_bUpdateDirty       = true;
 }
 
 /*
@@ -1737,6 +1988,11 @@ void S_OPENAL_AddLoopingSound(
     int                  iFreeLoopSound;
     sfx_t               *pSfx;
     openal_loop_sound_t *pLoopSound;
+    bool                 bNewSlot = false;
+
+    if (!al_initialized) {
+        return;
+    }
 
     iFreeLoopSound = -1;
     pSfx           = &s_knownSfx[sfxHandle];
@@ -1758,6 +2014,7 @@ void S_OPENAL_AddLoopingSound(
             if (!pLoopSound->pSfx && !pLoopSound->bInUse) {
                 iFreeLoopSound       = i;
                 pLoopSound->bPlaying = false;
+                bNewSlot             = true;
                 break;
             }
         }
@@ -1772,6 +2029,13 @@ void S_OPENAL_AddLoopingSound(
     }
 
     pLoopSound = &openal.loop_sounds[iFreeLoopSound];
+    const bool bLoopParamsChanged = !bNewSlot
+        && ((pLoopSound->bPlaying
+             && (pLoopSound->fPitch != fPitch || pLoopSound->fBaseVolume != fVolume
+                 || pLoopSound->fMinDist != fMinDist || pLoopSound->fMaxDist != fMaxDist
+                 || pLoopSound->iFlags != iFlags))
+            || (!pLoopSound->bPlaying && (cls.realtime - pLoopSound->iStartTime > 100)));
+
     VectorCopy(vOrigin, pLoopSound->vOrigin);
     VectorCopy(vVelocity, pLoopSound->vVelocity);
     pLoopSound->pSfx        = pSfx;
@@ -1783,9 +2047,13 @@ void S_OPENAL_AddLoopingSound(
     pLoopSound->fPitch      = fPitch;
     pLoopSound->iFlags      = iFlags;
     pLoopSound->bCombine    = VectorCompare(vVelocity, vec_zero) == 0;
+    s_alLoopSlotMask |= (1ULL << iFreeLoopSound);
 
     if (pLoopSound->bCombine) {
-        for (i = 0; i < (MAX_SOUNDSYSTEM_CHANNELS_3D + MAX_SOUNDSYSTEM_CHANNELS_2D); i++) {
+        uint64_t mask = s_alLoopSlotMask;
+        while (mask) {
+            i = S_OPENAL_Ctz64(mask);
+            mask &= mask - 1;
             if (openal.loop_sounds[i].pSfx == pSfx && openal.loop_sounds[i].bInUse) {
                 pLoopSound->iStartTime = openal.loop_sounds[i].iStartTime;
                 if (openal.loop_sounds[i].bPlaying) {
@@ -1794,6 +2062,11 @@ void S_OPENAL_AddLoopingSound(
                 }
             }
         }
+    }
+
+    if (bNewSlot || bLoopParamsChanged) {
+        s_bRespatializeDirty = true;
+        s_bUpdateDirty       = true;
     }
 }
 
@@ -1804,17 +2077,19 @@ S_OPENAL_StopLoopingSound
 */
 void S_OPENAL_StopLoopingSound(openal_loop_sound_t *pLoopSound)
 {
-    bool            bMayStop;
-    int             i;
-    openal_channel *pChannel;
+    bool bMayStop;
+    int  i;
 
-    if (!pLoopSound->bPlaying) {
+    if (!pLoopSound || !pLoopSound->bPlaying) {
         return;
     }
     bMayStop = true;
 
     if (pLoopSound->bCombine) {
-        for (i = 0; i < (MAX_SOUNDSYSTEM_CHANNELS_3D + MAX_SOUNDSYSTEM_CHANNELS_2D); i++) {
+        uint64_t mask = s_alLoopSlotMask;
+        while (mask) {
+            i = S_OPENAL_Ctz64(mask);
+            mask &= mask - 1;
             if (openal.loop_sounds[i].pSfx == pLoopSound->pSfx && openal.loop_sounds[i].bInUse) {
                 bMayStop = false;
                 break;
@@ -1823,7 +2098,8 @@ void S_OPENAL_StopLoopingSound(openal_loop_sound_t *pLoopSound)
     }
 
     if (bMayStop) {
-        if (s_show_sounds->integer > 0) {
+        if (s_show_sounds && s_show_sounds->integer > 0 && openal.channel[pLoopSound->iChannel]
+            && openal.channel[pLoopSound->iChannel]->pSfx) {
             Com_DPrintf(
                 "OpenAL: %d (#%i) - stopped loop - %s\n",
                 cl.serverTime,
@@ -1831,19 +2107,33 @@ void S_OPENAL_StopLoopingSound(openal_loop_sound_t *pLoopSound)
                 openal.channel[pLoopSound->iChannel]->pSfx->name
             );
         }
-        openal.channel[pLoopSound->iChannel]->force_free();
+        if (openal.channel[pLoopSound->iChannel]) {
+            openal.channel[pLoopSound->iChannel]->force_free();
+        }
     }
     pLoopSound->pSfx     = NULL;
     pLoopSound->bPlaying = false;
+    pLoopSound->bInUse   = false;
+    {
+        const int slotIdx = (int)(pLoopSound - openal.loop_sounds);
+        if (slotIdx >= 0 && slotIdx < MAX_SOUNDSYSTEM_LOOP_SOUNDS) {
+            s_alLoopSlotMask &= ~(1ULL << slotIdx);
+        }
+    }
 
     if (pLoopSound->bCombine) {
         for (i = 0; i < (MAX_SOUNDSYSTEM_CHANNELS_3D + MAX_SOUNDSYSTEM_CHANNELS_2D); i++) {
             if (openal.loop_sounds[i].pSfx == pLoopSound->pSfx) {
                 openal.loop_sounds[i].bPlaying = false;
                 openal.loop_sounds[i].pSfx     = NULL;
+                openal.loop_sounds[i].bInUse   = false;
+                s_alLoopSlotMask &= ~(1ULL << i);
             }
         }
     }
+
+    s_bRespatializeDirty = true;
+    s_bUpdateDirty       = true;
 }
 
 /*
@@ -1853,9 +2143,14 @@ S_OPENAL_ClearLoopingSounds
 */
 void S_OPENAL_ClearLoopingSounds()
 {
-    int i;
+    if (!al_initialized) {
+        return;
+    }
 
-    for (i = 0; i < (MAX_SOUNDSYSTEM_CHANNELS_3D + MAX_SOUNDSYSTEM_CHANNELS_2D); i++) {
+    uint64_t mask = s_alLoopSlotMask;
+    while (mask) {
+        const int i = S_OPENAL_Ctz64(mask);
+        mask &= mask - 1;
         openal.loop_sounds[i].bInUse = false;
     }
 }
@@ -1867,9 +2162,14 @@ S_OPENAL_StopLoopingSounds
 */
 void S_OPENAL_StopLoopingSounds()
 {
-    int i;
+    if (!al_initialized) {
+        return;
+    }
 
-    for (i = 0; i < (MAX_SOUNDSYSTEM_CHANNELS_3D + MAX_SOUNDSYSTEM_CHANNELS_2D); i++) {
+    uint64_t mask = s_alLoopSlotMask;
+    while (mask) {
+        const int i = S_OPENAL_Ctz64(mask);
+        mask &= mask - 1;
         openal.loop_sounds[i].bInUse = false;
         S_OPENAL_StopLoopingSound(&openal.loop_sounds[i]);
     }
@@ -1882,13 +2182,27 @@ S_OPENAL_StopSound
 */
 void S_OPENAL_StopSound(int iEntNum, int iEntChannel)
 {
-    int i;
+    if (!al_initialized) {
+        return;
+    }
 
-    for (i = 0; i < MAX_SOUNDSYSTEM_POSITION_CHANNELS; i++) {
-        openal_channel *pChannel = openal.channel[i];
-        if (!pChannel->is_free() && pChannel->iEntNum == iEntNum && pChannel->iEntChannel == iEntChannel) {
-            pChannel->end_sample();
-            break;
+    for (int word = 0; word < 2; ++word) {
+        uint64_t active = (s_alPlayingMask[word] | s_alPausedMask[word]);
+        if (word == 1) {
+            active &= 0xFFFFFFFFULL;
+        }
+        while (active) {
+            const int       bit      = S_OPENAL_Ctz64(active);
+            active &= active - 1;
+            const int       i        = (word << 6) + bit;
+            openal_channel *pChannel = openal.channel[i];
+            if (pChannel && !pChannel->is_free() && pChannel->iEntNum == iEntNum
+                && pChannel->iEntChannel == iEntChannel) {
+                pChannel->end_sample();
+                s_bRespatializeDirty = true;
+                s_bUpdateDirty       = true;
+                return;
+            }
         }
     }
 }
@@ -1902,7 +2216,7 @@ void S_OPENAL_StopAllSounds(qboolean bStopMusic)
 {
     int i;
 
-    if (!s_bSoundStarted) {
+    if (!s_bSoundStarted || !al_initialized) {
         return;
     }
 
@@ -1919,6 +2233,11 @@ void S_OPENAL_StopAllSounds(qboolean bStopMusic)
         MUSIC_FreeAllSongs();
         S_TriggeredMusic_Stop();
     }
+
+    s_iLastUpdateTime       = 0;
+    s_iLastRespatializeTime = 0;
+    s_bUpdateDirty          = true;
+    s_bRespatializeDirty    = true;
 }
 
 /*
@@ -1980,7 +2299,8 @@ static int S_OPENAL_Start2DLoopSound(
     pChannel->fVolume = fVolumeToPlay;
     pChannel->set_gain(fVolumeToPlay);
     pChannel->start_sample();
-    if (s_show_sounds->integer > 0) {
+    s_bUpdateDirty = true;
+    if (s_show_sounds && s_show_sounds->integer > 0) {
         Com_DPrintf(
             "OpenAL: %d (#%i) - %s (vol %f)\n", cl.serverTime, pLoopSound->iChannel, pLoopSound->pSfx->name, fVolume
         );
@@ -2050,6 +2370,7 @@ static int S_OPENAL_Start3DLoopSound(
     pChan3D->fVolume = fVolumeToPlay;
     pChan3D->set_gain(fVolumeToPlay);
     pChan3D->play();
+    s_bUpdateDirty = true;
 
 
     return iChannel;
@@ -2131,30 +2452,31 @@ static bool S_OPENAL_UpdateLoopSound(
 S_OPENAL_AddLoopSounds
 ==============
 */
-void S_OPENAL_AddLoopSounds(const vec3_t vTempAxis)
+static void S_OPENAL_AddLoopSounds(const vec3_t vTempAxis, const vec3_t vListenerOrigin)
 {
     int                  i, j;
-    static int           iLoopFrame = 0;
     float                fDistance;
     int                  iChannel;
-    vec3_t               vListenerOrigin;
     vec3_t               vLoopOrigin;
     openal_loop_sound_t *pLoopSound;
     float                fTotalVolume;
     float                fVolumeToPlay;
     float                fMinDistance, fMaxDistance;
     float                fVolume;
-    float                fPitch;
     float                fMaxVolume, fMaxFactor;
     openal_channel      *pChannel;
     bool                 bAlreadyAdded[MAX_SOUNDSYSTEM_LOOP_SOUNDS] = {false};
-    vec3_t               alvec;
 
-    qalGetListenerfv(AL_POSITION, alvec);
-    VectorCopy(alvec, vListenerOrigin);
+    if (!s_alLoopSlotMask) {
+        return;
+    }
 
-    for (i = 0; i < MAX_SOUNDSYSTEM_LOOP_SOUNDS; i++) {
+    uint64_t outerMask = s_alLoopSlotMask;
+    while (outerMask) {
         vec3_t vDir;
+
+        i = S_OPENAL_Ctz64(outerMask);
+        outerMask &= outerMask - 1;
 
         if (bAlreadyAdded[i]) {
             continue;
@@ -2185,12 +2507,15 @@ void S_OPENAL_AddLoopSounds(const vec3_t vTempAxis)
         fTotalVolume = 0.0;
         fMaxVolume   = 0.0;
 
-        if (pLoopSound->bPlaying) {
+        if (pLoopSound->bPlaying && pChannel) {
             pChannel->fNewPitchMult = pLoopSound->fPitch;
         }
 
         if (pLoopSound->bCombine) {
-            for (j = 0; j < MAX_LOOP_SOUNDS; j++) {
+            uint64_t innerMask = s_alLoopSlotMask;
+            while (innerMask) {
+                j = S_OPENAL_Ctz64(innerMask);
+                innerMask &= innerMask - 1;
                 openal_loop_sound_t *pLoopSound2 = &openal.loop_sounds[j];
 
                 if (pLoopSound2->pSfx == pLoopSound->pSfx) {
@@ -2236,7 +2561,8 @@ void S_OPENAL_AddLoopSounds(const vec3_t vTempAxis)
 
         if (fTotalVolume <= 0 && !(pLoopSound->iFlags & LOOPSOUND_FLAG_NO_PAN)) {
             if (pLoopSound->bPlaying) {
-                if (s_show_sounds->integer > 0) {
+                if (s_show_sounds && s_show_sounds->integer > 0 && openal.channel[pLoopSound->iChannel]
+                    && openal.channel[pLoopSound->iChannel]->pSfx) {
                     Com_DPrintf(
                         "OpenAL: %d (#%i) - stopped loop - %s\n",
                         cl.serverTime,
@@ -2245,10 +2571,15 @@ void S_OPENAL_AddLoopSounds(const vec3_t vTempAxis)
                     );
                 }
 
-                pChannel->stop();
+                if (pChannel) {
+                    pChannel->stop();
+                }
                 pLoopSound->bPlaying = false;
                 if (pLoopSound->bCombine) {
-                    for (j = 0; j < MAX_LOOP_SOUNDS; j++) {
+                    uint64_t innerMask = s_alLoopSlotMask;
+                    while (innerMask) {
+                        j = S_OPENAL_Ctz64(innerMask);
+                        innerMask &= innerMask - 1;
                         openal_loop_sound_t *pLoopSound2 = &openal.loop_sounds[j];
 
                         if (pLoopSound2->pSfx == pLoopSound->pSfx) {
@@ -2264,7 +2595,10 @@ void S_OPENAL_AddLoopSounds(const vec3_t vTempAxis)
         VectorClear(vLoopOrigin);
 
         if (pLoopSound->bCombine) {
-            for (j = 0; j < MAX_LOOP_SOUNDS; j++) {
+            uint64_t innerMask = s_alLoopSlotMask;
+            while (innerMask) {
+                j = S_OPENAL_Ctz64(innerMask);
+                innerMask &= innerMask - 1;
                 openal_loop_sound_t *pLoopSound2 = &openal.loop_sounds[j];
 
                 if (pLoopSound2->pSfx == pLoopSound->pSfx) {
@@ -2297,7 +2631,7 @@ void S_OPENAL_AddLoopSounds(const vec3_t vTempAxis)
             continue;
         }
 
-        if (s_show_sounds->integer > 0) {
+        if (s_show_sounds && s_show_sounds->integer > 0) {
             Com_DPrintf(
                 "OpenAL: %d (#%i) - started loop - %s\n", cl.serverTime, pLoopSound->iChannel, pLoopSound->pSfx->name
             );
@@ -2327,7 +2661,10 @@ void S_OPENAL_AddLoopSounds(const vec3_t vTempAxis)
         pLoopSound->iChannel = iChannel;
 
         if (pLoopSound->bCombine) {
-            for (j = 0; j < MAX_LOOP_SOUNDS; j++) {
+            uint64_t innerMask = s_alLoopSlotMask;
+            while (innerMask) {
+                j = S_OPENAL_Ctz64(innerMask);
+                innerMask &= innerMask - 1;
                 openal_loop_sound_t *pLoopSound2 = &openal.loop_sounds[j];
 
                 if (pLoopSound2->pSfx == pLoopSound->pSfx) {
@@ -2352,7 +2689,6 @@ void S_OPENAL_Respatialize(int iEntNum, const vec3_t vHeadPos, const vec3_t vAxi
     vec3_t          vEntOrigin;
     vec3_t          vEntVelocity;
     vec3_t          vDir;
-    vec3_t          vUp;
     vec3_t          vListenerOrigin;
     int             iPan;
     vec3_t          vTempAxis;
@@ -2363,30 +2699,66 @@ void S_OPENAL_Respatialize(int iEntNum, const vec3_t vHeadPos, const vec3_t vAxi
     vec3_t          alvec {0};
     vec3_t          alorientation[2];
 
-    if (cls.no_menus) {
+    if (!al_initialized || cls.no_menus) {
         return;
     }
 
-    s_iListenerNumber = iEntNum;
+    if (iEntNum < 0 || iEntNum >= MAX_GENTITIES) {
+        return;
+    }
+
+    const bool bListenerEntChanged = (s_iListenerNumber != iEntNum);
+    s_iListenerNumber              = iEntNum;
+
+    bool bListenerPosChanged = false;
+    bool bLargeListenerJump  = bListenerEntChanged;
 
     //
-    // Velocity
+    // Velocity (only update OpenAL when changed)
     //
     VectorCopy(s_entity[iEntNum].velocity, alvec);
     VectorScale(alvec, s_fVelocityScale, alvec);
-    qalListenerfv(AL_VELOCITY, alvec);
-    alDieIfError();
+    if (!s_alListenerVelValid
+        || alvec[0] != s_alListenerVelocity[0]
+        || alvec[1] != s_alListenerVelocity[1]
+        || alvec[2] != s_alListenerVelocity[2]) {
+        s_alListenerVelocity[0] = alvec[0];
+        s_alListenerVelocity[1] = alvec[1];
+        s_alListenerVelocity[2] = alvec[2];
+        s_alListenerVelValid    = true;
+        qalListenerfv(AL_VELOCITY, alvec);
+        alDieIfError();
+    }
 
     //
-    // Position
+    // Position (only update OpenAL when changed)
     //
     VectorCopy(vHeadPos, alvec);
     VectorCopy(alvec, vListenerOrigin);
-    qalListenerfv(AL_POSITION, alvec);
-    alDieIfError();
+    if (!s_alListenerPosValid
+        || alvec[0] != s_alListenerOrigin[0]
+        || alvec[1] != s_alListenerOrigin[1]
+        || alvec[2] != s_alListenerOrigin[2]) {
+        if (s_alListenerPosValid) {
+            vec3_t vMoveDelta;
+            VectorSubtract(alvec, s_alListenerOrigin, vMoveDelta);
+            if (VectorLengthSquared(vMoveDelta) > 256.f) {
+                bLargeListenerJump = true;
+            }
+        } else {
+            bLargeListenerJump = true;
+        }
+        s_alListenerOrigin[0] = alvec[0];
+        s_alListenerOrigin[1] = alvec[1];
+        s_alListenerOrigin[2] = alvec[2];
+        s_alListenerPosValid  = true;
+        bListenerPosChanged   = true;
+        qalListenerfv(AL_POSITION, alvec);
+        alDieIfError();
+    }
 
     //
-    // Orientation
+    // Orientation (only update OpenAL when changed)
     //
     alorientation[0][0] = vAxis[0][0];
     alorientation[0][1] = vAxis[0][1];
@@ -2394,34 +2766,112 @@ void S_OPENAL_Respatialize(int iEntNum, const vec3_t vHeadPos, const vec3_t vAxi
     alorientation[1][0] = vAxis[2][0];
     alorientation[1][1] = vAxis[2][1];
     alorientation[1][2] = vAxis[2][2];
-    qalListenerfv(AL_ORIENTATION, (const ALfloat *)alorientation);
-    alDieIfError();
+    if (!s_alListenerOriValid
+        || alorientation[0][0] != s_alListenerOrientation[0]
+        || alorientation[0][1] != s_alListenerOrientation[1]
+        || alorientation[0][2] != s_alListenerOrientation[2]
+        || alorientation[1][0] != s_alListenerOrientation[3]
+        || alorientation[1][1] != s_alListenerOrientation[4]
+        || alorientation[1][2] != s_alListenerOrientation[5]) {
+        s_alListenerOrientation[0] = alorientation[0][0];
+        s_alListenerOrientation[1] = alorientation[0][1];
+        s_alListenerOrientation[2] = alorientation[0][2];
+        s_alListenerOrientation[3] = alorientation[1][0];
+        s_alListenerOrientation[4] = alorientation[1][1];
+        s_alListenerOrientation[5] = alorientation[1][2];
+        s_alListenerOriValid       = true;
+        qalListenerfv(AL_ORIENTATION, (const ALfloat *)alorientation);
+        alDieIfError();
+    }
+
+    if (bLargeListenerJump) {
+        s_bRespatializeDirty = true;
+    }
+
+    const int  now              = Sys_Milliseconds();
+    const int  timeDelta        = now - s_iLastRespatializeTime;
+    const bool bRunRespatialize = s_bRespatializeDirty || timeDelta >= S_OPENAL_UPDATE_INTERVAL_MS || timeDelta < 0;
+
+    if (!bRunRespatialize) {
+        // Keep listener-attached 3D channels locked to the listener head without polling AL_SOURCE_STATE.
+        if (bListenerPosChanged) {
+            uint64_t mask3D = s_alPlayingMask[0] & 0xFFFFFFFFULL;
+            while (mask3D) {
+                i = S_OPENAL_Ctz64(mask3D);
+                mask3D &= mask3D - 1;
+                pChannel = openal.channel[i];
+                if (!pChannel || (pChannel->iFlags & CHANNEL_FLAG_PAUSED)) {
+                    continue;
+                }
+                if ((pChannel->iFlags & CHANNEL_FLAG_LOCAL_LISTENER)
+                    || (!(pChannel->iFlags & CHANNEL_FLAG_NO_ENTITY) && s_entity[pChannel->iEntNum].use_listener)) {
+                    pChannel->set_position(vListenerOrigin[0], vListenerOrigin[1], vListenerOrigin[2]);
+                }
+            }
+        }
+        return;
+    }
+
+    s_iLastRespatializeTime = now;
+    s_bRespatializeDirty    = false;
 
     VectorCopy(vAxis[1], vTempAxis);
 
     fVolume = 1;
     iPan    = 64;
 
-    for (i = 0; i < MAX_SOUNDSYSTEM_POSITION_CHANNELS; i++) {
-        pChannel   = openal.channel[i];
-        fMaxVolume = S_GetBaseVolume() * pChannel->fVolume;
+    for (int word = 0; word < 2; ++word) {
+        uint64_t mask = (word == 0) ? s_alPlayingMask[0] : (s_alPlayingMask[1] & 0xFFFFFFFFULL);
+        while (mask) {
+            const int bit = S_OPENAL_Ctz64(mask);
+            mask &= mask - 1;
+            i        = (word << 6) + bit;
+            pChannel = openal.channel[i];
 
-        if (!pChannel) {
-            continue;
-        }
+            if (!pChannel) {
+                continue;
+            }
 
-        if (!pChannel->is_playing()) {
-            continue;
-        }
+            if (pChannel->iFlags & CHANNEL_FLAG_PAUSED) {
+                continue;
+            }
 
-        if (pChannel->iFlags & CHANNEL_FLAG_PAUSED) {
-            continue;
-        }
+            if (!pChannel->is_playing()) {
+                continue;
+            }
 
-        if (pChannel->iFlags & CHANNEL_FLAG_NO_ENTITY) {
-            VectorCopy(pChannel->vOrigin, vOrigin);
+            fMaxVolume = S_GetBaseVolume() * pChannel->fVolume;
 
-            if (pChannel->iFlags & CHANNEL_FLAG_LOCAL_LISTENER) {
+            if (pChannel->iFlags & CHANNEL_FLAG_NO_ENTITY) {
+                VectorCopy(pChannel->vOrigin, vOrigin);
+
+                if (pChannel->iFlags & CHANNEL_FLAG_LOCAL_LISTENER) {
+                    VectorCopy(vListenerOrigin, vOrigin);
+                    if (i >= MAX_SOUNDSYSTEM_CHANNELS_3D) {
+                        fVolume = fMaxVolume;
+                        iPan    = 64;
+                    } else {
+                        pChannel->set_position(vOrigin[0], vOrigin[1], vOrigin[2]);
+                    }
+                } else {
+                    if (i >= MAX_SOUNDSYSTEM_CHANNELS_3D) {
+                        iPan = S_OPENAL_SpatializeStereoSound(vListenerOrigin, vTempAxis, vOrigin);
+                        VectorSubtract(vListenerOrigin, vOrigin, vDir);
+
+                        fDist = VectorLength(vDir);
+                        if (fDist <= pChannel->fMinDist + 0.001f) {
+                            fVolume = fMaxVolume;
+                        } else if (fDist >= pChannel->fMaxDist - 0.001f) {
+                            fVolume = 0;
+                        } else {
+                            fVolume = (1.0 - (fDist - pChannel->fMinDist) / (pChannel->fMaxDist - pChannel->fMinDist))
+                                    * fMaxVolume;
+                        }
+                    } else {
+                        pChannel->set_position(vOrigin[0], vOrigin[1], vOrigin[2]);
+                    }
+                }
+            } else if (pChannel->iFlags & CHANNEL_FLAG_LOCAL_LISTENER) {
                 VectorCopy(vListenerOrigin, vOrigin);
                 if (i >= MAX_SOUNDSYSTEM_CHANNELS_3D) {
                     fVolume = fMaxVolume;
@@ -2430,90 +2880,64 @@ void S_OPENAL_Respatialize(int iEntNum, const vec3_t vHeadPos, const vec3_t vAxi
                     pChannel->set_position(vOrigin[0], vOrigin[1], vOrigin[2]);
                 }
             } else {
+                if (s_entity[pChannel->iEntNum].time < pChannel->iTime) {
+                    VectorCopy(pChannel->vOrigin, vOrigin);
+                    if (!(pChannel->iFlags & CHANNEL_FLAG_LOOPING) && !(pChannel->iFlags & (CHANNEL_FLAG_MISSING_ENT))) {
+                        pChannel->end_sample();
+                        continue;
+                    }
+                } else {
+                    pChannel->iFlags &= ~CHANNEL_FLAG_MISSING_ENT;
+
+                    VectorCopy(s_entity[pChannel->iEntNum].position, vEntOrigin);
+                    VectorCopy(vEntOrigin, vOrigin);
+                    VectorCopy(vOrigin, pChannel->vOrigin);
+                    pChannel->iTime = s_entity[pChannel->iEntNum].time;
+                }
+
+                if (s_entity[pChannel->iEntNum].use_listener) {
+                    VectorCopy(vListenerOrigin, vOrigin);
+                }
+
+                if (pChannel->iEntNum == s_iListenerNumber) {
+                    if (vListenerOrigin[0] == vOrigin[0] && vListenerOrigin[2] == vOrigin[2]) {
+                        float fDelta = vListenerOrigin[1] - vOrigin[1];
+
+                        if (fDelta > 89.9f && fDelta < 90.09f) {
+                            VectorCopy(vListenerOrigin, vOrigin);
+                        }
+                    }
+                }
+
                 if (i >= MAX_SOUNDSYSTEM_CHANNELS_3D) {
                     iPan = S_OPENAL_SpatializeStereoSound(vListenerOrigin, vTempAxis, vOrigin);
                     VectorSubtract(vListenerOrigin, vOrigin, vDir);
-
                     fDist = VectorLength(vDir);
                     if (fDist <= pChannel->fMinDist + 0.001f) {
                         fVolume = fMaxVolume;
                     } else if (fDist >= pChannel->fMaxDist - 0.001f) {
                         fVolume = 0;
                     } else {
-                        fVolume = (1.0 - (fDist - pChannel->fMinDist) / (pChannel->fMaxDist - pChannel->fMinDist))
-                                * fMaxVolume;
+                        fVolume =
+                            (1.0 - (fDist - pChannel->fMinDist) / (pChannel->fMaxDist - pChannel->fMinDist)) * fMaxVolume;
                     }
                 } else {
                     pChannel->set_position(vOrigin[0], vOrigin[1], vOrigin[2]);
-                }
-            }
-        } else if (pChannel->iFlags & CHANNEL_FLAG_LOCAL_LISTENER) {
-            VectorCopy(vListenerOrigin, vOrigin);
-            if (i >= MAX_SOUNDSYSTEM_CHANNELS_3D) {
-                fVolume = fMaxVolume;
-                iPan    = 64;
-            } else {
-                pChannel->set_position(vOrigin[0], vOrigin[1], vOrigin[2]);
-            }
-        } else {
-            if (s_entity[pChannel->iEntNum].time < pChannel->iTime) {
-                VectorCopy(pChannel->vOrigin, vOrigin);
-                if (!(pChannel->iFlags & CHANNEL_FLAG_LOOPING) && !(pChannel->iFlags & (CHANNEL_FLAG_MISSING_ENT))) {
-                    pChannel->end_sample();
-                    continue;
-                }
-            } else {
-                pChannel->iFlags &= ~CHANNEL_FLAG_MISSING_ENT;
-
-                VectorCopy(s_entity[pChannel->iEntNum].position, vEntOrigin);
-                VectorCopy(vEntOrigin, vOrigin);
-                VectorCopy(vOrigin, pChannel->vOrigin);
-                pChannel->iTime = s_entity[pChannel->iEntNum].time;
-            }
-
-            if (s_entity[pChannel->iEntNum].use_listener) {
-                VectorCopy(vListenerOrigin, vOrigin);
-            }
-
-            if (pChannel->iEntNum == s_iListenerNumber) {
-                if (vListenerOrigin[0] == vOrigin[0] && vListenerOrigin[2] == vOrigin[2]) {
-                    float fDelta = vListenerOrigin[1] - vOrigin[1];
-
-                    if (fDelta > 89.9f && fDelta < 90.09f) {
-                        VectorCopy(vListenerOrigin, vOrigin);
-                    }
+                    VectorCopy(s_entity[pChannel->iEntNum].velocity, vEntVelocity);
+                    VectorCopy(vEntVelocity, vVelocity);
+                    VectorScale(vVelocity, s_fVelocityScale, vVelocity);
+                    pChannel->set_velocity(vVelocity[0], vVelocity[1], vVelocity[2]);
                 }
             }
 
             if (i >= MAX_SOUNDSYSTEM_CHANNELS_3D) {
-                iPan = S_OPENAL_SpatializeStereoSound(vListenerOrigin, vTempAxis, vOrigin);
-                VectorSubtract(vListenerOrigin, vOrigin, vDir);
-                fDist = VectorLength(vDir);
-                if (fDist <= pChannel->fMinDist + 0.001f) {
-                    fVolume = fMaxVolume;
-                } else if (fDist >= pChannel->fMaxDist - 0.001f) {
-                    fVolume = 0;
-                } else {
-                    fVolume =
-                        (1.0 - (fDist - pChannel->fMinDist) / (pChannel->fMaxDist - pChannel->fMinDist)) * fMaxVolume;
-                }
-            } else {
-                pChannel->set_position(vOrigin[0], vOrigin[1], vOrigin[2]);
-                VectorCopy(s_entity[pChannel->iEntNum].velocity, vEntVelocity);
-                VectorCopy(vEntVelocity, vVelocity);
-                VectorScale(vVelocity, s_fVelocityScale, vVelocity);
-                pChannel->set_velocity(vVelocity[0], vVelocity[1], vVelocity[2]);
+                pChannel->set_gain(fVolume);
+                pChannel->set_sample_pan(iPan);
             }
         }
-
-        if (i >= MAX_SOUNDSYSTEM_CHANNELS_3D) {
-            pChannel->set_gain(fVolume);
-            pChannel->set_sample_pan(iPan);
-        }
-
     }
 
-    S_OPENAL_AddLoopSounds(vTempAxis);
+    S_OPENAL_AddLoopSounds(vTempAxis, vListenerOrigin);
 }
 
 /*
@@ -2594,23 +3018,20 @@ void S_OPENAL_Update()
     int             i;
     openal_channel *pChannel;
 
-    if (cl.snap.ps.stats[STAT_CINEMATIC]) {
-        S_SetGlobalAmbientVolumeLevel(0.5f);
-    } else {
-        S_SetGlobalAmbientVolumeLevel(1.f);
+    if (!al_initialized) {
+        return;
+    }
+
+    const float fTargetAmbientVolume = cl.snap.ps.stats[STAT_CINEMATIC] ? 0.5f : 1.f;
+    if (s_fAmbientVolume != fTargetAmbientVolume) {
+        S_SetGlobalAmbientVolumeLevel(fTargetAmbientVolume);
+        s_bRespatializeDirty = true;
     }
 
     if (paused->integer && !s_bSoundPaused) {
         S_PauseSound();
     } else if (!paused->integer && s_bSoundPaused) {
         S_UnpauseSound();
-    }
-
-    if (s_bFading) {
-        float t = (cls.realtime - s_fFadeStartTime) / (s_fFadeStopTime - s_fFadeStartTime);
-        s_fFadeVolume = s_fFadeStartVolume * (1.f - std::clamp(t, 0.f, 1.f));
-        if (t >= 1.f) s_bFading = false;
-        music_volume_changed = true;
     }
 
     if (s_volume->modified) {
@@ -2621,24 +3042,12 @@ void S_OPENAL_Update()
         }
 
         music_volume_changed = true;
+        s_bUpdateDirty       = true;
+        s_bRespatializeDirty = true;
         s_volume->modified   = 0;
         al_current_volume    = Square(s_volume->value);
         qalListenerf(AL_GAIN, al_current_volume);
         alDieIfError();
-    }
-
-    for (i = 0; i < MAX_SOUNDSYSTEM_POSITION_CHANNELS; i++) {
-        pChannel = openal.channel[i];
-        if (!pChannel) {
-            continue;
-        }
-
-        if (pChannel->fNewPitchMult <= 0 || !pChannel->is_playing()) {
-            continue;
-        }
-
-        pChannel->set_sample_playback_rate(pChannel->iBaseRate * pChannel->fNewPitchMult);
-        pChannel->fNewPitchMult = 0;
     }
 
     if (s_speaker_type->modified) {
@@ -2661,13 +3070,86 @@ void S_OPENAL_Update()
         }
     }
 
-    if (s_show_num_active_sounds->integer == 1) {
+    // Stop any loop sound that ceased to be re-added this frame (pure memory scan, 0 AL calls unless stopped).
+    if (s_alLoopSlotMask) {
+        uint64_t loopMask = s_alLoopSlotMask;
+        while (loopMask) {
+            const int bit = S_OPENAL_Ctz64(loopMask);
+            loopMask &= loopMask - 1;
+            if (!openal.loop_sounds[bit].bInUse && openal.loop_sounds[bit].bPlaying) {
+                S_OPENAL_StopLoopingSound(&openal.loop_sounds[bit]);
+            }
+        }
+    }
+
+    if (music_active && !s_bSoundPaused
+        && ((s_ambientVolume && s_ambientVolume->modified) || (s_musicVolume && s_musicVolume->modified)
+            || music_volume_changed)) {
+        s_bUpdateDirty = true;
+    }
+
+    const int  now         = Sys_Milliseconds();
+    const int  timeDelta   = now - s_iLastUpdateTime;
+    const bool bFullUpdate = s_bUpdateDirty || timeDelta >= S_OPENAL_UPDATE_INTERVAL_MS || timeDelta < 0;
+
+    if (!bFullUpdate) {
+        return;
+    }
+
+    s_iLastUpdateTime = now;
+    s_bUpdateDirty    = false;
+
+    if (s_bFading) {
+        const float denom = s_fFadeStopTime - s_fFadeStartTime;
+        const float t     = denom > 0.f ? (cls.realtime - s_fFadeStartTime) / denom : 1.f;
+        s_fFadeVolume     = s_fFadeStartVolume * (1.f - std::clamp(t, 0.f, 1.f));
+        if (t >= 1.f) {
+            s_bFading = false;
+        }
+        music_volume_changed = true;
+        s_bRespatializeDirty = true;
+    }
+
+    for (int word = 0; word < 2; ++word) {
+        uint64_t mask = (word == 0) ? s_alPlayingMask[0] : (s_alPlayingMask[1] & 0xFFFFFFFFULL);
+        while (mask) {
+            const int bit = S_OPENAL_Ctz64(mask);
+            mask &= mask - 1;
+            i        = (word << 6) + bit;
+            pChannel = openal.channel[i];
+            if (!pChannel || pChannel->fNewPitchMult <= 0) {
+                continue;
+            }
+
+            const S32   targetRate  = (S32)(pChannel->iBaseRate * pChannel->fNewPitchMult);
+            const float targetPitch = (pChannel->iBaseRate > 0) ? (targetRate / (float)pChannel->iBaseRate) : 1.0f;
+            if (s_alChannelPitchValid[i] && s_alChannelPitch[i] == targetPitch) {
+                pChannel->fNewPitchMult = 0;
+                continue;
+            }
+
+            if (!pChannel->is_playing()) {
+                continue;
+            }
+
+            pChannel->set_sample_playback_rate(targetRate);
+            pChannel->fNewPitchMult = 0;
+        }
+    }
+
+    if (s_show_num_active_sounds && s_show_num_active_sounds->integer == 1) {
         int num = 0;
 
-        for (i = 0; i < MAX_SOUNDSYSTEM_POSITION_CHANNELS; i++) {
-            pChannel = openal.channel[i];
-            if (pChannel && pChannel->is_playing()) {
-                ++num;
+        for (int word = 0; word < 2; ++word) {
+            uint64_t mask = (word == 0) ? s_alPlayingMask[0] : (s_alPlayingMask[1] & 0xFFFFFFFFULL);
+            while (mask) {
+                const int bit = S_OPENAL_Ctz64(mask);
+                mask &= mask - 1;
+                i        = (word << 6) + bit;
+                pChannel = openal.channel[i];
+                if (pChannel && pChannel->is_playing()) {
+                    ++num;
+                }
             }
         }
         Com_DPrintf("OpenAL: Number of active sounds = %d\n", num);
@@ -2675,14 +3157,16 @@ void S_OPENAL_Update()
 
     Music_Update();
 
-    for (i = 0; i < MAX_LOOP_SOUNDS; i++) {
-        if (!openal.loop_sounds[i].bInUse) {
-            S_OPENAL_StopLoopingSound(&openal.loop_sounds[i]);
+    {
+        uint64_t streamMask = s_alStreamingMask;
+        while (streamMask) {
+            const int bit = S_OPENAL_Ctz64(streamMask);
+            streamMask &= streamMask - 1;
+            const int chanIdx = MAX_SOUNDSYSTEM_CHANNELS_3D + MAX_SOUNDSYSTEM_CHANNELS_2D + bit;
+            if (openal.channel[chanIdx]) {
+                openal.channel[chanIdx]->update();
+            }
         }
-    }
-
-    for (i = 0; i < MAX_SOUNDSYSTEM_CHANNELS; i++) {
-        openal.channel[i]->update();
     }
 }
 
@@ -2712,6 +3196,10 @@ S_OPENAL_GetMusicLoopCount
 */
 int S_OPENAL_GetMusicLoopCount()
 {
+    if (!al_initialized) {
+        return 0;
+    }
+
     return openal.tm_loopcount;
 }
 
@@ -2722,6 +3210,10 @@ S_OPENAL_GetMusicOffset
 */
 unsigned int S_OPENAL_GetMusicOffset()
 {
+    if (!al_initialized) {
+        return 0;
+    }
+
     return openal.chan_trig_music.sample_offset();
 }
 
@@ -2732,6 +3224,11 @@ S_IsSoundPlaying
 */
 qboolean S_IsSoundPlaying(int channel_number, const char *sfxName)
 {
+    if (!s_bSoundStarted || !al_initialized || !sfxName || channel_number < 0
+        || channel_number >= MAX_SOUNDSYSTEM_CHANNELS) {
+        return false;
+    }
+
     openal_channel *pChannel = openal.channel[channel_number];
     if (!pChannel) {
         return false;
@@ -2819,7 +3316,7 @@ S_StartSoundFromBase(channelbasesavegame_t *pBase, openal_channel *pChannel, sfx
     if (sfx_infos[pSfx->sfx_info_index].loop_start != -1) {
         pChannel->set_sample_loop_count(0);
         pChannel->iFlags |= CHANNEL_FLAG_LOOPING;
-        if (s_show_sounds->integer > 0) {
+        if (s_show_sounds && s_show_sounds->integer > 0) {
             Com_DPrintf(
                 "OpenAL: loopblock - %d to %d\n",
                 sfx_infos[pSfx->sfx_info_index].loop_start,
@@ -2899,6 +3396,15 @@ void S_SaveData(soundsystemsavegame_t *pSave)
     int  i;
     bool bSoundWasUnpaused;
 
+    if (!pSave) {
+        return;
+    }
+
+    if (!s_bSoundStarted || !al_initialized) {
+        memset(pSave, 0, sizeof(*pSave));
+        return;
+    }
+
     bSoundWasUnpaused = !s_bSoundPaused;
     if (!s_bSoundPaused) {
         S_PauseSound();
@@ -2911,6 +3417,9 @@ void S_SaveData(soundsystemsavegame_t *pSave)
     if (bSoundWasUnpaused) {
         S_UnpauseSound();
     }
+
+    s_bUpdateDirty       = true;
+    s_bRespatializeDirty = true;
 }
 
 /*
@@ -2922,6 +3431,10 @@ void S_ReLoad(soundsystemsavegame_t *pSave)
 {
     int  i;
     bool bSoundWasUnpaused;
+
+    if (!pSave || !s_bSoundStarted || !al_initialized) {
+        return;
+    }
 
     bSoundWasUnpaused = !s_bSoundPaused;
     if (!s_bSoundPaused) {
@@ -2935,6 +3448,9 @@ void S_ReLoad(soundsystemsavegame_t *pSave)
     if (bSoundWasUnpaused) {
         S_UnpauseSound();
     }
+
+    s_bUpdateDirty       = true;
+    s_bRespatializeDirty = true;
 }
 
 /*
@@ -2966,6 +3482,10 @@ void S_LoadData(soundsystemsavegame_t *pSave)
 {
     int i;
 
+    if (!pSave) {
+        return;
+    }
+
     for (i = 0; i < MAX_SOUNDSYSTEM_POSITION_CHANNELS; i++) {
         S_InitBase(&pSave->Channels[i]);
     }
@@ -2978,6 +3498,10 @@ openal_channel::set_velocity
 */
 void openal_channel::set_velocity(float v0, float v1, float v2)
 {
+    if (!al_context_id || !source) {
+        return;
+    }
+
     qalSource3f(source, AL_VELOCITY, v0, v1, v2);
     alDieIfError();
 }
@@ -2989,6 +3513,10 @@ openal_channel::set_position
 */
 void openal_channel::set_position(float v0, float v1, float v2)
 {
+    if (!al_context_id || !source) {
+        return;
+    }
+
     qalSource3f(source, AL_POSITION, v0, v1, v2);
     alDieIfError();
 }
@@ -3000,6 +3528,10 @@ openal_channel::set_gain
 */
 void openal_channel::set_gain(float gain)
 {
+    if (!al_context_id || !source) {
+        return;
+    }
+
     qalSourcef(source, AL_GAIN, gain);
     alDieIfError();
 }
@@ -3011,6 +3543,10 @@ openal_channel::set_no_3d
 */
 void openal_channel::set_no_3d()
 {
+    if (!al_context_id || !source) {
+        return;
+    }
+
     qalSource3f(source, AL_POSITION, 0, 0, 0);
     alDieIfError();
     qalSource3f(source, AL_VELOCITY, 0, 0, 0);
@@ -3032,6 +3568,10 @@ openal_channel::set_3d
 */
 void openal_channel::set_3d()
 {
+    if (!al_context_id || !source) {
+        return;
+    }
+
     qalSourcei(source, AL_SOURCE_RELATIVE, false);
     alDieIfError();
     qalSourcei(source, AL_LOOPING, false);
@@ -3062,8 +3602,13 @@ openal_channel::play
 */
 void openal_channel::play()
 {
+    if (!al_context_id || !source) {
+        return;
+    }
+
     qalSourcePlay(source);
     alDieIfError();
+    S_OPENAL_SetChannelState(this, AL_CHAN_PLAYING);
 }
 
 /*
@@ -3073,6 +3618,10 @@ openal_channel::set_no_virtualization
 */
 void openal_channel::set_no_virtualization()
 {
+    if (!al_context_id || !source) {
+        return;
+    }
+
 #if AL_SOFT_direct_channels_remix
     qalSourcei(source, AL_DIRECT_CHANNELS_SOFT, AL_REMIX_UNMATCHED_SOFT);
     alDieIfError();
@@ -3089,6 +3638,10 @@ openal_channel::set_virtualization
 */
 void openal_channel::set_virtualization()
 {
+    if (!al_context_id || !source) {
+        return;
+    }
+
 #if AL_SOFT_direct_channels_remix || AL_SOFT_direct_channels
     qalSourcei(source, AL_DIRECT_CHANNELS_SOFT, AL_FALSE);
     alDieIfError();
@@ -3102,8 +3655,24 @@ openal_channel::pause
 */
 void openal_channel::pause()
 {
+    if (!al_context_id || !source) {
+        return;
+    }
+
+    const int idx = S_OPENAL_ChannelIndex(this);
+    if (idx >= 0) {
+        if (s_alChannelState[idx] != AL_CHAN_PLAYING) {
+            return;
+        }
+        // Only transition to AL_CHAN_PAUSED if OpenAL still reports AL_PLAYING (matches alSourcePause spec).
+        if (sample_status() != AL_PLAYING) {
+            return;
+        }
+    }
+
     qalSourcePause(source);
     alDieIfError();
+    S_OPENAL_SetChannelStateIdx(idx, AL_CHAN_PAUSED);
 }
 
 /*
@@ -3113,8 +3682,18 @@ openal_channel::stop
 */
 void openal_channel::stop()
 {
+    if (!al_context_id || !source) {
+        return;
+    }
+
+    const int idx = S_OPENAL_ChannelIndex(this);
+    if (idx >= 0 && (s_alChannelState[idx] == AL_CHAN_INITIAL || s_alChannelState[idx] == AL_CHAN_STOPPED)) {
+        return;
+    }
+
     qalSourceStop(source);
     alDieIfError();
+    S_OPENAL_SetChannelStateIdx(idx, AL_CHAN_STOPPED);
 }
 
 /*
@@ -3173,7 +3752,7 @@ bool openal_channel::set_sfx(sfx_t *pSfx)
 {
     ALint freq = 0;
 
-    if (!pSfx || !S_EnsureSoundLoaded(pSfx) || !pSfx->length) {
+    if (!al_context_id || !source || !pSfx || !S_EnsureSoundLoaded(pSfx) || !pSfx->length) {
         return false;
     }
 
@@ -3210,6 +3789,7 @@ bool openal_channel::set_sfx(sfx_t *pSfx)
                 return false;
             }
 
+            qalGetError();
             qalGenBuffers(1, &pSfx->buffer);
             alDieIfError();
 
@@ -3240,13 +3820,22 @@ bool openal_channel::set_sfx(sfx_t *pSfx)
 
     qalSourceStop(source);
     alDieIfError();
+    S_OPENAL_SetChannelState(this, AL_CHAN_STOPPED);
 
+    qalGetError();
     qalSourcei(source, AL_BUFFER, pSfx->buffer);
     if (qalGetError() != AL_NO_ERROR) return false;
     boundBuffer = pSfx->buffer;
 
-    qalSourcef(source, AL_PITCH, 1.0);
-    alDieIfError();
+    const int idx = S_OPENAL_ChannelIndex(this);
+    if (idx < 0 || !s_alChannelPitchValid[idx] || s_alChannelPitch[idx] != 1.0f) {
+        qalSourcef(source, AL_PITCH, 1.0);
+        alDieIfError();
+        if (idx >= 0) {
+            s_alChannelPitch[idx]      = 1.0f;
+            s_alChannelPitchValid[idx] = true;
+        }
+    }
 
     // Get the base frequency
     qalGetBufferi(pSfx->buffer, AL_FREQUENCY, &freq);
@@ -3304,6 +3893,10 @@ openal_channel::set_sample_pan
 */
 void openal_channel::set_sample_pan(S32 pan)
 {
+    if (!al_context_id || !source) {
+        return;
+    }
+
     const float   panning           = (pan - 64) / 127.f;
     const ALfloat sourcePosition[3] = {panning, 0, sqrtf(1.f - Square(panning))};
 
@@ -3319,9 +3912,23 @@ openal_channel::set_sample_playback_rate
 */
 void openal_channel::set_sample_playback_rate(S32 rate)
 {
+    if (!al_context_id || !source || iBaseRate <= 0) {
+        return;
+    }
+
+    const float pitch = rate / (float)iBaseRate;
+    const int   idx   = S_OPENAL_ChannelIndex(this);
+    if (idx >= 0) {
+        if (s_alChannelPitchValid[idx] && s_alChannelPitch[idx] == pitch) {
+            return;
+        }
+        s_alChannelPitch[idx]      = pitch;
+        s_alChannelPitchValid[idx] = true;
+    }
+
     // Fixed in OPM
     //  Set the pitch in OpenAL
-    qalSourcef(source, AL_PITCH, rate / (float)iBaseRate);
+    qalSourcef(source, AL_PITCH, pitch);
     alDieIfError();
 }
 
@@ -3332,13 +3939,24 @@ openal_channel::sample_playback_rate
 */
 S32 openal_channel::sample_playback_rate()
 {
-    float pitch = 1;
-    ALint freq  = 0;
+    if (!al_context_id || !source) {
+        return 0;
+    }
 
-    // Fixed in OPM
-    //  The sample rate varies according to the pitch
-    qalGetSourcef(source, AL_PITCH, &pitch);
-    alDieIfError();
+    float pitch = 1;
+    const int idx = S_OPENAL_ChannelIndex(this);
+    if (idx >= 0 && s_alChannelPitchValid[idx]) {
+        pitch = s_alChannelPitch[idx];
+    } else {
+        // Fixed in OPM
+        //  The sample rate varies according to the pitch
+        qalGetSourcef(source, AL_PITCH, &pitch);
+        alDieIfError();
+        if (idx >= 0) {
+            s_alChannelPitch[idx]      = pitch;
+            s_alChannelPitchValid[idx] = true;
+        }
+    }
 
     return buffer_frequency() * pitch;
 }
@@ -3352,10 +3970,14 @@ U32 openal_channel::buffer_frequency() const
 {
     ALint freq = 0;
 
+    if (!al_context_id) {
+        return 22050;
+    }
+
     if (boundBuffer) {
         qalGetBufferi(boundBuffer, AL_FREQUENCY, &freq);
         alDieIfError();
-    } else if (pSfx) {
+    } else if (pSfx && pSfx->buffer) {
         qalGetBufferi(pSfx->buffer, AL_FREQUENCY, &freq);
         alDieIfError();
     } else {
@@ -3372,6 +3994,10 @@ openal_channel::sample_volume
 */
 S32 openal_channel::sample_volume()
 {
+    if (!al_context_id || !source) {
+        return 0;
+    }
+
     ALfloat gain = 0;
 
     qalGetSourcef(source, AL_GAIN, &gain);
@@ -3387,6 +4013,10 @@ openal_channel::sample_offset
 */
 U32 openal_channel::sample_offset()
 {
+    if (!al_context_id || !source) {
+        return 0;
+    }
+
     ALint offset = 0;
 
     qalGetSourcei(source, AL_SAMPLE_OFFSET, &offset);
@@ -3415,6 +4045,10 @@ openal_channel::sample_loop_count
 */
 U32 openal_channel::sample_loop_count()
 {
+    if (!al_context_id || !source) {
+        return 0;
+    }
+
     ALuint queued;
     ALuint processed;
     S32    left;
@@ -3438,6 +4072,10 @@ openal_channel::set_sample_offset
 */
 void openal_channel::set_sample_offset(U32 offset)
 {
+    if (!al_context_id || !source) {
+        return;
+    }
+
     qalSourcei(source, AL_SAMPLE_OFFSET, offset);
     alDieIfError();
 }
@@ -3459,6 +4097,10 @@ openal_channel::set_sample_loop_count
 */
 void openal_channel::set_sample_loop_count(S32 count)
 {
+    if (!al_context_id || !source) {
+        return;
+    }
+
     qalSourcei(source, AL_LOOPING, count == 0 ? AL_TRUE : AL_FALSE);
     alDieIfError();
 }
@@ -3471,7 +4113,7 @@ openal_channel::set_sample_loop_block
 void openal_channel::set_sample_loop_block(S32 start, S32 end)
 {
 #ifdef AL_SOFT_loop_points
-    if (start >= 0 && qalIsExtensionPresent("AL_SOFT_loop_points")) {
+    if (al_context_id && start >= 0 && qalIsExtensionPresent("AL_SOFT_loop_points")) {
         ALint points[] = {start, end < 0 ? pSfx->info.samples : end};
         auto setPoints = (LPALBUFFERIV)qalGetProcAddress("alBufferiv");
         if (setPoints && points[0] < points[1] && points[1] <= pSfx->info.samples)
@@ -3487,10 +4129,40 @@ openal_channel::sample_status
 */
 U32 openal_channel::sample_status()
 {
-    ALint retval;
+    if (!al_context_id || !source) {
+        return AL_STOPPED;
+    }
+
+    const int idx = S_OPENAL_ChannelIndex(this);
+    if (idx >= 0) {
+        switch (s_alChannelState[idx]) {
+        case AL_CHAN_INITIAL:
+            return AL_INITIAL;
+        case AL_CHAN_STOPPED:
+            return AL_STOPPED;
+        case AL_CHAN_PAUSED:
+            return AL_PAUSED;
+        case AL_CHAN_PLAYING:
+            break;
+        }
+    }
+
+    ALint retval = AL_STOPPED;
 
     qalGetSourcei(source, AL_SOURCE_STATE, &retval);
     alDieIfError();
+
+    if (idx >= 0) {
+        if (retval == AL_PLAYING) {
+            S_OPENAL_SetChannelStateIdx(idx, AL_CHAN_PLAYING);
+        } else if (retval == AL_PAUSED) {
+            S_OPENAL_SetChannelStateIdx(idx, AL_CHAN_PAUSED);
+        } else if (retval == AL_INITIAL) {
+            S_OPENAL_SetChannelStateIdx(idx, AL_CHAN_INITIAL);
+        } else {
+            S_OPENAL_SetChannelStateIdx(idx, AL_CHAN_STOPPED);
+        }
+    }
 
     return retval;
 }
@@ -3513,6 +4185,10 @@ qboolean MUSIC_LoadSoundtrackFile(const char *filename)
     char    path[MAX_RES_NAME];
     int     i;
     byte   *data;
+
+    if (!s_bSoundStarted || !al_initialized || !filename) {
+        return false;
+    }
 
     if (strrchr(filename, '.')) {
         Com_sprintf(path, sizeof(path), "%s", filename);
@@ -3646,6 +4322,8 @@ qboolean MUSIC_LoadSoundtrackFile(const char *filename)
         MUSIC_UpdateMood(mood_normal, mood_normal);
     }
 
+    s_bUpdateDirty = true;
+
     return true;
 }
 
@@ -3678,7 +4356,7 @@ void Music_Update()
 {
     int currentsong;
 
-    if (!s_bSoundStarted) {
+    if (!s_bSoundStarted || !al_initialized) {
         return;
     }
 
@@ -3738,6 +4416,7 @@ void MUSIC_SongEnded()
         MusicMood_NumToName(music_fallback_mood)
     );
     music_current_mood = music_fallback_mood;
+    s_bUpdateDirty     = true;
 }
 
 /*
@@ -3747,7 +4426,7 @@ MUSIC_NewSoundtrack
 */
 void MUSIC_NewSoundtrack(const char *name)
 {
-    if (!s_bSoundStarted) {
+    if (!s_bSoundStarted || !al_initialized || !name) {
         return;
     }
 
@@ -3770,6 +4449,8 @@ void MUSIC_NewSoundtrack(const char *name)
         MUSIC_LoadSoundtrackFile(name);
         music_loaded = qtrue;
     }
+
+    s_bUpdateDirty = true;
 }
 
 /*
@@ -3818,6 +4499,8 @@ void MUSIC_UpdateMood(int current, int fallback)
             music_current_mood = music_fallback_mood;
         }
     }
+
+    s_bUpdateDirty = true;
 }
 
 /*
@@ -3835,6 +4518,7 @@ void MUSIC_UpdateVolume(float volume, float fade_time)
     new_music_volume        = volume;
     music_volume_fade_time  = fade_time;
     music_volume_start_time = cls.realtime;
+    s_bUpdateDirty          = true;
 }
 
 /*
@@ -3849,6 +4533,7 @@ void MUSIC_StopAllSongs()
     }
 
     music_currentsong = -1;
+    s_bUpdateDirty    = true;
 }
 
 /*
@@ -3867,6 +4552,7 @@ void MUSIC_FreeAllSongs()
     //  Clear the list of songs so the songs from previous maps
     //  won't get played
     music_numsongs = 0;
+    s_bUpdateDirty = true;
 }
 
 /*
@@ -3904,6 +4590,10 @@ S_loadsoundtrack
 */
 void S_loadsoundtrack()
 {
+    if (!s_bSoundStarted || !al_initialized) {
+        return;
+    }
+
     if (Cmd_Argc() != 2) {
         Com_Printf("loadsoundtrack <sound track file>\n");
         return;
@@ -3912,6 +4602,7 @@ void S_loadsoundtrack()
     MUSIC_LoadSoundtrackFile(Cmd_Argv(1));
     music_loaded = true;
     Q_strncpyz(current_soundtrack, Cmd_Argv(1), sizeof(current_soundtrack));
+    s_bUpdateDirty = true;
 }
 
 /*
@@ -3931,13 +4622,18 @@ S_PlaySong
 */
 void S_PlaySong()
 {
+    if (!s_bSoundStarted || !al_initialized) {
+        return;
+    }
+
     if (Cmd_Argc() != 2) {
         Com_Printf("playsong <song alias>\n");
         return;
     }
 
     MUSIC_PlaySong(Cmd_Argv(1));
-    music_active = true;
+    music_active   = true;
+    s_bUpdateDirty = true;
 }
 
 /*
@@ -3949,6 +4645,10 @@ int MUSIC_CurrentSongChannel()
 {
     int channel_number = -1;
     int ch_idx         = 0;
+
+    if (!s_bSoundStarted || !al_initialized) {
+        return -1;
+    }
 
     for (ch_idx = 0; ch_idx < MAX_SOUNDSYSTEM_SONGS; ch_idx++) {
         if (openal.chan_song[ch_idx].is_playing() && openal.chan_song[ch_idx].song_number == music_currentsong) {
@@ -3966,6 +4666,10 @@ MUSIC_StopChannel
 */
 void MUSIC_StopChannel(int channel_number)
 {
+    if (!s_bSoundStarted || !al_initialized || channel_number < 0 || channel_number >= MAX_SOUNDSYSTEM_SONGS) {
+        return;
+    }
+
     openal_channel *channel = &openal.chan_song[channel_number];
 
     if (channel->is_playing() || channel->is_paused()) {
@@ -3974,6 +4678,7 @@ void MUSIC_StopChannel(int channel_number)
     }
 
     channel->stop();
+    s_bUpdateDirty = true;
 }
 
 /*
@@ -3990,6 +4695,10 @@ qboolean MUSIC_PlaySong(const char *alias)
     int                          fading_song;
     openal_channel_two_d_stream *song_channel;
     int                          rate;
+
+    if (!s_bSoundStarted || !al_initialized || !alias) {
+        return false;
+    }
 
     fading_song = 0;
     songnum     = MUSIC_FindSong(alias);
@@ -4057,6 +4766,7 @@ qboolean MUSIC_PlaySong(const char *alias)
     }
 
     song_channel->play();
+    s_bUpdateDirty = true;
 
     return true;
 }
@@ -4068,7 +4778,11 @@ MUSIC_UpdateMusicVolumes
 */
 void MUSIC_UpdateMusicVolumes()
 {
-    int          i;
+    int i;
+
+    if (!s_bSoundStarted || !al_initialized) {
+        return;
+    }
 
     if (s_ambientVolume->modified || music_volume_changed) {
         s_ambientVolume->modified = false;
@@ -4090,12 +4804,11 @@ void MUSIC_UpdateMusicVolumes()
     }
 
     for (i = 0; i < MAX_SOUNDSYSTEM_SONGS; i++) {
-        if (!openal.chan_song[i].is_playing() && !openal.chan_song[i].is_paused()) {
-            continue;
-        }
-
         auto& channel = openal.chan_song[i];
         if (channel.fading == FADE_NONE) continue;
+        if (!channel.is_playing() && !channel.is_paused()) {
+            continue;
+        }
         float t = channel.fade_time > 0 ?
             std::clamp((cls.realtime - channel.fade_start_time) / (channel.fade_time * 1000.f), 0.f, 1.f) : 1.f;
         float gain = S_GetBaseVolume() * music_volume * music_songs[channel.song_number].volume * s_ambientVolume->value;
@@ -4127,6 +4840,10 @@ void MUSIC_CheckForStoppedSongs()
 {
     int i;
 
+    if (!s_bSoundStarted || !al_initialized) {
+        return;
+    }
+
     for (i = 0; i < MAX_SOUNDSYSTEM_SONGS; i++) {
         if (!openal.chan_song[i].is_playing()) {
             continue;
@@ -4156,7 +4873,7 @@ void S_TriggeredMusic_SetupHandle(const char *pszName, int iLoopCount, int iOffs
     AliasListNode_t *pSoundAlias = NULL;
     void            *stream      = NULL;
 
-    if (!s_bSoundStarted) {
+    if (!s_bSoundStarted || !al_initialized || !pszName) {
         return;
     }
 
@@ -4201,6 +4918,8 @@ void S_TriggeredMusic_SetupHandle(const char *pszName, int iLoopCount, int iOffs
     if (!autostart) {
         openal.chan_trig_music.pause();
     }
+
+    s_bUpdateDirty = true;
 }
 
 /*
@@ -4240,7 +4959,7 @@ S_TriggeredMusic_Stop
 */
 void S_TriggeredMusic_Stop()
 {
-    if (!s_bSoundStarted) {
+    if (!s_bSoundStarted || !al_initialized) {
         return;
     }
 
@@ -4249,6 +4968,7 @@ void S_TriggeredMusic_Stop()
     //  Make sure to clear the triggered music in case snd_restart is called
     openal.tm_filename[0] = 0;
     openal.tm_loopcount   = 0;
+    s_bUpdateDirty        = true;
 }
 
 /*
@@ -4260,7 +4980,7 @@ Added in 2.0
 */
 void S_TriggeredMusic_Volume()
 {
-    if (!s_bSoundStarted) {
+    if (!s_bSoundStarted || !al_initialized) {
         return;
     }
 
@@ -4271,6 +4991,7 @@ void S_TriggeredMusic_Volume()
 
     openal.chan_trig_music.fVolume = atof(Cmd_Argv(1));
     music_volume_changed           = true;
+    s_bUpdateDirty                 = true;
 }
 
 /*
@@ -4280,13 +5001,15 @@ S_TriggeredMusic_Pause
 */
 void S_TriggeredMusic_Pause()
 {
-    if (!s_bSoundStarted) {
+    if (!s_bSoundStarted || !al_initialized) {
         return;
     }
 
     if (openal.chan_trig_music.is_playing()) {
         openal.chan_trig_music.pause();
     }
+
+    s_bUpdateDirty = true;
 }
 
 /*
@@ -4296,7 +5019,7 @@ S_TriggeredMusic_Unpause
 */
 void S_TriggeredMusic_Unpause()
 {
-    if (!s_bSoundStarted) {
+    if (!s_bSoundStarted || !al_initialized) {
         return;
     }
 
@@ -4307,6 +5030,8 @@ void S_TriggeredMusic_Unpause()
     openal.chan_trig_music.set_gain(
         S_GetBaseVolume() * (openal.chan_trig_music.fVolume * s_musicVolume->value) * s_fVolumeGain
     );
+
+    s_bUpdateDirty = true;
 }
 
 /*
@@ -4326,7 +5051,10 @@ S_StopMovieAudio
 */
 void S_StopMovieAudio()
 {
-    if (al_initialized) openal.chan_movie.stop();
+    if (al_initialized) {
+        openal.chan_movie.stop();
+        s_bUpdateDirty = true;
+    }
 }
 
 /*
@@ -4356,6 +5084,7 @@ qboolean S_SetupMovieAudio(const char *pszMovieName)
 
     openal.chan_movie.set_gain(S_GetBaseVolume() * 1.5f);
     openal.chan_movie.play();
+    s_bUpdateDirty = true;
 
     Com_DPrintf("Movie Audio setup: %s\n", filename);
     if (openal.chan_movie.is_playing()) return qtrue;
@@ -4405,6 +5134,7 @@ void S_QueueMoviePCM(int handle, int frames, int channels, const short *samples)
     qalGetSourcei(source, AL_BUFFERS_QUEUED, &queued);
     if (queued >= MAX_STREAM_BUFFERS) return;
     ALuint buffer = 0;
+    qalGetError();
     qalGenBuffers(1, &buffer);
     if (!buffer) return;
     qalBufferData(buffer, S_OPENAL_Format(2, channels), samples, frames * channels * sizeof(short), 22050);
@@ -4487,6 +5217,7 @@ static bool S_OPENAL_LoadMP3_Codec(const char *_path, sfx_t *pSfx)
         Hunk_FreeTempMemory(data);
         return false;
     }
+    qalGetError();
     qalGenBuffers(1, &pSfx->buffer);
     qalBufferData(pSfx->buffer, format, data, info.size, info.rate);
     const bool loaded = qalGetError() == AL_NO_ERROR;
@@ -4628,6 +5359,7 @@ bool openal_channel_two_d_stream::queue_buffer()
     int read = S_CodecReadStream(stream, requested, data);
     if (read <= 0 || read > requested || read % block) return false;
     const ALuint buf = buffers[currentBuf];
+    qalGetError();
 #ifdef AL_SOFT_block_alignment
     if (soft_block_align) qalBufferi(buf, AL_UNPACK_BLOCK_ALIGNMENT_SOFT, frames);
 #endif
@@ -4644,15 +5376,19 @@ bool openal_channel_two_d_stream::queue_buffer()
 
 void openal_channel_two_d_stream::update()
 {
-    if (!streaming) return;
+    if (!streaming || !al_context_id || !source) return;
     ALint state = sample_status();
     if (state == AL_PAUSED || state == AL_INITIAL) return;
     ALint processed = 0, queued = 0;
     qalGetSourcei(source, AL_BUFFERS_PROCESSED, &processed);
-    while (processed-- > 0) {
-        ALuint buf;
-        qalSourceUnqueueBuffers(source, 1, &buf);
-        if (qalGetError() != AL_NO_ERROR) { clear_stream(); return; }
+    const bool hadProcessed = (processed > 0);
+    if (hadProcessed) {
+        qalGetError();
+        while (processed-- > 0) {
+            ALuint buf;
+            qalSourceUnqueueBuffers(source, 1, &buf);
+            if (qalGetError() != AL_NO_ERROR) { clear_stream(); return; }
+        }
     }
     qalGetSourcei(source, AL_BUFFERS_QUEUED, &queued);
     while (queued < MAX_STREAM_BUFFERS && streamHandle) {
@@ -4664,12 +5400,12 @@ void openal_channel_two_d_stream::update()
         ++queued;
     }
     if (!queued) clear_stream();
-    else if (!is_playing()) play();
+    else if (state != AL_PLAYING || (hadProcessed && !is_playing())) play();
 }
 
 U32 openal_channel_two_d_stream::sample_offset()
 {
-    if (!streaming) return 0;
+    if (!streaming || !al_context_id || !source) return 0;
     ALint queued = 0, frame = 0;
     qalGetSourcei(source, AL_BUFFERS_QUEUED, &queued);
     qalGetSourcei(source, AL_SAMPLE_OFFSET, &frame);
@@ -4688,11 +5424,12 @@ U32 openal_channel_two_d_stream::buffer_frequency() const
 
 void openal_channel_two_d_stream::set_sample_offset(U32 frame)
 {
-    if (!streaming || !loopEnd) return;
+    if (!streaming || !loopEnd || !al_context_id || !source) return;
     bool playing = is_playing(), pausedState = is_paused();
     qalSourceStop(source);
     qalSourcei(source, AL_BUFFER, 0);
     qalSourceRewind(source);
+    S_OPENAL_SetChannelState(this, AL_CHAN_INITIAL);
     if (!seek_stream(frame % loopEnd) || !queue_buffer()) {
         clear_stream();
         return;
@@ -4703,6 +5440,7 @@ void openal_channel_two_d_stream::set_sample_offset(U32 frame)
 
 bool openal_channel_two_d_stream::queue_stream(const char *path)
 {
+    if (!al_context_id || !source) return false;
     clear_stream();
     Q_strncpyz(fileName, path, sizeof(fileName));
     auto *stream = S_CodecOpenStream(fileName);
@@ -4719,26 +5457,40 @@ bool openal_channel_two_d_stream::queue_stream(const char *path)
     loopStart = nextFrame = sampleLooped = currentBuf = 0;
     loopEnd = info.samples;
     sampleLoopCount = 1;
+    const int idx = S_OPENAL_ChannelIndex(this);
+    if (idx < 0 || s_alChannelState[idx] != AL_CHAN_INITIAL) {
+        qalSourceStop(source);
+        qalSourcei(source, AL_BUFFER, 0);
+        qalSourceRewind(source);
+        S_OPENAL_SetChannelStateIdx(idx, AL_CHAN_INITIAL);
+    }
+    qalGetError();
     qalGenBuffers(MAX_STREAM_BUFFERS, buffers);
     if (qalGetError() != AL_NO_ERROR || !queue_buffer()) {
         clear_stream();
         return false;
     }
     streaming = true;
+    S_OPENAL_SetChannelStreaming(this, true);
+    s_bUpdateDirty = true;
     return true;
 }
 
 void openal_channel_two_d_stream::clear_stream()
 {
     if (buffers[0]) {
-        qalSourceStop(source);
-        qalSourcei(source, AL_BUFFER, 0);
-        qalSourceRewind(source);
-        qalDeleteBuffers(MAX_STREAM_BUFFERS, buffers);
+        if (al_context_id && source) {
+            qalSourceStop(source);
+            qalSourcei(source, AL_BUFFER, 0);
+            qalSourceRewind(source);
+            qalDeleteBuffers(MAX_STREAM_BUFFERS, buffers);
+        }
         memset(buffers, 0, sizeof(buffers));
+        S_OPENAL_SetChannelState(this, AL_CHAN_INITIAL);
     }
     if (streamHandle) S_CodecCloseStream(static_cast<snd_stream_t *>(streamHandle));
     streamHandle = nullptr;
     fileName[0] = 0;
     streaming = false;
+    S_OPENAL_SetChannelStreaming(this, false);
 }

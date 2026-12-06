@@ -1,6 +1,6 @@
 use crate::{
     abi::*,
-    assets::{field, read, tokens},
+    assets::{field, tokens, with_file},
 };
 use std::str::FromStr;
 
@@ -24,7 +24,7 @@ pub struct Font {
 }
 fn load(ri: &RefImport, name: &str) -> Option<Parser> {
     Some(Parser(
-        tokens(&read(ri, &format!("fonts/{name}.RitualFont"))?).into_iter(),
+        with_file(ri, &format!("fonts/{name}.RitualFont"), tokens)?.into_iter(),
     ))
 }
 fn page(
@@ -157,18 +157,22 @@ impl Font {
             table,
         })
     }
+    #[inline]
     pub fn height(&self) -> f32 {
         self.pages[0].height
     }
+    #[inline]
     pub fn layout(&self, text: &[u8], mut glyph: impl FnMut([f32; 4], [f32; 4], i32)) -> f32 {
         let (mut x, mut y, mut widest) = (0f32, 0f32, 0f32);
+        let line_height = self.pages[0].height;
+        let single_page = self.header.numPages == 0;
         let mut chars = text.iter().copied();
         while let Some(c) = chars.next() {
             match c {
                 b'\n' => {
                     widest = widest.max(x);
                     x = 0.;
-                    y += self.height();
+                    y += line_height;
                     continue;
                 }
                 b'\r' => {
@@ -178,7 +182,7 @@ impl Font {
                 _ => {}
             }
             let ch = if c == b'\t' { b' ' } else { c };
-            let (pg, idx) = if self.header.numPages == 0 {
+            let (pg, idx) = if single_page {
                 let pg = &self.pages[0];
                 let i = pg.indirection[ch as usize];
                 (

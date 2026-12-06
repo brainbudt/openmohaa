@@ -135,6 +135,7 @@ void Sys_InitHeadless(int argc, char **argv)
 		const char *alDrivers = getenv("ALSOFT_DRIVERS");
 		Sys_SetEnv("MOHAA_HEADLESS", "1");
 		Sys_SetEnv("SDL_MAC_BACKGROUND_APP", "1");
+		Sys_SetEnv("SDL_WINDOW_NO_ACTIVATION_WHEN_SHOWN", "1");
 		Sys_SetEnv("SDL_AUDIODRIVER", "dummy");
 		if (!alDrivers || !alDrivers[0]) {
 			Sys_SetEnv("ALSOFT_DRIVERS", "null");

@@ -265,7 +265,8 @@ int UIFont::DBCSGetWordBlockCount(const char *text, int maxlen)
 
 UIFont::UIFont()
 {
-    m_font = uii.Rend_LoadFont("verdana-14");
+    m_listbase = 0;
+    m_font     = uii.Rend_LoadFont("verdana-14");
     if (!m_font) {
         uii.Sys_Error(ERR_DROP, "Couldn't load font Verdana\n");
     }
@@ -279,6 +280,9 @@ UIFont::UIFont()
 
 UIFont::UIFont(const char *fn)
 {
+    m_listbase = 0;
+    m_font     = NULL;
+    refHandle  = -1;
     setFont(fn);
 }
 
@@ -294,13 +298,24 @@ void UIFont::setAlpha(float alpha)
 
 void UIFont::setFont(const char *fontname)
 {
+    if (!fontname) {
+        return;
+    }
+
+    const int curRefSeq = uii.GetRefSequence();
+    if (m_font && refHandle == curRefSeq && uii.IsRendererLoaded() && !Q_stricmp(name.c_str(), fontname)) {
+        return;
+    }
+
     m_font = uii.Rend_LoadFont(fontname);
     if (!m_font) {
         uii.Sys_Error(ERR_DROP, "Couldn't load font %s\n", fontname);
     }
 
-    refHandle = uii.GetRefSequence();
-    name      = fontname;
+    refHandle = curRefSeq;
+    if (fontname != name.c_str()) {
+        name = fontname;
+    }
 }
 
 void UIFont::Print(float x, float y, const char *text, size_t maxlen, const float *virtualScreen)

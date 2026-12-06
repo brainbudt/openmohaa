@@ -71,7 +71,8 @@ void ClientGameCommandManager::InitializeRainCvars()
     cg.rain.slant      = 50;
 
     for (i = 0; i < MAX_RAIN_SHADERS; i++) {
-        cg.rain.shader[i][0] = 0;
+        cg.rain.shader[i][0]     = 0;
+        cg.rain.shaderHandles[i] = 0;
     }
 
     cg.rain.numshaders = 0;
@@ -79,17 +80,20 @@ void ClientGameCommandManager::InitializeRainCvars()
 
 void CG_Rain(centity_t *cent)
 {
-    int         iLife;
-    vec3_t      mins, maxs;
-    vec3_t      vOmins, vOmaxs, vOe;
-    float       fcolor[4];
-    vec3_t      vStart, vEnd;
-    int         iNumSpawn;
-    int         i;
-    int         iRandom;
-    float       fDensity;
-    vec3_t      vLength;
-    const char *shadername;
+    int       iLife;
+    vec3_t    mins, maxs;
+    vec3_t    vOmins, vOmaxs, vOe;
+    float     fcolor[4];
+    vec3_t    vStart, vEnd;
+    int       iNumSpawn;
+    int       i;
+    int       iRandom;
+    float     fDensity;
+    float     fDesired;
+    int       clampedFrameTime;
+    int       shaderIdx;
+    qhandle_t rainShader;
+    vec3_t    vLength;
 
     fcolor[0] = 1.0;
     fcolor[1] = 1.0;
@@ -97,6 +101,10 @@ void CG_Rain(centity_t *cent)
     fcolor[3] = 1.0;
 
     if (!cg_rain->integer || paused->integer) {
+        return;
+    }
+
+    if (cg.frametime <= 0) {
         return;
     }
 
@@ -156,21 +164,40 @@ void CG_Rain(centity_t *cent)
     }
 
     VectorSubtract(vOmaxs, vOmins, vOe);
-    fDensity  = cg.rain.density / 200.0;
-    iNumSpawn = (int)(sqrt(vOe[0] * vOe[1]) * fDensity);
+    fDensity = cg.rain.density / 200.0f;
+
+    // Scale spawn rate to match original 60 Hz cadence so high-FPS frames don't flood MAX_BEAMS
+    clampedFrameTime = (cg.frametime > 100) ? 100 : cg.frametime;
+    fDesired         = sqrt(vOe[0] * vOe[1]) * fDensity * ((float)clampedFrameTime * 0.06f);
+    cent->rainSpawnAccum += fDesired;
+    iNumSpawn = (int)cent->rainSpawnAccum;
+    if (iNumSpawn <= 0) {
+        return;
+    }
+    cent->rainSpawnAccum -= (float)iNumSpawn;
+    if (cent->rainSpawnAccum > 1.0f) {
+        cent->rainSpawnAccum = 0.0f;
+    }
     if (iNumSpawn > MAX_BEAMS) {
         iNumSpawn = MAX_BEAMS;
     }
 
     iRandom = rand();
 
-    if (cg.rain.numshaders) {
-        shadername = cg.rain.shader[iRandom % cg.rain.numshaders];
-    } else {
-        shadername = cg.rain.shader[0];
+    shaderIdx = 0;
+    if (cg.rain.numshaders > 0) {
+        int maxShaders = (cg.rain.numshaders < MAX_RAIN_SHADERS) ? cg.rain.numshaders : MAX_RAIN_SHADERS;
+        shaderIdx      = iRandom % maxShaders;
     }
 
+    if (!cg.rain.shaderHandles[shaderIdx] && cg.rain.shader[shaderIdx][0]) {
+        cg.rain.shaderHandles[shaderIdx] = cgi.R_RegisterShader(cg.rain.shader[shaderIdx]);
+    }
+    rainShader = cg.rain.shaderHandles[shaderIdx];
+
     for (i = 0; i < iNumSpawn; ++i) {
+        float rainSpeed;
+
         vStart[0] = (float)(iRandom % (int)(vOe[0] + 1.0)) + vOmins[0];
         iRandom   = ((214013 * iRandom + 2531011) >> 16) & 0x7FFF;
         vStart[1] = (float)(iRandom % (int)(vOe[1] + 1.0)) + vOmins[1];
@@ -188,21 +215,31 @@ void CG_Rain(centity_t *cent)
 
         iRandom = ((214013 * iRandom + 2531011) >> 16) & 0x7FFF;
 
-        vEnd[0] = (float)(iRandom % cg.rain.slant) + vStart[0] + vss_wind_x->value;
-        iRandom = ((214013 * iRandom + 2531011) >> 16) & 0x7FFF;
-        vEnd[1] = (float)(iRandom % cg.rain.slant) + vStart[1] + vss_wind_y->value;
+        if (cg.rain.slant > 0) {
+            vEnd[0] = (float)(iRandom % cg.rain.slant) + vStart[0] + vss_wind_x->value;
+            iRandom = ((214013 * iRandom + 2531011) >> 16) & 0x7FFF;
+            vEnd[1] = (float)(iRandom % cg.rain.slant) + vStart[1] + vss_wind_y->value;
+        } else {
+            vEnd[0] = vStart[0] + vss_wind_x->value;
+            vEnd[1] = vStart[1] + vss_wind_y->value;
+        }
         vEnd[2] = vOmins[2];
 
         // Fixed in 2.0
         //  Use individual particle's origin to determine the life rather than the bounding box
-        iLife = (int)((vStart[2] - vOmins[2]) / ((float)(iRandom % cg.rain.speed_vary) + cg.rain.speed) * 1000.0);
-        if (iLife > 10000) {
-            // Fixed in 2.0
-            //  Rain particles must not last longer than 10 seconds
+        rainSpeed = ((cg.rain.speed_vary > 0) ? (float)(iRandom % cg.rain.speed_vary) : 0.0f) + cg.rain.speed;
+        if (rainSpeed <= 0.0f) {
             iLife = 10000;
+        } else {
+            iLife = (int)((vStart[2] - vOmins[2]) / rainSpeed * 1000.0f);
+            if (iLife > 10000) {
+                // Fixed in 2.0
+                //  Rain particles must not last longer than 10 seconds
+                iLife = 10000;
+            }
         }
 
-        CG_CreateBeam(
+        CG_CreateBeamWithShader(
             vStart,
             vec_zero,
             0,
@@ -219,7 +256,7 @@ void CG_Rain(centity_t *cent)
             0,
             1,
             0,
-            shadername,
+            rainShader,
             fcolor,
             0,
             0.0,

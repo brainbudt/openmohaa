@@ -1100,8 +1100,9 @@ void UIFakkLabel::DrawStatCompass(float frac)
 
     vViewAngles[1] -= cl.snap.ps.stats[STAT_COMPASSNORTH] / 182.0f;
 
-    iTimeCount = uid.time - iLastCompassTime;
-    if (iTimeCount <= 1000) {
+    iTimeCount               = uid.time - iLastCompassTime;
+    const bool bResetCompass = (iTimeCount > 1000 || iTimeCount < 0);
+    if (!bResetCompass) {
         fYawDelta = AngleSubtract(vViewAngles[1], fLastYaw);
         if (fYawDelta > 0.1) {
             if ((fYawDelta > 0.0 && fLastYawDelta < fYawDelta) || (fYawDelta < 0.0 && fLastYawDelta > fYawDelta)) {
@@ -1168,7 +1169,10 @@ void UIFakkLabel::DrawStatCompass(float frac)
     fLastYaw         = vViewAngles[1];
     iLastCompassTime = uid.time;
 
-    if (iLastTimeDelta) {
+    if (bResetCompass) {
+        fNeedleOffset = 0.0;
+        fNeedleSpeed  = 0.0;
+    } else {
         if (fabs(fLastYawDelta) > 0.1) {
             fNeedleOffset -= fLastYawDelta;
         }
@@ -1213,9 +1217,6 @@ void UIFakkLabel::DrawStatCompass(float frac)
                 fNeedleSpeed  = 0.0;
             }
         }
-    } else {
-        fNeedleOffset = 0.0;
-        fNeedleSpeed  = 0.0;
     }
 
     fSinVal = sin(anglemod(fNeedleOffset + fLastYaw) / (180 / M_PI));
@@ -1562,7 +1563,8 @@ void UIFakkLabel::Draw(void)
         }
 
         if (m_cvarname.length()) {
-            frac = Cvar_VariableValue(m_cvarname) / (m_statbar_max - m_statbar_min);
+            cvar_t *cvar = GetLinkedCvar();
+            frac         = (cvar ? cvar->value : 0.0f) / (m_statbar_max - m_statbar_min);
         }
 
         if (frac > 1.0) {
@@ -1583,7 +1585,8 @@ void UIFakkLabel::Draw(void)
             return;
         }
 
-        handle = re.RegisterModel(Cvar_VariableString(m_cvarname));
+        cvar_t *cvar = GetLinkedCvar();
+        handle       = re.RegisterModel((cvar && cvar->string) ? cvar->string : "");
         if (!handle) {
             return;
         }
@@ -1596,7 +1599,11 @@ void UIFakkLabel::Draw(void)
 
         // Added in 2.11
         //  Tunak easter egg
-        if (Cvar_Get("tunak", "0", 0)->integer) {
+        static cvar_t *tunakCvar = NULL;
+        if (!tunakCvar) {
+            tunakCvar = Cvar_Get("tunak", "0", 0);
+        }
+        if (tunakCvar->integer) {
             // Added in 2.15
             //  These animations start with 'zz' prefix
             if (strstr(m_anim, "american")) {

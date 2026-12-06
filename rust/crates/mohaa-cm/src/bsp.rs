@@ -1,5 +1,6 @@
 use crate::{
-    Brush, BrushBounds, BrushSide, CollisionMap, Leaf, Model, Node, Plane, Shader, Vec3, Visibility,
+    Brush, BrushBounds, BrushMeta, BrushSide, CollisionMap, Leaf, LeafBrushTable, Model, Node,
+    Plane, Shader, Vec3, Visibility,
 };
 use std::{
     fmt,
@@ -137,17 +138,29 @@ impl CollisionMap {
             if equation != 0 && equation as usize >= equations.len() {
                 return Err(BspError::Record("side equation", index));
             }
-            brush_sides.push(BrushSide {
-                plane,
-                shader,
-                surface_flags: material.surface_flags,
-                equation,
-                fence_transparent: material.fence_mask.starts_with(b"ignore\0"),
-            });
+            let (Ok(plane_u32), Ok(shader_u32), Ok(eq_u32)) = (
+                u32::try_from(plane),
+                u32::try_from(shader),
+                u32::try_from(equation),
+            ) else {
+                return Err(BspError::Record("brush sides", index));
+            };
+            if eq_u32 >= (1 << 31) {
+                return Err(BspError::Record("side equation", index));
+            }
+            brush_sides.push(BrushSide::new(
+                plane_u32,
+                shader_u32,
+                material.surface_flags,
+                eq_u32,
+                material.fence_mask.starts_with(b"ignore\0"),
+            ));
         }
 
         let brush_rows = bsp.records(12, "brushes", 12, false)?;
         let mut brushes = Vec::with_capacity(brush_rows.len());
+        let mut brush_meta = Vec::with_capacity(brush_rows.len());
+        let mut brush_contents = Vec::with_capacity(brush_rows.len());
         let mut bounds = BrushBounds {
             min: std::array::from_fn(|_| Vec::with_capacity(brush_rows.len())),
             max: std::array::from_fn(|_| Vec::with_capacity(brush_rows.len())),
@@ -157,22 +170,30 @@ impl CollisionMap {
             let sides = range(row, 0, brush_sides.len()).ok_or_else(error)?;
             let shader = integer(row, 8) as usize;
             let contents = shaders.get(shader).ok_or_else(error)?.contents;
+            let (Ok(side_start), Ok(side_count)) =
+                (u32::try_from(sides.start), u32::try_from(sides.len()))
+            else {
+                return Err(error());
+            };
+            if side_count >= (1 << 31) {
+                return Err(error());
+            }
             let sides_data = &brush_sides[sides.clone()];
             let axial_prefix = sides_data.len() >= 6
                 && sides_data[..6]
                     .iter()
                     .enumerate()
-                    .all(|(i, side)| axial_side(planes[side.plane].normal) == Some(i));
+                    .all(|(i, side)| axial_side(planes[side.plane as usize].normal) == Some(i));
             let mut min = [f32::NEG_INFINITY; 3];
             let mut max = [f32::INFINITY; 3];
             if axial_prefix {
                 for axis in 0..3 {
-                    min[axis] = -planes[sides_data[axis * 2].plane].dist;
-                    max[axis] = planes[sides_data[axis * 2 + 1].plane].dist;
+                    min[axis] = -planes[sides_data[axis * 2].plane as usize].dist;
+                    max[axis] = planes[sides_data[axis * 2 + 1].plane as usize].dist;
                 }
             } else {
                 for side in sides_data {
-                    let plane = planes[side.plane];
+                    let plane = planes[side.plane as usize];
                     if let Some(face) = axial_side(plane.normal) {
                         let axis = face / 2;
                         if face % 2 == 0 {
@@ -187,23 +208,45 @@ impl CollisionMap {
                 bounds.min[axis].push(min[axis]);
                 bounds.max[axis].push(max[axis]);
             }
+            brush_contents.push(contents);
+            brush_meta.push(BrushMeta::new(contents, side_start, side_count, axial_prefix));
             brushes.push(Brush {
                 sides,
                 shader,
                 contents,
-                axial_prefix,
             });
         }
 
         let leaf_brush_rows = bsp.records(6, "leaf brushes", 4, false)?;
-        let mut leaf_brushes = Vec::with_capacity(leaf_brush_rows.len());
+        let lb_len = leaf_brush_rows.len();
+        let mut leaf_brushes = Vec::with_capacity(lb_len);
+        let mut lb_ids = Vec::with_capacity(lb_len);
+        let mut lb_contents = Vec::with_capacity(lb_len);
+        let mut lb_bounds = BrushBounds {
+            min: std::array::from_fn(|_| Vec::with_capacity(lb_len)),
+            max: std::array::from_fn(|_| Vec::with_capacity(lb_len)),
+        };
         for (index, row) in leaf_brush_rows.enumerate() {
             let brush = integer(row, 0) as usize;
             if brush >= brushes.len() {
                 return Err(BspError::Record("leaf brushes", index));
             }
+            let Ok(brush_u32) = u32::try_from(brush) else {
+                return Err(BspError::Record("leaf brushes", index));
+            };
             leaf_brushes.push(brush);
+            lb_ids.push(brush_u32);
+            lb_contents.push(brush_contents[brush]);
+            for axis in 0..3 {
+                lb_bounds.min[axis].push(bounds.min[axis][brush]);
+                lb_bounds.max[axis].push(bounds.max[axis][brush]);
+            }
         }
+        let leaf_brush_table = LeafBrushTable {
+            ids: lb_ids,
+            contents: lb_contents,
+            bounds: lb_bounds,
+        };
 
         let leaf_stride = if version == 17 { 56 } else { 64 };
         let leaf_rows = bsp.records(8, "leaves", leaf_stride, true)?;
@@ -357,6 +400,39 @@ impl CollisionMap {
             }
             terrain.push(crate::terrain::Terrain::decode(row, shader));
         }
+        // Pre-warm TerrainCollide OnceLocks at map load so mid-frame traces never stall.
+        if let Some((first, rest)) = terrain.split_first() {
+            first.prewarm();
+            let workers = if rest.len() >= 64 {
+                std::thread::available_parallelism()
+                    .map_or(1, usize::from)
+                    .min(rest.len() / 32)
+                    .max(1)
+            } else {
+                1
+            };
+            if workers <= 1 {
+                for patch in rest {
+                    patch.prewarm();
+                }
+            } else {
+                let chunk_size = rest.len().div_ceil(workers);
+                std::thread::scope(|scope| {
+                    let mut chunks = rest.chunks(chunk_size);
+                    let local = chunks.next().unwrap_or(&[]);
+                    for chunk in chunks {
+                        scope.spawn(move || {
+                            for patch in chunk {
+                                patch.prewarm();
+                            }
+                        });
+                    }
+                    for patch in local {
+                        patch.prewarm();
+                    }
+                });
+            }
+        }
         let mut leaf_terrain = Vec::new();
         for (i, row) in bsp.records(23, "terrain indices", 2, false)?.enumerate() {
             let t = u16::from_le_bytes(row.try_into().unwrap()) as usize;
@@ -417,9 +493,9 @@ impl CollisionMap {
         let node_count = node_rows.len();
         let mut nodes = Vec::with_capacity(node_count);
         for (index, row) in node_rows.enumerate() {
-            let plane = integer(row, 0) as usize;
+            let plane_idx = integer(row, 0) as usize;
             let children = [integer(row, 4), integer(row, 8)];
-            if plane >= planes.len()
+            if plane_idx >= planes.len()
                 || children.iter().any(|&child| {
                     if child < 0 {
                         (!child) as usize >= leaves.len()
@@ -430,13 +506,17 @@ impl CollisionMap {
             {
                 return Err(BspError::Record("nodes", index));
             }
+            let plane = planes[plane_idx];
             nodes.push(Node {
-                plane,
+                normal: plane.normal,
+                dist: plane.dist,
                 children,
                 clearance: [f32::INFINITY; 2],
+                plane_type: plane.plane_type,
+                signbits: plane.signbits,
             });
         }
-        prepare_nodes(&mut nodes, &planes, &leaf_bounds)?;
+        prepare_nodes(&mut nodes, &leaf_bounds)?;
 
         let model_rows = bsp.records(13, "models", 40, true)?;
         let mut models = Vec::with_capacity(model_rows.len());
@@ -501,7 +581,10 @@ impl CollisionMap {
             nodes,
             leaves,
             leaf_brushes,
+            leaf_brush_table,
             brushes,
+            brush_meta,
+            brush_contents,
             brush_sides,
             equations,
             bounds,
@@ -582,7 +665,7 @@ fn protrusion(bounds: Bounds, plane: Plane, sign: f32) -> f32 {
     (distance.max(0.0) as f32).next_up()
 }
 
-fn prepare_nodes(nodes: &mut [Node], planes: &[Plane], leaves: &[Bounds]) -> Result<(), BspError> {
+fn prepare_nodes(nodes: &mut [Node], leaves: &[Bounds]) -> Result<(), BspError> {
     let mut envelopes = vec![EMPTY; nodes.len()];
     let mut has_parent = vec![false; nodes.len()];
     for node in nodes.iter() {
@@ -614,7 +697,7 @@ fn prepare_nodes(nodes: &mut [Node], planes: &[Plane], leaves: &[Bounds]) -> Res
                         envelopes[child as usize]
                     }
                 });
-                let plane = planes[node.plane];
+                let plane = node.plane();
                 if plane.plane_type >= 3 {
                     node.clearance = [protrusion(back, plane, 1.0), protrusion(front, plane, -1.0)];
                 }

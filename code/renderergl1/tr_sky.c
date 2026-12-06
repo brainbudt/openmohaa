@@ -734,7 +734,7 @@ void RB_DrawSun( void ) {
 	VectorScale( vec2, size, vec2 );
 
 	// farthest depth range
-	qglDepthRange( 1.0, 1.0 );
+	GL_DepthRange( 1.0, 1.0 );
 
 	// FIXME: use quad stamp
 	RB_BeginSurface( tr.sunShader );
@@ -792,7 +792,7 @@ void RB_DrawSun( void ) {
 	RB_EndSurface();
 
 	// back to normal depth range
-	qglDepthRange( 0.0, 1.0 );
+	GL_DepthRange( 0.0, 1.0 );
 }
 
 
@@ -821,14 +821,16 @@ void RB_StageIteratorSky( void ) {
 	// front of everything to allow developers to see how
 	// much sky is getting sucked in
 	if ( r_showsky->integer ) {
-		qglDepthRange( 0.0, 0.0 );
+		GL_DepthRange( 0.0, 0.0 );
 	} else {
-		qglDepthRange( 1.0, 1.0 );
+		GL_DepthRange( 1.0, 1.0 );
 	}
 
 	// draw the outer skybox
 	if ( tess.shader->sky.outerbox[0] && tess.shader->sky.outerbox[0] != tr.defaultImage ) {
+		GL_DisableMultitexture();
 		qglColor3f( tr.identityLight, tr.identityLight, tr.identityLight );
+		glState.colorIsWhite = qfalse;
 		
 		qglPushMatrix ();
 		GL_State( 0 );
@@ -843,13 +845,15 @@ void RB_StageIteratorSky( void ) {
 	// by the generic shader routine
 	R_BuildCloudData( &tess );
 
-	RB_StageIteratorGeneric();
+	if ( tess.numIndexes ) {
+		RB_StageIteratorGeneric();
+	}
 
 	// draw the inner skybox
 
 
 	// back to normal depth range
-	qglDepthRange( 0.0, 1.0 );
+	GL_DepthRange( 0.0, 1.0 );
 
 	// note that sky was drawn so we will draw a sun later
 	backEnd.skyRenderedThisView = qtrue;

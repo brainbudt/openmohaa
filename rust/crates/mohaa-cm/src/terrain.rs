@@ -208,6 +208,10 @@ impl Terrain {
             || sweep_bounds[1][2] <= self.origin[2]
     }
 
+    pub(crate) fn prewarm(&self) {
+        let _ = self.collide();
+    }
+
     fn collide(&self) -> &TerrainCollide {
         self.collide.get_or_init(|| self.generate())
     }

@@ -36,6 +36,7 @@ UpdateChecker updateChecker;
 
 cvar_t	*com_updatecheck_enabled;
 cvar_t	*com_updatecheck_interval;
+static cvar_t *sys_net_enabled = NULL;
 
 void Sys_UpdateChecker_Init()
 {
@@ -88,7 +89,11 @@ void UpdateChecker::CheckInitClientThread()
 
 bool UpdateChecker::CanHaveRequestThread() const
 {
-    if (!Cvar_VariableIntegerValue("net_enabled")) {
+    if (!sys_net_enabled) {
+        sys_net_enabled = Cvar_FindVar("net_enabled");
+    }
+
+    if (!sys_net_enabled || !sys_net_enabled->integer) {
         // Network has been disabled by a cvar
         return false;
     }
@@ -116,6 +121,16 @@ void UpdateChecker::SetLatestVersion(int major, int minor, int patch)
 
 void UpdateChecker::Process()
 {
+    static int  lastProcessTime = 0;
+    static bool hasProcessed    = false;
+    const int   now             = Sys_Milliseconds();
+
+    if (hasProcessed && (now - lastProcessTime) < 50) {
+        return;
+    }
+    hasProcessed    = true;
+    lastProcessTime = now;
+
     // Initialize the client thread when necessary
     CheckInitClientThread();
 

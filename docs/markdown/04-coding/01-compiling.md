@@ -129,4 +129,4 @@ To test a standalone Cargo build with an existing `openmohaa` client binary, cop
 - **Linux:** `target/release/librenderer_wgpu.so` → `renderer_wgpu.so`
 - **Windows:** `target/release/renderer_wgpu.dll` → `renderer_wgpu.dll`
 
-When built with `USE_RENDERER_DLOPEN=ON`, `openmohaa` defaults to `cl_renderer wgpu` on all platforms (automatically falling back to `opengl1` for the session if `renderer_wgpu` is absent or fails to load). Pass `+set cl_renderer opengl1` to force OpenGL 1; see [wgpu Renderer Configuration](../03-configuration/01-configuration.md#wgpu-renderer-configuration) for quality and experimental raytracing cvars.
+When built with `USE_RENDERER_DLOPEN=ON`, `openmohaa` defaults to `cl_renderer wgpu` on all platforms (automatically falling back to `opengl1` for the session if `renderer_wgpu` is absent or fails to load). Pass `+set cl_renderer opengl1` to force OpenGL 1; see [wgpu Renderer Configuration](../03-configuration/01-configuration.md#wgpu-renderer-configuration) for image quality and gamma cvars.

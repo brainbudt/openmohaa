@@ -98,14 +98,43 @@ typedef struct worldSector_s {
 	int		axis;		// -1 = leaf node
 	float	dist;
 	struct worldSector_s	*children[2];
-	svEntity_t	*entities;
+	int		headAll;	// head entity index of all entities in sector (-1 = empty)
+	int		headSolid;	// head entity index of solid entities in sector (-1 = empty)
 } worldSector_t;
 
-#define	AREA_DEPTH	4
-#define	AREA_NODES	64
+typedef struct svSectorEnt_s {
+	vec3_t	absmin;
+	vec3_t	absmax;
+	int		solid;
+	int		contents;
+	int		nextAll;
+	int		nextSolid;
+} svSectorEnt_t;
+
+typedef struct svLinkCache_s {
+	int			prevAll;
+	int			prevSolid;
+	int			sectorIndex;
+	qboolean	inSolidList;
+	qboolean	valid;
+	vec3_t		absmin;
+	vec3_t		absmax;
+	int			solid;
+	int			contents;
+	qboolean	bmodel;
+	int			modelindex;
+	int			svFlags;
+} svLinkCache_t;
+
+#define	AREA_DEPTH	6
+#define	AREA_NODES	128
+
+static const double SV_SURFACE_CLIP_EPSILON = 0.125;
 
 worldSector_t	sv_worldSectors[AREA_NODES];
 int			sv_numworldSectors;
+static svSectorEnt_t	sv_sectorEnts[MAX_GENTITIES];
+static svLinkCache_t	sv_linkCache[MAX_GENTITIES];
 
 
 /*
@@ -114,15 +143,14 @@ SV_SectorList_f
 ===============
 */
 void SV_SectorList_f( void ) {
-	int				i, c;
+	int				i, c, idx;
 	worldSector_t	*sec;
-	svEntity_t		*ent;
 
-	for ( i = 0 ; i < AREA_NODES ; i++ ) {
+	for ( i = 0 ; i < sv_numworldSectors ; i++ ) {
 		sec = &sv_worldSectors[i];
 
 		c = 0;
-		for ( ent = sec->entities ; ent ; ent = ent->nextEntityInWorldSector ) {
+		for ( idx = sec->headAll ; idx != -1 ; idx = sv_sectorEnts[idx].nextAll ) {
 			c++;
 		}
 		Com_Printf( "sector %i: %i entities\n", i, c );
@@ -186,6 +214,21 @@ void SV_ClearWorld( void ) {
 
 	Com_Memset( sv_worldSectors, 0, sizeof(sv_worldSectors) );
 	sv_numworldSectors = 0;
+	for ( i = 0; i < AREA_NODES; i++ ) {
+		sv_worldSectors[i].headAll = -1;
+		sv_worldSectors[i].headSolid = -1;
+	}
+	Com_Memset( sv_sectorEnts, 0, sizeof(sv_sectorEnts) );
+	Com_Memset( sv_linkCache, 0, sizeof(sv_linkCache) );
+	for ( i = 0; i < MAX_GENTITIES; i++ ) {
+		sv_sectorEnts[i].nextAll = -1;
+		sv_sectorEnts[i].nextSolid = -1;
+		sv_linkCache[i].prevAll = -1;
+		sv_linkCache[i].prevSolid = -1;
+		sv_linkCache[i].sectorIndex = -1;
+		sv.svEntities[i].worldSector = NULL;
+		sv.svEntities[i].nextEntityInWorldSector = NULL;
+	}
 
 	// get world map bounds
 	h = CM_InlineModel( 0 );
@@ -210,32 +253,53 @@ SV_UnlinkEntity
 */
 void SV_UnlinkEntity( gentity_t *gEnt ) {
 	svEntity_t		*ent;
-	svEntity_t		*scan;
 	worldSector_t	*ws;
+	int				entnum;
+	svSectorEnt_t	*se;
+	svLinkCache_t	*cache;
 
 	ent = SV_SvEntityForGentity( gEnt );
+	entnum = (int)( ent - sv.svEntities );
+	cache = &sv_linkCache[entnum];
 
 	gEnt->r.linked = qfalse;
 
 	ws = ent->worldSector;
 	if ( !ws ) {
+		cache->valid = qfalse;
+		cache->sectorIndex = -1;
 		return;		// not linked in anywhere
 	}
 	ent->worldSector = NULL;
+	se = &sv_sectorEnts[entnum];
 
-	if ( ws->entities == ent ) {
-		ws->entities = ent->nextEntityInWorldSector;
-		return;
+	if ( cache->prevAll != -1 ) {
+		sv_sectorEnts[cache->prevAll].nextAll = se->nextAll;
+	} else if ( ws->headAll == entnum ) {
+		ws->headAll = se->nextAll;
 	}
+	if ( se->nextAll != -1 ) {
+		sv_linkCache[se->nextAll].prevAll = cache->prevAll;
+	}
+	se->nextAll = -1;
+	cache->prevAll = -1;
 
-	for ( scan = ws->entities ; scan ; scan = scan->nextEntityInWorldSector ) {
-		if ( scan->nextEntityInWorldSector == ent ) {
-			scan->nextEntityInWorldSector = ent->nextEntityInWorldSector;
-			return;
+	if ( cache->inSolidList ) {
+		if ( cache->prevSolid != -1 ) {
+			sv_sectorEnts[cache->prevSolid].nextSolid = se->nextSolid;
+		} else if ( ws->headSolid == entnum ) {
+			ws->headSolid = se->nextSolid;
 		}
+		if ( se->nextSolid != -1 ) {
+			sv_linkCache[se->nextSolid].prevSolid = cache->prevSolid;
+		}
+		se->nextSolid = -1;
+		cache->prevSolid = -1;
+		cache->inSolidList = qfalse;
 	}
 
-	Com_Printf( "WARNING: SV_UnlinkEntity: not found in worldSector\n" );
+	cache->sectorIndex = -1;
+	cache->valid = qfalse;
 }
 
 
@@ -256,12 +320,13 @@ void SV_LinkEntity( gentity_t *gEnt ) {
 	int			lastLeaf;
 	float		*origin;
 	svEntity_t	*ent;
+	int			entnum;
+	svSectorEnt_t	*se;
+	svLinkCache_t	*cache;
 
 	ent = SV_SvEntityForGentity( gEnt );
-
-	if ( ent->worldSector ) {
-		SV_UnlinkEntity( gEnt );	// unlink from old position
-	}
+	entnum = (int)( ent - sv.svEntities );
+	cache = &sv_linkCache[entnum];
 
 	switch( gEnt->solid )
 	{
@@ -320,6 +385,29 @@ void SV_LinkEntity( gentity_t *gEnt ) {
 	gEnt->r.absmax[0] += 1;
 	gEnt->r.absmax[1] += 1;
 	gEnt->r.absmax[2] += 1;
+
+	// Dirty-check: skip CM_BoxLeafnums + unlink/relink if already linked with identical state
+	if ( gEnt->r.linked && ent->worldSector && cache->valid
+		&& gEnt->r.absmin[0] == cache->absmin[0]
+		&& gEnt->r.absmin[1] == cache->absmin[1]
+		&& gEnt->r.absmin[2] == cache->absmin[2]
+		&& gEnt->r.absmax[0] == cache->absmax[0]
+		&& gEnt->r.absmax[1] == cache->absmax[1]
+		&& gEnt->r.absmax[2] == cache->absmax[2]
+		&& gEnt->solid == cache->solid
+		&& gEnt->r.contents == cache->contents
+		&& gEnt->r.bmodel == cache->bmodel
+		&& gEnt->s.modelindex == cache->modelindex
+		&& gEnt->r.svFlags == cache->svFlags )
+	{
+		gEnt->r.areanum = ent->areanum;
+		gEnt->r.linkcount++;
+		return;
+	}
+
+	if ( ent->worldSector ) {
+		SV_UnlinkEntity( gEnt );	// unlink from old position
+	}
 
 	// link to PVS leafs
 	ent->numClusters = 0;
@@ -392,10 +480,44 @@ void SV_LinkEntity( gentity_t *gEnt ) {
 			break;		// crosses the node
 	}
 	
-	// link it in
+	// link it into compact sector lists
+	se = &sv_sectorEnts[entnum];
+	VectorCopy( gEnt->r.absmin, se->absmin );
+	VectorCopy( gEnt->r.absmax, se->absmax );
+	se->solid = gEnt->solid;
+	se->contents = gEnt->r.contents;
+
+	se->nextAll = node->headAll;
+	if ( node->headAll != -1 ) {
+		sv_linkCache[node->headAll].prevAll = entnum;
+	}
+	node->headAll = entnum;
+	cache->prevAll = -1;
+
+	if ( gEnt->solid != SOLID_NOT && gEnt->solid != SOLID_TRIGGER ) {
+		se->nextSolid = node->headSolid;
+		if ( node->headSolid != -1 ) {
+			sv_linkCache[node->headSolid].prevSolid = entnum;
+		}
+		node->headSolid = entnum;
+		cache->prevSolid = -1;
+		cache->inSolidList = qtrue;
+	} else {
+		se->nextSolid = -1;
+		cache->prevSolid = -1;
+		cache->inSolidList = qfalse;
+	}
+
 	ent->worldSector = node;
-	ent->nextEntityInWorldSector = node->entities;
-	node->entities = ent;
+	cache->sectorIndex = (int)( node - sv_worldSectors );
+	VectorCopy( gEnt->r.absmin, cache->absmin );
+	VectorCopy( gEnt->r.absmax, cache->absmax );
+	cache->solid = gEnt->solid;
+	cache->contents = gEnt->r.contents;
+	cache->bmodel = gEnt->r.bmodel;
+	cache->modelindex = gEnt->s.modelindex;
+	cache->svFlags = gEnt->r.svFlags;
+	cache->valid = qtrue;
 
 	gEnt->r.linked = qtrue;
 }
@@ -425,10 +547,11 @@ SV_AreaEntities_r
 ====================
 */
 static void SV_AreaEntities_r( worldSector_t *node, areaParms_t *ap ) {
-	svEntity_t	*check, *next;
-	gentity_t		*gcheck;
-	worldSector_t	*nodestack[ 8 ];
+	int				idx;
+	worldSector_t	*nodestack[ AREA_DEPTH + 2 ];
 	int				iStackPos;
+	const float		min0 = ap->mins[ 0 ], min1 = ap->mins[ 1 ], min2 = ap->mins[ 2 ];
+	const float		max0 = ap->maxs[ 0 ], max1 = ap->maxs[ 1 ], max2 = ap->maxs[ 2 ];
 
 	iStackPos = 0;
 
@@ -436,17 +559,17 @@ static void SV_AreaEntities_r( worldSector_t *node, areaParms_t *ap ) {
 	{
 		while( 1 )
 		{
-			for( check = node->entities; check; check = next ) {
-				next = check->nextEntityInWorldSector;
+			for( idx = node->headAll; idx != -1; ) {
+				const svSectorEnt_t *se = &sv_sectorEnts[ idx ];
+				int nextIdx = se->nextAll;
 
-				gcheck = SV_GEntityForSvEntity( check );
-
-				if( gcheck->r.absmin[ 0 ] > ap->maxs[ 0 ]
-					|| gcheck->r.absmin[ 1 ] > ap->maxs[ 1 ]
-					|| gcheck->r.absmin[ 2 ] > ap->maxs[ 2 ]
-					|| gcheck->r.absmax[ 0 ] < ap->mins[ 0 ]
-					|| gcheck->r.absmax[ 1 ] < ap->mins[ 1 ]
-					|| gcheck->r.absmax[ 2 ] < ap->mins[ 2 ] ) {
+				if( se->absmin[ 0 ] > max0
+					|| se->absmin[ 1 ] > max1
+					|| se->absmin[ 2 ] > max2
+					|| se->absmax[ 0 ] < min0
+					|| se->absmax[ 1 ] < min1
+					|| se->absmax[ 2 ] < min2 ) {
+					idx = nextIdx;
 					continue;
 				}
 
@@ -455,8 +578,72 @@ static void SV_AreaEntities_r( worldSector_t *node, areaParms_t *ap ) {
 					return;
 				}
 
-				ap->list[ ap->count ] = check - sv.svEntities;
+				ap->list[ ap->count ] = idx;
 				ap->count++;
+				idx = nextIdx;
+			}
+
+			if( node->axis == -1 ) {
+				break;		// terminal node
+			}
+
+			// recurse down both sides
+			if( ap->maxs[ node->axis ] > node->dist ) {
+				nodestack[ iStackPos++ ] = node->children[ 0 ];
+			}
+
+			if( ap->mins[ node->axis ] < node->dist ) {
+				node = node->children[ 1 ];
+			} else {
+				break;
+			}
+		}
+
+		if( !iStackPos ) {
+			return;
+		}
+
+		iStackPos--;
+
+		node = nodestack[ iStackPos ];
+	}
+}
+
+static void SV_AreaSolidEntities_r( worldSector_t *node, areaParms_t *ap ) {
+	int				idx;
+	worldSector_t	*nodestack[ AREA_DEPTH + 2 ];
+	int				iStackPos;
+	const float		min0 = ap->mins[ 0 ], min1 = ap->mins[ 1 ], min2 = ap->mins[ 2 ];
+	const float		max0 = ap->maxs[ 0 ], max1 = ap->maxs[ 1 ], max2 = ap->maxs[ 2 ];
+
+	iStackPos = 0;
+
+	while( 1 )
+	{
+		while( 1 )
+		{
+			for( idx = node->headSolid; idx != -1; ) {
+				const svSectorEnt_t *se = &sv_sectorEnts[ idx ];
+				int nextIdx = se->nextSolid;
+
+				if( se->absmin[ 0 ] > max0
+					|| se->absmin[ 1 ] > max1
+					|| se->absmin[ 2 ] > max2
+					|| se->absmax[ 0 ] < min0
+					|| se->absmax[ 1 ] < min1
+					|| se->absmax[ 2 ] < min2 ) {
+					idx = nextIdx;
+					continue;
+				}
+
+				if( ap->count == ap->maxcount ) {
+					Com_Printf( "SV_AreaEntities: MAXCOUNT\n" );
+					return;
+				}
+
+				ap->list[ ap->count ] = idx;
+				ap->count++;
+				idx = nextIdx;
 			}
 
 			if( node->axis == -1 ) {
@@ -502,6 +689,239 @@ int SV_AreaEntities( const vec3_t mins, const vec3_t maxs, int *entityList, int 
 	SV_AreaEntities_r( sv_worldSectors, &ap );
 
 	return ap.count;
+}
+
+static int SV_AreaSolidEntities( const vec3_t mins, const vec3_t maxs, int *entityList, int maxcount ) {
+	areaParms_t		ap;
+
+	ap.mins = mins;
+	ap.maxs = maxs;
+	ap.list = entityList;
+	ap.count = 0;
+	ap.maxcount = maxcount;
+
+	SV_AreaSolidEntities_r( sv_worldSectors, &ap );
+
+	return ap.count;
+}
+
+static ID_INLINE void SV_ComputeTraceBounds(
+	const vec3_t start,
+	const vec3_t end,
+	const vec3_t mins,
+	const vec3_t maxs,
+	const vec3_t impact,
+	float fraction,
+	qboolean startsolid,
+	qboolean allsolid,
+	qboolean traceDeep,
+	vec3_t boxmins,
+	vec3_t boxmaxs )
+{
+	int i;
+
+	for ( i = 0; i < 3; i++ ) {
+		if ( end[i] > start[i] ) {
+			boxmins[i] = start[i] + mins[i] - 1.0f;
+			boxmaxs[i] = end[i] + maxs[i] + 1.0f;
+		} else {
+			boxmins[i] = end[i] + mins[i] - 1.0f;
+			boxmaxs[i] = start[i] + maxs[i] + 1.0f;
+		}
+	}
+
+	if ( fraction >= 0.0f && fraction < 1.0f && !startsolid && !allsolid && !traceDeep
+		&& isfinite( impact[0] ) && isfinite( impact[1] ) && isfinite( impact[2] ) )
+	{
+		float hx = ( maxs[0] - mins[0] ) * 0.5f;
+		float hy = ( maxs[1] - mins[1] ) * 0.5f;
+		float hz = ( maxs[2] - mins[2] ) * 0.5f;
+		float radius = sqrtf( hx * hx + hy * hy + hz * hz );
+
+		for ( i = 0; i < 3; i++ ) {
+			float center = ( mins[i] + maxs[i] ) * 0.5f;
+			float segMin = start[i] < impact[i] ? start[i] : impact[i];
+			float segMax = start[i] > impact[i] ? start[i] : impact[i];
+			float clampMin = segMin + center - radius - 1.0f;
+			float clampMax = segMax + center + radius + 1.0f;
+
+			if ( clampMin > boxmins[i] ) {
+				boxmins[i] = clampMin;
+			}
+			if ( clampMax < boxmaxs[i] ) {
+				boxmaxs[i] = clampMax;
+			}
+		}
+	}
+}
+
+static qboolean SV_TraceAxialBBox(
+	trace_t *out,
+	const vec3_t start,
+	const vec3_t end,
+	const vec3_t mins,
+	const vec3_t maxs,
+	const gentity_t *touch,
+	qboolean cylinder,
+	float maxFraction )
+{
+	vec3_t		offset, symSize[2], start_l, end_l;
+	float		enterFrac, leaveFrac;
+	qboolean	getout, startout;
+	int			clipSide;
+	int			a;
+	float		sphereRadius = 0.0f;
+	float		sphereOffsetZ = 0.0f;
+	const float	*bmin = touch->r.mins;
+	const float	*bmax = touch->r.maxs;
+	const float	*origin = touch->s.origin;
+
+	for ( a = 0; a < 3; a++ ) {
+		offset[a] = ( mins[a] + maxs[a] ) * 0.5;
+		symSize[0][a] = mins[a] - offset[a];
+		symSize[1][a] = maxs[a] - offset[a];
+		start_l[a] = start[a] + offset[a] - origin[a];
+		end_l[a]   = end[a]   + offset[a] - origin[a];
+	}
+
+	// Position test special case (exact parity with CM_BoxTraceLocal -> CM_TestBoxInBrush)
+	if ( start_l[0] == end_l[0] && start_l[1] == end_l[1] && start_l[2] == end_l[2] ) {
+		if ( start_l[0] + symSize[0][0] > bmax[0]
+			|| start_l[1] + symSize[0][1] > bmax[1]
+			|| start_l[2] + symSize[0][2] > bmax[2]
+			|| start_l[0] + symSize[1][0] < bmin[0]
+			|| start_l[1] + symSize[1][1] < bmin[1]
+			|| start_l[2] + symSize[1][2] < bmin[2] )
+		{
+			return qfalse;
+		}
+		Com_Memset( out, 0, sizeof( *out ) );
+		out->startsolid = qtrue;
+		out->allsolid = qtrue;
+		out->fraction = 0.0f;
+		out->location = -1;
+		out->contents = touch->r.contents;
+		VectorCopy( start, out->endpos );
+		return qtrue;
+	}
+
+	if ( cylinder ) {
+		float halfwidth = symSize[1][0];
+		float halfheight = symSize[1][2];
+		sphereRadius = ( halfwidth > halfheight ) ? halfheight : halfwidth;
+		sphereOffsetZ = fabsf( halfheight - sphereRadius );
+	}
+
+	enterFrac = -1.0f;
+	leaveFrac = 1.0f;
+	getout = qfalse;
+	startout = qfalse;
+	clipSide = -1;
+
+	// Exact parity with CM_TempBoxModel 6 axial planes + CM_TraceThroughBrush
+	for ( a = 0; a < 3; a++ ) {
+		int side;
+		for ( side = 0; side < 2; side++ ) {
+			float dist, d1, d2, f;
+
+			if ( side == 0 ) {
+				if ( cylinder ) {
+					dist = ( a == 2 ? sphereOffsetZ : 0.0f ) + bmax[a] + sphereRadius;
+				} else {
+					dist = bmax[a] - symSize[0][a];
+				}
+				d1 = start_l[a] - dist;
+				d2 = end_l[a] - dist;
+			} else {
+				if ( cylinder ) {
+					dist = ( a == 2 ? sphereOffsetZ : 0.0f ) + ( -bmin[a] ) + sphereRadius;
+				} else {
+					dist = -bmin[a] - ( -symSize[1][a] );
+				}
+				d1 = -start_l[a] - dist;
+				d2 = -end_l[a] - dist;
+			}
+
+			if ( d1 <= 0.0f && d2 <= 0.0f ) {
+				continue;
+			}
+
+			if ( d2 > 0.0f ) {
+				getout = qtrue;
+			}
+			if ( d1 > 0.0f ) {
+				startout = qtrue;
+				if ( d2 >= SV_SURFACE_CLIP_EPSILON || d2 >= d1 ) {
+					return qfalse;
+				}
+			}
+
+			if ( d1 > d2 ) {
+				f = ( d1 - SV_SURFACE_CLIP_EPSILON ) / ( d1 - d2 );
+				if ( f < 0.0f ) {
+					f = 0.0f;
+				}
+				if ( f > enterFrac ) {
+					enterFrac = f;
+					clipSide = ( a << 1 ) | side;
+				}
+			} else {
+				f = ( d1 + SV_SURFACE_CLIP_EPSILON ) / ( d1 - d2 );
+				if ( f > 1.0f ) {
+					f = 1.0f;
+				}
+				if ( f < leaveFrac ) {
+					leaveFrac = f;
+				}
+			}
+		}
+	}
+
+	if ( !startout ) {
+		Com_Memset( out, 0, sizeof( *out ) );
+		out->startsolid = qtrue;
+		out->location = -1;
+		if ( !getout ) {
+			out->allsolid = qtrue;
+			out->fraction = 0.0f;
+			VectorCopy( start, out->endpos );
+		} else {
+			out->fraction = 1.0f;
+			VectorCopy( end, out->endpos );
+		}
+		return qtrue;
+	}
+
+	if ( enterFrac <= leaveFrac && enterFrac > -1.0f ) {
+		if ( enterFrac < 0.0f ) {
+			enterFrac = 0.0f;
+		}
+		if ( enterFrac >= 1.0f || enterFrac >= maxFraction ) {
+			return qfalse;
+		}
+		Com_Memset( out, 0, sizeof( *out ) );
+		out->fraction = enterFrac;
+		out->location = -1;
+		out->contents = touch->r.contents;
+		a = clipSide >> 1;
+		if ( ( clipSide & 1 ) == 0 ) {
+			out->plane.normal[a] = 1.0f;
+			out->plane.dist = bmax[a];
+			out->plane.type = (byte)a;
+			out->plane.signbits = 0;
+		} else {
+			out->plane.normal[a] = -1.0f;
+			out->plane.dist = -bmin[a];
+			out->plane.type = (byte)( 3 + a );
+			out->plane.signbits = (byte)( 1 << a );
+		}
+		out->endpos[0] = start[0] + enterFrac * ( end[0] - start[0] );
+		out->endpos[1] = start[1] + enterFrac * ( end[1] - start[1] );
+		out->endpos[2] = start[2] + enterFrac * ( end[2] - start[2] );
+		return qtrue;
+	}
+
+	return qfalse;
 }
 
 
@@ -570,8 +990,9 @@ static void SV_ClipMoveToEntities( moveclip_t *clip ) {
 	int			passOwnerNum;
 	trace_t		trace;
 	clipHandle_t	clipHandle;
+	qboolean	boxShortened = qfalse;
 
-	num = SV_AreaEntities( clip->boxmins, clip->boxmaxs, touchlist, MAX_GENTITIES );
+	num = SV_AreaSolidEntities( clip->boxmins, clip->boxmaxs, touchlist, MAX_GENTITIES );
 
 	if ( clip->passEntityNum != ENTITYNUM_NONE ) {
 		passOwnerNum = ( SV_GentityNum( clip->passEntityNum ) )->r.ownerNum;
@@ -585,6 +1006,17 @@ static void SV_ClipMoveToEntities( moveclip_t *clip ) {
 	for ( i=0 ; i<num ; i++ ) {
 		if ( clip->trace.allsolid ) {
 			return;
+		}
+		if ( boxShortened ) {
+			const svSectorEnt_t *se = &sv_sectorEnts[touchlist[i]];
+			if ( se->absmin[0] > clip->boxmaxs[0]
+				|| se->absmin[1] > clip->boxmaxs[1]
+				|| se->absmin[2] > clip->boxmaxs[2]
+				|| se->absmax[0] < clip->boxmins[0]
+				|| se->absmax[1] < clip->boxmins[1]
+				|| se->absmax[2] < clip->boxmins[2] ) {
+				continue;
+			}
 		}
 		touch = SV_GentityNum( touchlist[i] );
 
@@ -625,6 +1057,15 @@ static void SV_ClipMoveToEntities( moveclip_t *clip ) {
 				clip->contentmask,
 				touch );
 		}
+		else if ( !( touch->r.bmodel && touch->solid != SOLID_BBOX )
+			&& !touch->r.currentAngles[0] && !touch->r.currentAngles[1] && !touch->r.currentAngles[2]
+			&& !( touch->r.contents & CONTENTS_FENCE ) )
+		{
+			if ( !SV_TraceAxialBBox( &trace, clip->start, clip->end, clip->mins, clip->maxs,
+				touch, clip->cylinder, clip->trace.fraction ) ) {
+				continue;
+			}
+		}
 		else
 		{
 			// might intersect, so do an exact clip
@@ -654,6 +1095,14 @@ static void SV_ClipMoveToEntities( moveclip_t *clip ) {
 			trace.entityNum = touch->s.number;
 			clip->trace = trace;
 			clip->trace.startsolid |= oldStart;
+
+			if ( !clip->trace.allsolid && !clip->trace.startsolid && !clip->traceDeep
+				&& clip->trace.fraction < 1.0f ) {
+				SV_ComputeTraceBounds( clip->start, clip->end, clip->mins, clip->maxs,
+					clip->trace.endpos, clip->trace.fraction, qfalse, qfalse, qfalse,
+					clip->boxmins, clip->boxmaxs );
+				boxShortened = qtrue;
+			}
 		}
 	}
 }
@@ -672,7 +1121,7 @@ qboolean SV_ClipSightToEntities( moveclip_t *clip, int passEntityNum2 )
 	int			passOwnerNum2;
 	clipHandle_t	clipHandle;
 
-	num = SV_AreaEntities( clip->boxmins, clip->boxmaxs, touchlist, MAX_GENTITIES );
+	num = SV_AreaSolidEntities( clip->boxmins, clip->boxmaxs, touchlist, MAX_GENTITIES );
 
 	if( clip->passEntityNum != ENTITYNUM_NONE ) {
 		passOwnerNum = ( SV_GentityNum( clip->passEntityNum ) )->r.ownerNum;
@@ -859,20 +1308,8 @@ void SV_Trace( trace_t *results, const vec3_t start, const vec3_t mins, const ve
 	// we can limit it to the part of the move not
 	// already clipped off by the world, which can be
 	// a significant savings for line of sight and shot traces
-#ifdef USE_RUST_CORE
-    mohaa_sim_trace_bounds(start, end, mins, maxs, clip.trace.endpos, clip.trace.fraction,
-                           clip.trace.startsolid, clip.trace.allsolid, traceDeep, clip.boxmins, clip.boxmaxs);
-#else
-	for ( int i=0 ; i<3 ; i++ ) {
-		if ( end[i] > start[i] ) {
-			clip.boxmins[i] = clip.start[i] + clip.mins[i] - 1;
-			clip.boxmaxs[i] = clip.end[i] + clip.maxs[i] + 1;
-		} else {
-			clip.boxmins[i] = clip.end[i] + clip.mins[i] - 1;
-			clip.boxmaxs[i] = clip.start[i] + clip.maxs[i] + 1;
-		}
-	}
-#endif
+	SV_ComputeTraceBounds( start, end, mins, maxs, clip.trace.endpos, clip.trace.fraction,
+		clip.trace.startsolid, clip.trace.allsolid, traceDeep, clip.boxmins, clip.boxmaxs );
 
 	// clip to other solid entities
 	SV_ClipMoveToEntities( &clip );

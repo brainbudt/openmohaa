@@ -304,11 +304,72 @@ PathInfo *PathSearch::GeneratePathAway(PathInfo *path)
 }
 
 namespace {
+#ifdef USE_RUST_CORE
+struct PersistentFrontierPool {
+    MohaaSimFrontier *heap  = nullptr;
+    bool              inUse = false;
+
+    ~PersistentFrontierPool() { Release(); }
+
+    void Release()
+    {
+        if (heap) {
+            if (MOHAA_SIM_AVAILABLE()) {
+                mohaa_sim_frontier_free(heap);
+            }
+            heap = nullptr;
+        }
+        inUse = false;
+    }
+
+    MohaaSimFrontier *Acquire(bool& borrowed)
+    {
+        if (!MOHAA_SIM_AVAILABLE()) {
+            borrowed = false;
+            return nullptr;
+        }
+        if (!inUse) {
+            if (!heap) {
+                heap = mohaa_sim_frontier_new();
+            }
+            if (heap) {
+                inUse    = true;
+                borrowed = true;
+                return heap;
+            }
+        }
+        borrowed = false;
+        return mohaa_sim_frontier_new();
+    }
+
+    void Return(MohaaSimFrontier *h, bool borrowed)
+    {
+        if (!h) {
+            return;
+        }
+        if (borrowed) {
+            if (MOHAA_SIM_AVAILABLE()) {
+                mohaa_sim_frontier_clear(h);
+            }
+            inUse = false;
+        } else if (MOHAA_SIM_AVAILABLE()) {
+            mohaa_sim_frontier_free(h);
+        }
+    }
+};
+
+PersistentFrontierPool s_pathFrontierPool;
+#endif
+
 class PathFrontier {
 #ifdef USE_RUST_CORE
-    MohaaSimFrontier *heap = MOHAA_SIM_AVAILABLE() ? mohaa_sim_frontier_new() : nullptr;
+    bool              borrowed = false;
+    MohaaSimFrontier *heap     = s_pathFrontierPool.Acquire(borrowed);
 public:
-    ~PathFrontier() { if (heap) mohaa_sim_frontier_free(heap); }
+    PathFrontier() = default;
+    ~PathFrontier() { s_pathFrontierPool.Return(heap, borrowed); }
+    PathFrontier(const PathFrontier&)            = delete;
+    PathFrontier& operator=(const PathFrontier&) = delete;
 #endif
 private:
     PathNode *head = nullptr;
@@ -954,6 +1015,12 @@ void PathSearch::ResetNodes(void)
         bulkNavMemory      = NULL;
         startBulkNavMemory = NULL;
     }
+
+#ifdef USE_RUST_CORE
+    if (!s_pathFrontierPool.inUse) {
+        s_pathFrontierPool.Release();
+    }
+#endif
 }
 
 void PathSearch::ClearNodes(void)
@@ -1024,6 +1091,12 @@ void PathSearch::ClearNodes(void)
         bulkNavMemory      = NULL;
         startBulkNavMemory = NULL;
     }
+
+#ifdef USE_RUST_CORE
+    if (!s_pathFrontierPool.inUse) {
+        s_pathFrontierPool.Release();
+    }
+#endif
 }
 
 void PathSearch::UpdatePathwaysForBadPlace(const Vector& origin, float radius, int dir, int team)

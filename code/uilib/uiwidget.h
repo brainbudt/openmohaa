@@ -164,6 +164,8 @@ protected:
     fontvertjustify_t     m_iFontAlignmentVertical;
     qboolean              m_bVirtual;
     str                   m_enabledCvar;
+    cvar_t               *m_enabledCvarPtr;
+    bool                  m_enabledCvarInverted;
     //
     // Added in 2.0
     //

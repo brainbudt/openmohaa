@@ -247,6 +247,7 @@ public:
     int           number;
     int           lastAnimTime;
     int           lastPhysicsTime;
+    int           lastSwarmTime;
     int           killTime;
     int           next_bouncesound_time;
     int           seed;
@@ -266,6 +267,7 @@ inline ctempmodel_t::ctempmodel_t()
 {
     number                = 0;
     lastPhysicsTime       = 0;
+    lastSwarmTime         = 0;
     lastAnimTime          = 0;
     killTime              = 0;
     next_bouncesound_time = 0;
@@ -768,6 +770,7 @@ private:
     spawnthing_t              m_localemitter; // local emitter used by animation commands
     ctempmodel_t              m_active_tempmodels;
     ctempmodel_t             *m_free_tempmodels;
+    int                       m_num_active_tempmodels;
     ctempmodel_t              m_tempmodels[MAX_TEMPMODELS];
     cvssource_t               m_active_vsssources;
     cvssource_t              *m_free_vsssources;

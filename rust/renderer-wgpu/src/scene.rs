@@ -14,40 +14,943 @@ use crate::{
         DebugLine as FrameDebugLine, PrewarmedTexKey, PrewarmedTexture, Renderer, apply_picmip,
         should_skip_picmip,
     },
-    rt_bvh::{self, Bvh, RtUniform},
     tiki::{
         BakedColorTable, Engine, Entity, GpuBone, GpuEntityLighting, ModelName, RawBatch,
         Registered, Registration, SkinnedMeshCache, StaticMesh, StaticMeshCache, StaticModelsOwned,
-        Surface as TikiSurface, Tiki, entity_matrix, placement_matrix, transform_bounds,
+        StaticSurface, Tiki, entity_matrix, placement_matrix, transform_bounds,
     },
     with,
-    world::{Bounds, Camera, MAP_BYTES, Matrix, V3, Vertex, World, dot},
+    world::{Bounds, Camera, MAP_BYTES, Matrix, PvsCache, V3, Vertex, VisScratch, World, WorldAccel, dot},
     world_gpu::{
-        Draw, DrawInstance, DrawSource, Layer, Light, Mesh, PropColors, RtResources, Scene,
-        SkinnedMeshGpu, Uniform,
+        Draw, DrawInstance, DrawSource, Layer, Light, Mesh, PropColors, Scene, SkinnedMeshGpu,
+        Uniform,
     },
 };
 use rayon::prelude::*;
 use std::{
     array,
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
-    ffi::c_char,
+    collections::{HashMap, HashSet},
+    ffi::{CString, c_char},
     ops::Range,
     path::PathBuf,
     ptr,
     sync::Arc,
 };
 
+const LM_SLOT_NONE: u32 = u32::MAX;
+const LM_SLOT_ATLAS: u32 = u32::MAX - 1;
+const ENTITY_SLOT_COUNT: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LightmapAtlasLayout {
+    cols: u32,
+    atlas_w: u32,
+    atlas_h: u32,
+}
+
+impl LightmapAtlasLayout {
+    const TILE_INNER: u32 = 128;
+    const TILE_STRIDE: u32 = 130;
+
+    fn fit(lm_count: usize, max_tex: u32) -> Option<Self> {
+        if lm_count == 0 || max_tex < Self::TILE_STRIDE {
+            return None;
+        }
+        let max_cols = max_tex / Self::TILE_STRIDE;
+        let cols = (lm_count as f64)
+            .sqrt()
+            .ceil()
+            .clamp(1.0, max_cols as f64) as u32;
+        let rows = u32::try_from(lm_count).ok()?.div_ceil(cols);
+        let atlas_w = cols.checked_mul(Self::TILE_STRIDE)?;
+        let atlas_h = rows.checked_mul(Self::TILE_STRIDE)?;
+        (atlas_w <= max_tex && atlas_h <= max_tex).then_some(Self {
+            cols,
+            atlas_w,
+            atlas_h,
+        })
+    }
+
+    #[inline]
+    fn tile_origin(&self, lm_idx: usize) -> (u32, u32) {
+        let idx = lm_idx as u32;
+        (
+            (idx % self.cols) * Self::TILE_STRIDE,
+            (idx / self.cols) * Self::TILE_STRIDE,
+        )
+    }
+
+    #[inline]
+    fn remap_uv(&self, lm_idx: usize, uv: [f32; 2]) -> [f32; 2] {
+        let (ox, oy) = self.tile_origin(lm_idx);
+        let u = (ox as f32 + 1.0 + uv[0].clamp(0.0, 1.0) * Self::TILE_INNER as f32)
+            / self.atlas_w as f32;
+        let v = (oy as f32 + 1.0 + uv[1].clamp(0.0, 1.0) * Self::TILE_INNER as f32)
+            / self.atlas_h as f32;
+        [u, v]
+    }
+
+    fn pack_tile(&self, lm_idx: usize, src_128_rgba: &[u8], dst_atlas: &mut [u8]) {
+        debug_assert_eq!(src_128_rgba.len(), 128 * 128 * 4);
+        let (ox, oy) = self.tile_origin(lm_idx);
+        let atlas_stride = self.atlas_w as usize * 4;
+        let ox_bytes = ox as usize * 4;
+        for dy in 0..Self::TILE_STRIDE as usize {
+            let sy = dy.saturating_sub(1).min(127);
+            let src_row = &src_128_rgba[sy * 128 * 4..(sy + 1) * 128 * 4];
+            let dst_start = (oy as usize + dy) * atlas_stride + ox_bytes;
+            dst_atlas[dst_start..dst_start + 4].copy_from_slice(&src_row[0..4]);
+            dst_atlas[dst_start + 4..dst_start + 4 + 128 * 4].copy_from_slice(src_row);
+            dst_atlas[dst_start + 4 + 128 * 4..dst_start + 4 + 128 * 4 + 4]
+                .copy_from_slice(&src_row[127 * 4..128 * 4]);
+        }
+    }
+}
+
+struct AtlasPlan {
+    vert_lm: Vec<i32>,
+    face_uses_atlas: Vec<bool>,
+    terrain_uses_atlas: Vec<bool>,
+    needs_fallback: Vec<bool>,
+    any_atlas: bool,
+}
+
+fn plan_lightmap_atlas(
+    bsp: &World,
+    kinds: &[crate::sky::SurfaceKind],
+    lm_count: usize,
+    has_tcgen_lm: impl Fn(usize) -> bool,
+) -> AtlasPlan {
+    let mut vert_lm = vec![-1i32; bsp.vertices.len()];
+    let mut face_uses_atlas = vec![false; bsp.faces.len()];
+    let mut terrain_uses_atlas = vec![false; bsp.terrain.len()];
+    let mut needs_fallback = vec![false; lm_count];
+
+    for f in bsp.faces.iter().chain(&bsp.terrain) {
+        if f.indices.is_empty() || kinds[f.shader] == crate::sky::SurfaceKind::Hidden {
+            continue;
+        }
+        let desired = if has_tcgen_lm(f.shader) {
+            -2
+        } else if let Some(lm) = f.lightmap.filter(|&i| i < lm_count) {
+            lm as i32
+        } else {
+            continue;
+        };
+        let slice = &bsp.indices[f.indices.start as usize..f.indices.end as usize];
+        for &vi in slice {
+            let slot = &mut vert_lm[vi as usize];
+            if *slot == -1 {
+                *slot = desired;
+            } else if *slot != desired {
+                *slot = -2;
+            }
+        }
+    }
+
+    for (f, flag) in bsp
+        .faces
+        .iter()
+        .zip(&mut face_uses_atlas)
+        .chain(bsp.terrain.iter().zip(&mut terrain_uses_atlas))
+    {
+        if !f.indices.is_empty()
+            && kinds[f.shader] != crate::sky::SurfaceKind::Hidden
+            && f.lightmap.is_some_and(|i| i < lm_count)
+            && !has_tcgen_lm(f.shader)
+        {
+            *flag = true;
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for (f, flag) in bsp
+            .faces
+            .iter()
+            .zip(&mut face_uses_atlas)
+            .chain(bsp.terrain.iter().zip(&mut terrain_uses_atlas))
+        {
+            if !*flag {
+                continue;
+            }
+            let lm = f.lightmap.unwrap() as i32;
+            let slice = &bsp.indices[f.indices.start as usize..f.indices.end as usize];
+            if slice.iter().any(|&vi| vert_lm[vi as usize] != lm) {
+                *flag = false;
+                changed = true;
+                for &vi in slice {
+                    vert_lm[vi as usize] = -2;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for (f, &uses) in bsp
+        .faces
+        .iter()
+        .zip(&face_uses_atlas)
+        .chain(bsp.terrain.iter().zip(&terrain_uses_atlas))
+    {
+        if !uses
+            && !f.indices.is_empty()
+            && kinds[f.shader] != crate::sky::SurfaceKind::Hidden
+            && let Some(lm) = f.lightmap.filter(|&i| i < lm_count)
+        {
+            needs_fallback[lm] = true;
+        }
+    }
+
+    let any_atlas =
+        face_uses_atlas.iter().any(|&x| x) || terrain_uses_atlas.iter().any(|&x| x);
+    AtlasPlan {
+        vert_lm,
+        face_uses_atlas,
+        terrain_uses_atlas,
+        needs_fallback,
+        any_atlas,
+    }
+}
+
+struct LightmapAtlasBuild {
+    atlas: Option<wgpu::BindGroup>,
+    layout: Option<LightmapAtlasLayout>,
+    face_uses_atlas: Vec<bool>,
+    terrain_uses_atlas: Vec<bool>,
+    maps: Vec<Option<wgpu::BindGroup>>,
+    mesh: Option<Mesh>,
+}
+
+fn build_lightmaps_and_world_mesh<'a>(
+    r: &mut Renderer,
+    bsp: &World,
+    kinds: &[crate::sky::SurfaceKind],
+    shaders: &[i32],
+    lm_count: usize,
+    lm_page: impl Fn(usize) -> Option<&'a [u8]>,
+) -> Result<LightmapAtlasBuild, &'static str> {
+    if let Some(layout) = LightmapAtlasLayout::fit(lm_count, r.ui.gpu.max_texture()) {
+        let plan = plan_lightmap_atlas(bsp, kinds, lm_count, |bsp_sh| {
+            r.shader_meta(shaders[bsp_sh]).has_tcgen_lightmap
+        });
+        if plan.any_atlas {
+            let mut atlas_rgba =
+                vec![255u8; layout.atlas_w as usize * layout.atlas_h as usize * 4];
+            for page in 0..lm_count {
+                let rgba = lm_page(page).ok_or("invalid lightmap page")?;
+                layout.pack_tile(page, rgba, &mut atlas_rgba);
+            }
+            let atlas_tex = r.ui.gpu.create_picture(layout.atlas_w, layout.atlas_h, true);
+            r.ui.gpu.write_picture(&atlas_tex, &atlas_rgba);
+
+            let any_fallback = plan.needs_fallback.iter().any(|&b| b);
+            let mut maps = if any_fallback {
+                vec![None; lm_count]
+            } else {
+                Vec::new()
+            };
+            if any_fallback {
+                for (page, &needed) in plan.needs_fallback.iter().enumerate() {
+                    if needed {
+                        let rgba = lm_page(page).ok_or("invalid lightmap page")?;
+                        let tex = r.ui.gpu.create_picture(128, 128, true);
+                        r.ui.gpu.write_picture(&tex, rgba);
+                        maps[page] = Some(tex.groups.world);
+                    }
+                }
+            }
+
+            let mut gpu_verts = bsp.vertices.clone();
+            for (v, &tag) in gpu_verts.iter_mut().zip(&plan.vert_lm) {
+                if tag >= 0 {
+                    v.lm = layout.remap_uv(tag as usize, v.lm);
+                }
+            }
+            let mesh = Mesh::new(&r.ui.gpu.device, &gpu_verts, &bsp.indices);
+            if mesh.is_none() && !bsp.indices.is_empty() {
+                return Err("world geometry exceeds adapter limit");
+            }
+            return Ok(LightmapAtlasBuild {
+                atlas: Some(atlas_tex.groups.world),
+                layout: Some(layout),
+                face_uses_atlas: plan.face_uses_atlas,
+                terrain_uses_atlas: plan.terrain_uses_atlas,
+                maps,
+                mesh,
+            });
+        }
+    }
+
+    let mut maps = Vec::with_capacity(lm_count);
+    for page in 0..lm_count {
+        let rgba = lm_page(page).ok_or("invalid lightmap page")?;
+        let tex = r.ui.gpu.create_picture(128, 128, true);
+        r.ui.gpu.write_picture(&tex, rgba);
+        maps.push(Some(tex.groups.world));
+    }
+    let mesh = Mesh::new(&r.ui.gpu.device, &bsp.vertices, &bsp.indices);
+    if mesh.is_none() && !bsp.indices.is_empty() {
+        return Err("world geometry exceeds adapter limit");
+    }
+    Ok(LightmapAtlasBuild {
+        atlas: None,
+        layout: None,
+        face_uses_atlas: vec![false; bsp.faces.len()],
+        terrain_uses_atlas: vec![false; bsp.terrain.len()],
+        maps,
+        mesh,
+    })
+}
+
+const WORLD_SH_TRANS: u8 = 0;
+const WORLD_SH_SOLID_BUCKET: u8 = 1;
+const WORLD_SH_ALPHA_BUCKET: u8 = 2;
+const WORLD_SH_SOLID_DEFORM: u8 = 3;
+const WORLD_SH_ALPHA_DEFORM: u8 = 4;
+
+const PROP_KIND_SKIP: u8 = 0;
+const PROP_KIND_SOLID: u8 = 1;
+const PROP_KIND_ALPHA: u8 = 2;
+const PROP_KIND_TRANS: u8 = 3;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+enum WorldPass {
+    SolidOpaque = 0,
+    AlphaTestOpaque = 1,
+    Transparent = 2,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum LmSource {
+    None,
+    Atlas(usize),
+    Page(usize),
+}
+
+impl LmSource {
+    #[inline]
+    fn bucket_slot(self) -> u32 {
+        match self {
+            Self::None => LM_SLOT_NONE,
+            Self::Atlas(_) => LM_SLOT_ATLAS,
+            Self::Page(i) => i as u32,
+        }
+    }
+}
+
+/// Generation-stamped open-addressing hash table mapping `u64 -> u32` with O(1)
+/// per-frame reset (no clearing loop) and a single-multiply Fx mix (no SipHash).
+#[derive(Default)]
+struct FastU64Table {
+    stamp: u32,
+    len: usize,
+    /// `(slot_stamp, val, key)`; `slots.len()` is always 0 or a power of two.
+    slots: Vec<(u32, u32, u64)>,
+}
+
+impl FastU64Table {
+    #[inline]
+    fn hash_key(key: u64) -> usize {
+        let x = (key ^ (key >> 32)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        (x ^ (x >> 32)) as usize
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.len = 0;
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.slots.fill((0, 0, 0));
+            self.stamp = 1;
+        }
+    }
+
+    #[inline]
+    fn contains(&self, key: u64) -> bool {
+        if self.len == 0 || self.slots.is_empty() {
+            return false;
+        }
+        let mask = self.slots.len() - 1;
+        let stamp = self.stamp;
+        let mut idx = Self::hash_key(key) & mask;
+        loop {
+            let (sg, _, sk) = self.slots[idx];
+            if sg != stamp {
+                return false;
+            }
+            if sk == key {
+                return true;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = if self.slots.is_empty() {
+            64
+        } else {
+            self.slots.len() * 2
+        };
+        let old_stamp = self.stamp;
+        let new_stamp = 1u32;
+        let mut new_slots = vec![(0u32, 0u32, 0u64); new_cap];
+        let mask = new_cap - 1;
+        if old_stamp != 0 {
+            for &(sg, val, key) in &self.slots {
+                if sg == old_stamp {
+                    let mut idx = Self::hash_key(key) & mask;
+                    while new_slots[idx].0 == new_stamp {
+                        idx = (idx + 1) & mask;
+                    }
+                    new_slots[idx] = (new_stamp, val, key);
+                }
+            }
+        }
+        self.slots = new_slots;
+        self.stamp = new_stamp;
+    }
+
+    #[inline]
+    fn insert(&mut self, key: u64, val: u32) {
+        if self.stamp == 0 {
+            self.stamp = 1;
+        }
+        if (self.len + 1) * 2 > self.slots.len() {
+            self.grow();
+        }
+        let mask = self.slots.len() - 1;
+        let stamp = self.stamp;
+        let mut idx = Self::hash_key(key) & mask;
+        loop {
+            let slot = &mut self.slots[idx];
+            if slot.0 != stamp {
+                *slot = (stamp, val, key);
+                self.len += 1;
+                return;
+            }
+            if slot.2 == key {
+                slot.1 = val;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn get_or_insert_with(&mut self, key: u64, make: impl FnOnce() -> u32) -> u32 {
+        if self.stamp == 0 {
+            self.stamp = 1;
+        }
+        if !self.slots.is_empty() {
+            let mask = self.slots.len() - 1;
+            let stamp = self.stamp;
+            let mut idx = Self::hash_key(key) & mask;
+            loop {
+                let (sg, val, sk) = self.slots[idx];
+                if sg != stamp {
+                    if (self.len + 1) * 2 <= self.slots.len() {
+                        let new_val = make();
+                        self.slots[idx] = (stamp, new_val, key);
+                        self.len += 1;
+                        return new_val;
+                    }
+                    break;
+                }
+                if sk == key {
+                    return val;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        self.grow();
+        let new_val = make();
+        let mask = self.slots.len() - 1;
+        let stamp = self.stamp;
+        let mut idx = Self::hash_key(key) & mask;
+        while self.slots[idx].0 == stamp {
+            idx = (idx + 1) & mask;
+        }
+        self.slots[idx] = (stamp, new_val, key);
+        self.len += 1;
+        new_val
+    }
+}
+
+#[derive(Clone, Copy)]
+struct WorldFaceNode {
+    dist_key: u32,
+    start: u32,
+    end: u32,
+    next: u32,
+}
+
+#[derive(Clone, Copy)]
+struct WorldBucket {
+    shader: i32,
+    lm: LmSource,
+    min_dist_key: u32,
+    head: u32,
+    count: u32,
+    total_indices: u32,
+}
+
+#[derive(Clone)]
+struct PropSurfaceMeta {
+    mesh_id: u32,
+    shader: i32,
+    indices: Range<u32>,
+    vertex_base: u32,
+    bounds: Bounds,
+}
+
+#[derive(Clone, Copy)]
+struct StaticPropHot {
+    surf_start: u32,
+    surf_end: u32,
+    center: V3,
+}
+
+#[derive(Clone, Copy, Default)]
+struct PropSlotState {
+    stamp: u32,
+    kind: u8,
+    head: u32,
+    count: u32,
+    min_dist_key: u32,
+}
+
+#[derive(Clone, Copy)]
+struct PropInstNode {
+    dist_key: u32,
+    placement_idx: u32,
+    next: u32,
+}
+
+#[derive(Clone, Copy)]
+struct TerrainCullBlock {
+    cx: [f32; 4],
+    cy: [f32; 4],
+    cz: [f32; 4],
+    ex: [f32; 4],
+    ey: [f32; 4],
+    ez: [f32; 4],
+    valid_mask: u8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct SkinnedBatchKey {
+    mesh_id: usize,
+    idx_start: u32,
+    idx_end: u32,
+    shader: i32,
+    shader_time_bits: u32,
+    layer_pass: u8,
+}
+
+impl SkinnedBatchKey {
+    #[inline]
+    fn fast_hash(self) -> usize {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = (self.mesh_id as u64).wrapping_mul(K);
+        h = (h ^ ((u64::from(self.idx_start) << 32) | u64::from(self.idx_end))).wrapping_mul(K);
+        h = (h ^ ((u64::from(self.shader as u32) << 32) | u64::from(self.shader_time_bits)))
+            .wrapping_mul(K);
+        h = (h ^ u64::from(self.layer_pass)).wrapping_mul(K);
+        (h ^ (h >> 32)) as usize
+    }
+}
+
+/// Generation-stamped open-addressing hash table mapping `SkinnedBatchKey -> u32`.
+#[derive(Default)]
+struct FastSkinnedBatchTable {
+    stamp: u32,
+    len: usize,
+    slots: Vec<(u32, u32, SkinnedBatchKey)>,
+}
+
+impl FastSkinnedBatchTable {
+    #[inline]
+    fn reset(&mut self) {
+        self.len = 0;
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.slots.fill((0, 0, SkinnedBatchKey::default()));
+            self.stamp = 1;
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_cap = if self.slots.is_empty() {
+            64
+        } else {
+            self.slots.len() * 2
+        };
+        let old_stamp = self.stamp;
+        let new_stamp = 1u32;
+        let mut new_slots = vec![(0u32, 0u32, SkinnedBatchKey::default()); new_cap];
+        let mask = new_cap - 1;
+        if old_stamp != 0 {
+            for &(sg, val, key) in &self.slots {
+                if sg == old_stamp {
+                    let mut idx = key.fast_hash() & mask;
+                    while new_slots[idx].0 == new_stamp {
+                        idx = (idx + 1) & mask;
+                    }
+                    new_slots[idx] = (new_stamp, val, key);
+                }
+            }
+        }
+        self.slots = new_slots;
+        self.stamp = new_stamp;
+    }
+
+    #[inline]
+    fn get_or_insert_with(&mut self, key: SkinnedBatchKey, make: impl FnOnce() -> u32) -> u32 {
+        if self.stamp == 0 {
+            self.stamp = 1;
+        }
+        if !self.slots.is_empty() {
+            let mask = self.slots.len() - 1;
+            let stamp = self.stamp;
+            let mut idx = key.fast_hash() & mask;
+            loop {
+                let (sg, val, sk) = self.slots[idx];
+                if sg != stamp {
+                    if (self.len + 1) * 2 <= self.slots.len() {
+                        let new_val = make();
+                        self.slots[idx] = (stamp, new_val, key);
+                        self.len += 1;
+                        return new_val;
+                    }
+                    break;
+                }
+                if sk == key {
+                    return val;
+                }
+                idx = (idx + 1) & mask;
+            }
+        }
+        self.grow();
+        let new_val = make();
+        let mask = self.slots.len() - 1;
+        let stamp = self.stamp;
+        let mut idx = key.fast_hash() & mask;
+        while self.slots[idx].0 == stamp {
+            idx = (idx + 1) & mask;
+        }
+        self.slots[idx] = (stamp, new_val, key);
+        self.len += 1;
+        new_val
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SkinnedInst {
+    matrix: Matrix,
+    morph_offset: u32,
+    bone_offset: u32,
+    light_offset: u32,
+}
+
+#[derive(Clone, Copy)]
+struct SkinnedInstNode {
+    dist_key: u32,
+    inst: SkinnedInst,
+    next: u32,
+}
+
+#[derive(Clone, Copy)]
+struct SkinnedBatch {
+    sample_sub_idx: u32,
+    key: SkinnedBatchKey,
+    shader_time: f32,
+    min_dist_key: u32,
+    head: u32,
+    count: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct SceneCapHint {
+    draws: usize,
+    instances: usize,
+    world_merged_indices: usize,
+    dynamic_vertices: usize,
+    dynamic_indices: usize,
+    bones: usize,
+    entity_lights: usize,
+    morph_weights: usize,
+}
+
+#[inline]
+fn update_cap_hint(prev: usize, actual: usize) -> usize {
+    if actual == 0 {
+        if prev == 0 { 0 } else { (prev * 7) / 8 }
+    } else if actual >= prev {
+        actual.saturating_add(actual >> 4)
+    } else {
+        (prev * 15 + actual) / 16
+    }
+}
+
+#[derive(Default)]
+struct DeformScratch {
+    vs: Vec<Vertex>,
+    indices: Vec<u32>,
+    remap: FastU64Table,
+    normals: Vec<V3>,
+    alt_vs: Vec<Vertex>,
+    alt_indices: Vec<u32>,
+}
+
+struct SkinnedCacheState {
+    cache: SkinnedMeshCache,
+    known_keys: FastU64Table,
+}
+
+impl SkinnedCacheState {
+    fn new() -> Self {
+        Self {
+            cache: SkinnedMeshCache::new(),
+            known_keys: FastU64Table::default(),
+        }
+    }
+
+    fn remove(&mut self, t: Tiki) {
+        self.cache.remove(t);
+        self.known_keys.reset();
+    }
+
+    fn clear(&mut self) {
+        self.cache.clear();
+        self.known_keys.reset();
+    }
+}
+
+#[derive(Default)]
+struct EntityLookup {
+    frame_gen: u32,
+    frame_expected_len: usize,
+    frame_slots: Vec<(u32, u32)>,
+    frame_overflow: HashMap<i32, usize>,
+    sub_gen: u32,
+    sub_expected_len: usize,
+    sub_slots: Vec<(u32, u32)>,
+    sub_overflow: HashMap<i32, usize>,
+}
+
+impl EntityLookup {
+    fn reset_frame(&mut self) {
+        self.frame_gen = self.frame_gen.wrapping_add(1);
+        if self.frame_gen == 0 {
+            self.frame_slots.fill((0, 0));
+            self.frame_gen = 1;
+        }
+        self.frame_overflow.clear();
+        self.frame_expected_len = 0;
+    }
+
+    fn reset_sub(&mut self) {
+        self.sub_gen = self.sub_gen.wrapping_add(1);
+        if self.sub_gen == 0 {
+            self.sub_slots.fill((0, 0));
+            self.sub_gen = 1;
+        }
+        self.sub_overflow.clear();
+        self.sub_expected_len = 0;
+    }
+
+    #[inline]
+    fn sync_frame(&mut self, current_len: usize) {
+        if current_len == 0 || current_len < self.frame_expected_len {
+            self.reset_frame();
+        }
+    }
+
+    #[inline]
+    fn sync_sub(&mut self, current_len: usize) {
+        if current_len == 0 || current_len < self.sub_expected_len {
+            self.reset_sub();
+        }
+    }
+
+    #[inline]
+    fn record_frame(&mut self, entity_number: i32, frame_idx: usize) {
+        if self.frame_gen == 0 {
+            self.frame_gen = 1;
+        }
+        if (0..ENTITY_SLOT_COUNT as i32).contains(&entity_number) {
+            if self.frame_slots.len() < ENTITY_SLOT_COUNT {
+                self.frame_slots.resize(ENTITY_SLOT_COUNT, (0, 0));
+            }
+            let slot = &mut self.frame_slots[entity_number as usize];
+            if slot.0 != self.frame_gen {
+                *slot = (self.frame_gen, frame_idx as u32);
+            }
+        } else {
+            self.frame_overflow.entry(entity_number).or_insert(frame_idx);
+        }
+        self.frame_expected_len = frame_idx + 1;
+    }
+
+    #[inline]
+    fn record_sub(&mut self, entity_number: i32, sub_idx: usize) {
+        if self.sub_gen == 0 {
+            self.sub_gen = 1;
+        }
+        if (0..ENTITY_SLOT_COUNT as i32).contains(&entity_number) {
+            if self.sub_slots.len() < ENTITY_SLOT_COUNT {
+                self.sub_slots.resize(ENTITY_SLOT_COUNT, (0, 0));
+            }
+            let slot = &mut self.sub_slots[entity_number as usize];
+            if slot.0 != self.sub_gen {
+                *slot = (self.sub_gen, sub_idx as u32);
+            }
+        } else {
+            self.sub_overflow.entry(entity_number).or_insert(sub_idx);
+        }
+        self.sub_expected_len = sub_idx + 1;
+    }
+
+    #[inline]
+    fn find_frame(&self, entity_number: i32, current_len: usize) -> Option<Option<usize>> {
+        if current_len != self.frame_expected_len {
+            return None;
+        }
+        if (0..ENTITY_SLOT_COUNT as i32).contains(&entity_number) {
+            let found = self
+                .frame_slots
+                .get(entity_number as usize)
+                .filter(|&&(g, _)| g == self.frame_gen && g != 0)
+                .map(|&(_, idx)| idx as usize);
+            Some(found)
+        } else {
+            Some(self.frame_overflow.get(&entity_number).copied())
+        }
+    }
+
+    #[inline]
+    fn find_sub(&self, entity_number: i32, current_len: usize) -> Option<Option<usize>> {
+        if current_len != self.sub_expected_len {
+            return None;
+        }
+        if (0..ENTITY_SLOT_COUNT as i32).contains(&entity_number) {
+            let found = self
+                .sub_slots
+                .get(entity_number as usize)
+                .filter(|&&(g, _)| g == self.sub_gen && g != 0)
+                .map(|&(_, idx)| idx as usize);
+            Some(found)
+        } else {
+            Some(self.sub_overflow.get(&entity_number).copied())
+        }
+    }
+}
+
+#[derive(Default)]
+struct RenderScratch {
+    pvs_cache: PvsCache,
+    vis: VisScratch,
+    lighting_cache: crate::lighting::ModelLightingCache,
+    mark_scratch: crate::marks::MarkScratch,
+    sky_submission: Submission,
+    cap_hints: [SceneCapHint; 3],
+    vis_faces: Vec<usize>,
+    vis_props: Vec<usize>,
+    vis_deformed: Vec<usize>,
+    world_stamp: u32,
+    world_shader_cache: Vec<(u32, u8)>,
+    world_direct_slots: Vec<(u32, u32)>,
+    world_page_map: FastU64Table,
+    world_buckets: Vec<WorldBucket>,
+    world_face_nodes: Vec<WorldFaceNode>,
+    active_solid_world_buckets: Vec<u32>,
+    active_alpha_world_buckets: Vec<u32>,
+    face_sort_buf: Vec<(u32, u32, u32)>,
+    prop_stamp: u32,
+    prop_slots: Vec<PropSlotState>,
+    prop_inst_nodes: Vec<PropInstNode>,
+    active_solid_prop_surfs: Vec<u32>,
+    active_alpha_prop_surfs: Vec<u32>,
+    prop_sort_buf: Vec<(u32, u32)>,
+    skinned_batch_table: FastSkinnedBatchTable,
+    skinned_batches: Vec<SkinnedBatch>,
+    skinned_inst_nodes: Vec<SkinnedInstNode>,
+    active_skinned_batches: [Vec<u32>; 4],
+    skinned_sort_buf: Vec<(u32, SkinnedInst)>,
+    other_solid_world: Vec<Surface>,
+    other_alpha_world: Vec<Surface>,
+    trans_world: Vec<Surface>,
+    vm_solid: Vec<Surface>,
+    vm_alpha: Vec<Surface>,
+    vm_trans: Vec<Surface>,
+    dynamic_staging_indices: Vec<u32>,
+    deform_scratch: DeformScratch,
+}
+
+impl RenderScratch {
+    fn reset_map(&mut self) {
+        self.pvs_cache.invalidate();
+        self.lighting_cache.clear();
+        self.cap_hints = Default::default();
+    }
+
+    fn begin_render(&mut self) {
+        self.vis_faces.clear();
+        self.vis_props.clear();
+        self.vis_deformed.clear();
+
+        self.world_stamp = self.world_stamp.wrapping_add(1);
+        if self.world_stamp == 0 {
+            self.world_shader_cache.fill((0, 0));
+            self.world_direct_slots.fill((0, 0));
+            self.world_stamp = 1;
+        }
+        self.world_page_map.reset();
+        self.world_buckets.clear();
+        self.world_face_nodes.clear();
+        self.active_solid_world_buckets.clear();
+        self.active_alpha_world_buckets.clear();
+
+        self.prop_stamp = self.prop_stamp.wrapping_add(1);
+        if self.prop_stamp == 0 {
+            self.prop_slots.fill(PropSlotState::default());
+            self.prop_stamp = 1;
+        }
+        self.prop_inst_nodes.clear();
+        self.active_solid_prop_surfs.clear();
+        self.active_alpha_prop_surfs.clear();
+
+        self.skinned_batch_table.reset();
+        self.skinned_batches.clear();
+        self.skinned_inst_nodes.clear();
+        for list in &mut self.active_skinned_batches {
+            list.clear();
+        }
+
+        self.other_solid_world.clear();
+        self.other_alpha_world.clear();
+        self.trans_world.clear();
+        self.vm_solid.clear();
+        self.vm_alpha.clear();
+        self.vm_trans.clear();
+        self.dynamic_staging_indices.clear();
+    }
+}
+
 thread_local! {
-    static SKINNED_CACHE: RefCell<SkinnedMeshCache> = RefCell::new(SkinnedMeshCache::new());
+    static SKINNED_CACHE: RefCell<SkinnedCacheState> = RefCell::new(SkinnedCacheState::new());
     static TIKI_BY_PTR: RefCell<HashMap<usize, Tiki>> = RefCell::new(HashMap::new());
+    static RENDER_SCRATCH: RefCell<RenderScratch> = RefCell::new(RenderScratch::default());
+    static ENTITY_LOOKUP: RefCell<EntityLookup> = RefCell::new(EntityLookup::default());
 }
 
 struct StaticPropPlacement {
     mesh_id: usize,
     matrix: Matrix,
-    world_bounds: Bounds,
     color_offset: u32,
 }
 
@@ -60,26 +963,37 @@ struct DeformedProp {
 
 pub struct Map {
     pub bsp: World,
-    rt: Option<Arc<RtResources>>,
-    rt_attempted: bool,
-    rt_cache_source: Option<(PathBuf, [u8; 32])>,
-    probe_faces: [Option<image::RgbaImage>; 6],
-    rt_materials: Vec<[[f32; 4]; 2]>,
+    accel: WorldAccel,
     mesh: Option<Mesh>,
     shaders: Vec<i32>,
-    maps: Vec<wgpu::BindGroup>,
+    bsp_shader_canon: Vec<u32>,
+    lightmap_atlas: Option<wgpu::BindGroup>,
+    lightmap_layout: Option<LightmapAtlasLayout>,
+    face_uses_atlas: Vec<bool>,
+    terrain_uses_atlas: Vec<bool>,
+    terrain_cull: Vec<TerrainCullBlock>,
+    inline_model_bounds: Vec<Option<Bounds>>,
+    maps: Vec<Option<wgpu::BindGroup>>,
     static_meshes: StaticMeshCache,
+    prop_surfaces: Vec<PropSurfaceMeta>,
+    static_prop_hot: Vec<StaticPropHot>,
     static_props: Vec<StaticPropPlacement>,
     deformed_props: Vec<DeformedProp>,
     prop_colors: Option<PropColors>,
-    prop_color_cpu: Vec<u32>,
     kinds: Vec<crate::sky::SurfaceKind>,
-    skies: HashMap<usize, Sky>,
+    skybox_mesh: Option<Mesh>,
+    skies: Vec<Sky>,
+    sky_for_shader: Vec<u32>,
     portals: Vec<bool>,
+}
+struct SkyClouds {
+    parms: crate::sky::SkyParms,
+    shader: i32,
+    mesh: Option<(Mesh, u32)>,
 }
 struct Sky {
     faces: [Option<i32>; 6],
-    clouds: Option<(crate::sky::SkyParms, i32)>,
+    clouds: Option<SkyClouds>,
 }
 #[derive(Clone, Copy)]
 pub struct SpriteModel {
@@ -96,10 +1010,6 @@ struct Sprite {
     scale: f32,
     color: [u8; 4],
 }
-struct Polygon {
-    shader: i32,
-    vertices: Vec<Vertex>,
-}
 struct Swipe {
     time: f32,
     life: f32,
@@ -107,12 +1017,16 @@ struct Swipe {
     points: Vec<(V3, V3, f32)>,
 }
 struct SkinnedSubmission {
+    mesh_id: usize,
     gpu: SkinnedMeshGpu,
-    passes: Vec<(Range<u32>, i32)>,
+    pass_start: u32,
+    pass_end: u32,
     matrix: Matrix,
     world_bounds: Bounds,
     bone_offset: u32,
     bone_count: u32,
+    morph_offset: u32,
+    morph_count: u32,
     light_offset: u32,
     shader_rgba: [u8; 4],
     renderfx: i32,
@@ -120,45 +1034,68 @@ struct SkinnedSubmission {
 }
 #[derive(Default)]
 pub struct Submission {
-    polys: Vec<Polygon>,
+    polys: Vec<(i32, Range<u32>)>,
+    poly_verts: Vec<Vertex>,
     terrain_marks: crate::marks::TerrainMarks,
     swipes: Vec<Swipe>,
     active_swipe: Option<Swipe>,
     entities: Vec<usize>,
     models: Vec<(crate::tiki::Batch, i32, [u8; 4])>,
     skinned_models: Vec<SkinnedSubmission>,
+    skinned_passes: Vec<(u32, u32, i32)>,
+    skinned_pass_scratch: Vec<(Range<u32>, i32)>,
     bones: Vec<GpuBone>,
     entity_lights: Vec<GpuEntityLighting>,
+    morph_weights: Vec<f32>,
     sprites: Vec<Sprite>,
     lights: Vec<Light>,
     verts: usize,
 }
+impl Submission {
+    pub fn clear(&mut self) {
+        self.polys.clear();
+        self.poly_verts.clear();
+        self.terrain_marks.clear();
+        self.swipes.clear();
+        self.active_swipe = None;
+        self.entities.clear();
+        self.models.clear();
+        self.skinned_models.clear();
+        self.skinned_passes.clear();
+        self.skinned_pass_scratch.clear();
+        self.bones.clear();
+        self.entity_lights.clear();
+        self.morph_weights.clear();
+        self.sprites.clear();
+        self.lights.clear();
+        self.verts = 0;
+    }
+}
 enum SurfaceSource {
     World,
     Dynamic,
-    DynamicTransformed {
-        matrix: Matrix,
-    },
     InlineModel {
         matrix: Matrix,
     },
     StaticProp {
         mesh: Mesh,
-        instances: Vec<(Matrix, u32)>,
+        vertex_base: u32,
+        matrix: Matrix,
+        color_offset: u32,
     },
     Skinned {
         mesh: SkinnedMeshGpu,
         matrix: Matrix,
+        morph_offset: u32,
         bone_offset: u32,
         light_offset: u32,
     },
 }
 struct Surface {
-    bsp_shader: Option<usize>,
     shader_start: f32,
     range: Range<u32>,
     shader: i32,
-    lm: Option<usize>,
+    lm: LmSource,
     layer: Layer,
     source: SurfaceSource,
     cull_override: Option<CullMode>,
@@ -167,12 +1104,206 @@ struct Surface {
     distance: f32,
 }
 
+fn build_bsp_shader_canon(kinds: &[crate::sky::SurfaceKind], shaders: &[i32]) -> Vec<u32> {
+    let mut first_by_handle: HashMap<i32, u32> = HashMap::with_capacity(shaders.len());
+    let mut canon = Vec::with_capacity(shaders.len());
+    for (i, (&kind, &handle)) in kinds.iter().zip(shaders).enumerate() {
+        if kind == crate::sky::SurfaceKind::OpaqueCandidate {
+            let id = *first_by_handle.entry(handle).or_insert(i as u32);
+            canon.push(id);
+        } else {
+            canon.push(i as u32);
+        }
+    }
+    canon
+}
+
+fn build_prop_surface_entries<'a>(
+    use_mega: bool,
+    meshes: impl IntoIterator<Item = (bool, u32, &'a [StaticSurface])>,
+) -> (Vec<PropSurfaceMeta>, Vec<Range<u32>>) {
+    let mut surfaces = Vec::new();
+    let mut mesh_ranges = Vec::new();
+    for (mesh_id, (has_fallback_gpu, vertex_base, mesh_surfs)) in meshes.into_iter().enumerate() {
+        let start = surfaces.len() as u32;
+        if use_mega || has_fallback_gpu {
+            for surf in mesh_surfs {
+                let range = if use_mega {
+                    &surf.mega_indices
+                } else {
+                    &surf.indices
+                };
+                if !range.is_empty() {
+                    surfaces.push(PropSurfaceMeta {
+                        mesh_id: mesh_id as u32,
+                        shader: surf.shader,
+                        indices: range.clone(),
+                        vertex_base: if use_mega { vertex_base } else { 0 },
+                        bounds: surf.bounds,
+                    });
+                }
+            }
+        }
+        let end = surfaces.len() as u32;
+        mesh_ranges.push(start..end);
+    }
+    (surfaces, mesh_ranges)
+}
+
+fn build_prop_surface_table(
+    static_meshes: &StaticMeshCache,
+) -> (Vec<PropSurfaceMeta>, Vec<Range<u32>>) {
+    let use_mega = static_meshes.mega_mesh().is_some();
+    build_prop_surface_entries(
+        use_mega,
+        static_meshes
+            .meshes()
+            .iter()
+            .map(|m| (m.gpu.is_some(), m.vertex_base, m.surfaces.as_slice())),
+    )
+}
+
+fn build_static_prop_hot(
+    static_props: &[StaticPropPlacement],
+    prop_bounds: &[Bounds],
+    mesh_surf_ranges: &[Range<u32>],
+) -> Vec<StaticPropHot> {
+    static_props
+        .iter()
+        .zip(prop_bounds)
+        .map(|(p, b)| {
+            let range = mesh_surf_ranges
+                .get(p.mesh_id)
+                .cloned()
+                .unwrap_or(0..0);
+            StaticPropHot {
+                surf_start: range.start,
+                surf_end: range.end,
+                center: [
+                    (b.0[0] + b.1[0]) * 0.5,
+                    (b.0[1] + b.1[1]) * 0.5,
+                    (b.0[2] + b.1[2]) * 0.5,
+                ],
+            }
+        })
+        .collect()
+}
+
+fn build_terrain_cull_blocks(
+    terrain: &[crate::world::Face],
+    kinds: &[crate::sky::SurfaceKind],
+) -> Vec<TerrainCullBlock> {
+    let block_count = terrain.len().div_ceil(4);
+    let mut blocks = Vec::with_capacity(block_count);
+    for chunk in terrain.chunks(4) {
+        let mut cx = [f32::NAN; 4];
+        let mut cy = [f32::NAN; 4];
+        let mut cz = [f32::NAN; 4];
+        let mut ex = [f32::NAN; 4];
+        let mut ey = [f32::NAN; 4];
+        let mut ez = [f32::NAN; 4];
+        let mut valid_mask = 0u8;
+        for (lane, f) in chunk.iter().enumerate() {
+            let kind = kinds[f.shader];
+            if kind != crate::sky::SurfaceKind::Hidden
+                && (!f.indices.is_empty() || kind == crate::sky::SurfaceKind::Sky)
+            {
+                let b = f.bounds;
+                cx[lane] = (b.0[0] + b.1[0]) * 0.5;
+                cy[lane] = (b.0[1] + b.1[1]) * 0.5;
+                cz[lane] = (b.0[2] + b.1[2]) * 0.5;
+                ex[lane] = (b.1[0] - b.0[0]) * 0.5;
+                ey[lane] = (b.1[1] - b.0[1]) * 0.5;
+                ez[lane] = (b.1[2] - b.0[2]) * 0.5;
+                valid_mask |= 1u8 << lane;
+            }
+        }
+        blocks.push(TerrainCullBlock {
+            cx,
+            cy,
+            cz,
+            ex,
+            ey,
+            ez,
+            valid_mask,
+        });
+    }
+    blocks
+}
+
+fn build_inline_model_bounds(
+    bsp: &World,
+    kinds: &[crate::sky::SurfaceKind],
+) -> Vec<Option<Bounds>> {
+    bsp.models
+        .iter()
+        .map(|faces| {
+            let mut mins = [f32::INFINITY; 3];
+            let mut maxs = [f32::NEG_INFINITY; 3];
+            let mut any = false;
+            for fi in faces.clone() {
+                let f = &bsp.faces[fi];
+                if f.indices.is_empty() || kinds[f.shader] == crate::sky::SurfaceKind::Hidden {
+                    continue;
+                }
+                any = true;
+                for k in 0..3 {
+                    mins[k] = mins[k].min(f.bounds.0[k]);
+                    maxs[k] = maxs[k].max(f.bounds.1[k]);
+                }
+            }
+            any.then_some(Bounds(mins, maxs))
+        })
+        .collect()
+}
+
+fn pack_skies(
+    bsp_shader_count: usize,
+    entries: impl IntoIterator<Item = (usize, Sky)>,
+) -> (Vec<Sky>, Vec<u32>) {
+    let mut skies = Vec::new();
+    let mut sky_for_shader = vec![u32::MAX; bsp_shader_count];
+    for (bsp_sh, sky) in entries {
+        if bsp_sh < bsp_shader_count {
+            let slot = skies.len() as u32;
+            skies.push(sky);
+            sky_for_shader[bsp_sh] = slot;
+        }
+    }
+    (skies, sky_for_shader)
+}
+
 fn transform_point(m: Matrix, p: V3) -> V3 {
     [
         m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
         m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
         m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
     ]
+}
+
+/// Center-extent affine AABB transform (18 multiplies instead of 8-corner 72 multiplies),
+/// mathematically identical to `tiki::transform_bounds`.
+#[inline]
+fn transform_bounds_fast(local: Bounds, m: Matrix) -> Bounds {
+    if local.0[0] > local.1[0] || local.0[1] > local.1[1] || local.0[2] > local.1[2] {
+        return local;
+    }
+    let cx = (local.0[0] + local.1[0]) * 0.5;
+    let cy = (local.0[1] + local.1[1]) * 0.5;
+    let cz = (local.0[2] + local.1[2]) * 0.5;
+    let ex = (local.1[0] - local.0[0]) * 0.5;
+    let ey = (local.1[1] - local.0[1]) * 0.5;
+    let ez = (local.1[2] - local.0[2]) * 0.5;
+
+    let wcx = m[0][0] * cx + m[1][0] * cy + m[2][0] * cz + m[3][0];
+    let wcy = m[0][1] * cx + m[1][1] * cy + m[2][1] * cz + m[3][1];
+    let wcz = m[0][2] * cx + m[1][2] * cy + m[2][2] * cz + m[3][2];
+
+    let wex = m[0][0].abs() * ex + m[1][0].abs() * ey + m[2][0].abs() * ez;
+    let wey = m[0][1].abs() * ex + m[1][1].abs() * ey + m[2][1].abs() * ez;
+    let wez = m[0][2].abs() * ex + m[1][2].abs() * ey + m[2][2].abs() * ez;
+
+    Bounds([wcx - wex, wcy - wey, wcz - wez], [wcx + wex, wcy + wey, wcz + wez])
 }
 
 fn translation_matrix(delta: V3) -> Matrix {
@@ -202,238 +1333,54 @@ fn normalize(v: V3) -> Option<V3> {
     }
 }
 
-fn material_for(r: &Renderer, shader: i32) -> Option<crate::cache::MaterialRef<'_>> {
-    let name = r.ui.texture(shader).name.to_str().ok()?;
-    let key = assets::shader_key(name);
-    if let Some(target) = r.shader_remaps.get(&key)
-        && let Some(mat) = r.materials.get(target)
+#[inline]
+fn classify_world_pass(r: &Renderer, shader: i32, blend_override: Option<Blend>) -> WorldPass {
+    if blend_override.is_some_and(|b| b != Blend::OPAQUE)
+        || (blend_override.is_none() && r.shader_meta(shader).transparent)
     {
-        return Some(mat);
+        return WorldPass::Transparent;
     }
-    r.materials.get(&key)
-}
-
-fn has_any_deform(r: &Renderer, shader: i32) -> bool {
-    r.autosprites.contains(&shader)
-        || material_for(r, shader).is_some_and(|m| !m.deforms.is_empty())
-}
-
-fn has_cpu_deform(r: &Renderer, shader: i32) -> bool {
-    r.autosprites.contains(&shader)
-        || material_for(r, shader)
-            .is_some_and(|m| m.deforms.iter().any(|d| !matches!(d, Deform::Move { .. })))
-}
-
-fn transparent_shader(r: &Renderer, shader: i32) -> bool {
-    r.ui.stages
-        .get(&shader)
+    let alpha_test = r
+        .shader_stages(shader)
         .and_then(|st| st.first())
-        .is_some_and(|st| st.definition.blend != Blend::OPAQUE)
+        .map_or(AlphaTest::None, |st| st.definition.test);
+    if alpha_test == AlphaTest::None {
+        WorldPass::SolidOpaque
+    } else {
+        WorldPass::AlphaTestOpaque
+    }
 }
 
-fn diffuse_group(r: &Renderer, h: i32) -> &wgpu::BindGroup {
-    let tex = r.ui.texture(h);
-    if h > 0
-        && let Ok(name) = tex.name.to_str()
-        && let Some(slot) = name
-            .strip_prefix("*scratch")
-            .or_else(|| name.strip_prefix("scratchImage"))
-            .and_then(|s| s.parse::<i32>().ok())
-        && let Some(groups) = r.ui.cinematic_groups(slot)
-    {
-        return &groups.world;
+#[inline]
+fn eval_move_deform(deforms: &[Deform], seconds: f64) -> V3 {
+    let mut delta = [0.0f32; 3];
+    for deform in deforms {
+        if let Deform::Move { dir, wave } = *deform {
+            let scale = wave.eval(seconds);
+            for k in 0..3 {
+                delta[k] += dir[k] * scale;
+            }
+        }
     }
-    &tex.group.world
+    delta
 }
 
-fn world_bvh(r: &Renderer, map: &Map) -> Bvh {
-    let bsp = &map.bsp;
-    let mut triangles = Vec::new();
-    let mut props_kept = 0usize;
-    let mut props_filtered = 0usize;
-    let is_caster = |shader, name: &str, flags, contents| {
-        let foliage = rt_bvh::is_foliage(name, flags, contents);
-        let opaque =
-            r.ui.stages
-                .get(&shader)
-                .and_then(|st| st.first())
-                .is_none_or(|s| {
-                    if s.definition.test == AlphaTest::None {
-                        s.definition.blend == Blend::OPAQUE
-                    } else {
-                        foliage
-                    }
-                });
-        (rt_bvh::casts_shadow(name, flags, contents, opaque), foliage)
-    };
-    for f in bsp.faces.iter().chain(&bsp.terrain) {
-        let i = f.shader;
-        if map.kinds[i] != crate::sky::SurfaceKind::OpaqueCandidate {
-            continue;
-        }
-        let shader = map.shaders[i];
-        let name = &bsp.shaders[i];
-        let flags = bsp.shader_flags[i];
-        let contents = bsp.shader_contents[i];
-        let (casts, foliage) = is_caster(shader, name, flags, contents);
-        if !casts {
-            continue;
-        }
-        let albedo = r.ui.texture(shader).albedo;
-        for indices in bsp.indices[f.indices.start as usize..f.indices.end as usize]
-            .as_chunks::<3>()
-            .0
-        {
-            let vertices = indices.map(|idx| &bsp.vertices[idx as usize]);
-            let lighting: V3 = if let Some(lm) = f.lightmap {
-                let uv = array::from_fn(|k| vertices.iter().map(|v| v.lm[k]).sum::<f32>() / 3.);
-                rt_bvh::sample_lightmap_rgb(&bsp.maps, lm, uv)
-            } else {
-                array::from_fn(|k| {
-                    vertices.iter().map(|v| f32::from(v.color[k])).sum::<f32>() / (3. * 255.)
-                })
-            };
-            let [a, b, c] = vertices.map(|v| v.xyz);
-            if let Some(tri) =
-                rt_bvh::triangle(a, b, c, array::from_fn(|k| albedo[k] * lighting[k]), flags)
-            {
-                if foliage && !rt_bvh::prop_casts(&tri) {
-                    continue;
-                }
-                triangles.push(tri);
-            }
-        }
-    }
-    for placement in &map.static_props {
-        let Some(mesh) = map.static_meshes.get(placement.mesh_id) else {
-            continue;
-        };
-        if mesh.vertices.is_empty() || mesh.indices.is_empty() {
-            continue;
-        }
-        for surf in &mesh.surfaces {
-            let name = r.ui.texture(surf.shader).name.to_str().unwrap_or_default();
-            let (casts, _) = is_caster(surf.shader, name, 0, 0);
-            if !casts {
-                continue;
-            }
-            let albedo = r.ui.texture(surf.shader).albedo;
-            let Some(surf_indices) = mesh
-                .indices
-                .get(surf.indices.start as usize..surf.indices.end as usize)
-            else {
-                continue;
-            };
-            for indices in surf_indices.as_chunks::<3>().0 {
-                let Some(verts) = (|| {
-                    Some([
-                        mesh.vertices.get(indices[0] as usize)?,
-                        mesh.vertices.get(indices[1] as usize)?,
-                        mesh.vertices.get(indices[2] as usize)?,
-                    ])
-                })() else {
-                    continue;
-                };
-                let lighting: V3 = if placement.color_offset != BakedColorTable::NONE {
-                    let mut sum = [0.; 3];
-                    for &idx in indices {
-                        let color = map
-                            .prop_color_cpu
-                            .get(placement.color_offset as usize + idx as usize)
-                            .copied()
-                            .map(u32::to_le_bytes)
-                            .unwrap_or([255; 4]);
-                        for k in 0..3 {
-                            sum[k] += f32::from(color[k]);
-                        }
-                    }
-                    sum.map(|s| s / (3. * 255.))
-                } else {
-                    array::from_fn(|k| {
-                        verts.iter().map(|v| f32::from(v.color[k])).sum::<f32>() / (3. * 255.)
-                    })
-                };
-                let [a, b, c] = verts.map(|v| transform_point(placement.matrix, v.xyz));
-                if let Some(tri) =
-                    rt_bvh::triangle(a, b, c, array::from_fn(|k| albedo[k] * lighting[k]), 0)
-                {
-                    if !rt_bvh::prop_casts(&tri) {
-                        props_filtered += 1;
-                        continue;
-                    }
-                    props_kept += 1;
-                    triangles.push(tri);
-                }
-            }
-        }
-    }
-    crate::log(&format!(
-        "wgpu rt casters: {} BSP/terrain, {props_kept} static prop, {props_filtered} small prop triangles filtered\n",
-        triangles.len() - props_kept
-    ));
-    Bvh::build(triangles)
+/// Non-negative squared Euclidean distance encoded as an order-preserving IEEE 754 `u32` key.
+#[inline]
+fn dist_sq_key(center: V3, eye: V3) -> u32 {
+    let dx = center[0] - eye[0];
+    let dy = center[1] - eye[1];
+    let dz = center[2] - eye[2];
+    (dx * dx + dy * dy + dz * dz).to_bits()
 }
 
-fn ensure_map_rt(r: &mut Renderer) {
-    let needs_build = r.map.as_ref().is_some_and(|m| !m.rt_attempted);
-    if !needs_build {
-        return;
-    }
-    // If the map was warm-loaded with r_wgpu_rt == 0, lazily reload the CPU RT geometry
-    // and lightmaps from .mcache so toggling r_wgpu_rt 1 at runtime works seamlessly.
-    if let Some(map) = r.map.as_mut()
-        && map.bsp.maps.is_empty()
-        && let Some((ref cache_path, config_hash)) = map.rt_cache_source
-        && let Some(supp) = crate::cache::load_rt_supplement(cache_path, config_hash)
-    {
-        map.bsp.maps = supp.lightmaps_rgb;
-        map.probe_faces = supp.probe_faces;
-        map.prop_color_cpu = supp.prop_color_cpu;
-        for (mesh, (vs, idxs)) in map
-            .static_meshes
-            .meshes_mut()
-            .iter_mut()
-            .zip(supp.static_mesh_cpu)
-        {
-            mesh.vertices = vs;
-            mesh.indices = idxs;
-        }
-    }
-    let (bvh, sky_env, elapsed_ms) = {
-        let map = r.map.as_ref().unwrap();
-        let start = std::time::Instant::now();
-        let sky_env = rt_bvh::build_sky_environment(
-            map.bsp.lighting.sun(),
-            &map.probe_faces.each_ref().map(Option::as_ref),
-            map.bsp.lighting.fog_color,
-        );
-        let bvh = world_bvh(r, map);
-        (bvh, sky_env, start.elapsed().as_secs_f64() * 1000.)
-    };
-    crate::log(&format!(
-        "wgpu rt: {} tris, {} BVH nodes in {:.1} ms\n",
-        bvh.real_tris,
-        if bvh.is_empty() { 0 } else { bvh.nodes.len() },
-        elapsed_ms
-    ));
-    let rt = {
-        let gpu = &r.ui.gpu;
-        match RtResources::new(&gpu.device, &gpu.queue, &gpu.world.rt_layout, bvh, sky_env) {
-            Ok(rt) => Some(Arc::new(rt)),
-            Err(error) => {
-                crate::log(&format!("wgpu rt disabled for this map: {error}\n"));
-                None
-            }
-        }
-    };
-    if let Some(map) = r.map.as_mut() {
-        map.rt_attempted = true;
-        map.rt = rt;
-        map.bsp.maps = Vec::new();
-        map.probe_faces = Default::default();
-        map.prop_color_cpu = Vec::new();
-        map.static_meshes.drop_cpu_geometry();
-    }
+/// Non-negative squared Euclidean distance from an AABB center to `eye` as an order-preserving `u32`.
+#[inline]
+fn bounds_dist_sq_key(b: Bounds, eye: V3) -> u32 {
+    let dx = (b.0[0] + b.1[0]) * 0.5 - eye[0];
+    let dy = (b.0[1] + b.1[1]) * 0.5 - eye[1];
+    let dz = (b.0[2] + b.1[2]) * 0.5 - eye[2];
+    (dx * dx + dy * dy + dz * dz).to_bits()
 }
 
 fn is_builtin_white(path: &str) -> bool {
@@ -541,7 +1488,6 @@ fn prewarm_tcache(r: &mut Renderer, ri: &RefImport, cache_key: &WorldCacheKey) -
                 groups: pic.groups,
                 logical_w: entry.logical_w,
                 logical_h: entry.logical_h,
-                albedo: entry.average_rgb,
                 bytes: pic.bytes,
                 claimed: false,
             },
@@ -564,18 +1510,9 @@ fn load_world_from_mcache(
     load_start: std::time::Instant,
 ) -> Result<(), &'static str> {
     let timing = r.timing;
-    let rt_enabled = r.rt_settings().0 != 0;
     let device = r.ui.gpu.device.clone();
 
-    let world_verts = mcache.world_vertices().ok_or("invalid mcache vertices")?;
-    let world_indices = mcache.world_indices().ok_or("invalid mcache indices")?;
-    let mesh = Mesh::new(&device, &world_verts, &world_indices);
-    if mesh.is_none() && !world_indices.is_empty() {
-        return Err("world geometry exceeds adapter limit");
-    }
-    let mut bsp = mcache
-        .build_world(rt_enabled)
-        .ok_or("invalid mcache world")?;
+    let mut bsp = mcache.build_world().ok_or("invalid mcache world")?;
     if !external.is_null() && !bsp.vis.is_empty() {
         let len = bsp.vis.len();
         bsp.vis
@@ -677,7 +1614,6 @@ fn load_world_from_mcache(
                 groups: pic.groups,
                 logical_w: entry.logical_w,
                 logical_h: entry.logical_h,
-                albedo: entry.average_rgb,
                 bytes: pic.bytes,
                 claimed: false,
             },
@@ -697,8 +1633,7 @@ fn load_world_from_mcache(
         let idxs = mcache
             .static_mesh_indices(cmesh)
             .ok_or("invalid mcache prop indices")?;
-        let gpu = Mesh::new(&device, &vs, &idxs);
-        let surfaces: Vec<TikiSurface> = cmesh
+        let surfaces: Vec<StaticSurface> = cmesh
             .surfaces
             .iter()
             .map(|s| {
@@ -706,8 +1641,9 @@ fn load_world_from_mcache(
                     Some(name) => r.shader(ri, name),
                     None => s.override_handle,
                 };
-                TikiSurface {
+                StaticSurface {
                     indices: s.indices.clone(),
+                    mega_indices: 0..0,
                     bounds: s.bounds,
                     shader: handle,
                 }
@@ -716,41 +1652,30 @@ fn load_world_from_mcache(
         static_meshes.push_prebuilt(
             cmesh.model_key.clone(),
             StaticMesh {
-                gpu,
-                vertices: if rt_enabled {
-                    vs.into_owned()
-                } else {
-                    Vec::new()
-                },
-                indices: if rt_enabled {
-                    idxs.into_owned()
-                } else {
-                    Vec::new()
-                },
+                gpu: None,
+                vertices: vs.into_owned(),
+                indices: idxs.into_owned(),
                 vertex_count: cmesh.vertex_count as usize,
+                vertex_base: 0,
                 bounds: cmesh.bounds,
                 surfaces,
             },
         );
     }
+    static_meshes.build_mega_mesh(&device);
+    static_meshes.drop_cpu_geometry();
     let prop_colors_slice = mcache.prop_colors().ok_or("invalid mcache prop colors")?;
     let prop_colors = PropColors::new(&device, &prop_colors_slice);
-    let prop_color_cpu = if rt_enabled {
-        prop_colors_slice.into_owned()
-    } else {
-        Vec::new()
-    };
-    let static_props: Vec<StaticPropPlacement> = mcache
-        .meta
-        .static_props
-        .iter()
-        .map(|p| StaticPropPlacement {
+    let mut static_props = Vec::with_capacity(mcache.meta.static_props.len());
+    let mut prop_bounds = Vec::with_capacity(mcache.meta.static_props.len());
+    for p in &mcache.meta.static_props {
+        static_props.push(StaticPropPlacement {
             mesh_id: p.mesh_id as usize,
             matrix: p.matrix,
-            world_bounds: p.world_bounds,
             color_offset: p.color_offset,
-        })
-        .collect();
+        });
+        prop_bounds.push(p.world_bounds);
+    }
     let mut deformed_props = Vec::with_capacity(mcache.meta.deformed_props.len());
     for dp in &mcache.meta.deformed_props {
         let vs = mcache
@@ -769,7 +1694,7 @@ fn load_world_from_mcache(
     }
 
     // Reconstruct skies & BSP shader handles from prewarmed mmap textures.
-    let mut skies = HashMap::with_capacity(mcache.meta.skies.len());
+    let mut sky_entries = Vec::with_capacity(mcache.meta.skies.len());
     for sky in &mcache.meta.skies {
         let mut faces = [None; 6];
         for (out, fp_opt) in faces.iter_mut().zip(&sky.farbox_paths) {
@@ -784,20 +1709,31 @@ fn load_world_from_mcache(
                 };
                 let groups = pw.groups.clone();
                 let logical_size = (pw.logical_w, pw.logical_h);
-                let albedo = pw.albedo;
-                *out =
-                    r.ui.store_prewarmed_group(fp, logical_size, groups, albedo, bytes, None);
+                *out = r
+                    .ui
+                    .store_prewarmed_group(fp, logical_size, groups, bytes, None);
             }
         }
-        let clouds = sky
-            .clouds
-            .as_ref()
-            .map(|(parms, sh_name)| (parms.clone(), r.shader(ri, sh_name)));
-        skies.insert(sky.bsp_shader_idx as usize, Sky { faces, clouds });
+        let clouds = sky.clouds.as_ref().map(|(parms, sh_name)| {
+            let (vs, idxs) = crate::sky::static_cloud_layer(parms);
+            let cloud_mesh = Mesh::new(&device, &vs, &idxs).map(|m| (m, idxs.len() as u32));
+            SkyClouds {
+                parms: parms.clone(),
+                shader: r.shader(ri, sh_name),
+                mesh: cloud_mesh,
+            }
+        });
+        sky_entries.push((sky.bsp_shader_idx as usize, Sky { faces, clouds }));
     }
+    let (skies, sky_for_shader) = pack_skies(bsp.shaders.len(), sky_entries);
+    let skybox_mesh = (!skies.is_empty())
+        .then(|| {
+            let (vs, idxs) = crate::sky::static_skybox();
+            Mesh::new(&device, &vs, &idxs)
+        })
+        .flatten();
     let kinds = mcache.meta.kinds.clone();
     let portals = mcache.meta.portals.clone();
-    let rt_materials = mcache.meta.rt_materials.clone();
     let shaders: Vec<i32> = bsp
         .shaders
         .iter()
@@ -805,8 +1741,11 @@ fn load_world_from_mcache(
         .map(|(i, name)| match kinds[i] {
             crate::sky::SurfaceKind::Hidden => 0,
             crate::sky::SurfaceKind::Sky => {
-                if let Some((_, cloud_shader)) = skies.get(&i).and_then(|s| s.clouds.as_ref()) {
-                    *cloud_shader
+                let sky_slot = sky_for_shader[i];
+                if sky_slot != u32::MAX
+                    && let Some(clouds) = skies[sky_slot as usize].clouds.as_ref()
+                {
+                    clouds.shader
                 } else if r
                     .materials
                     .get(&assets::shader_key(name))
@@ -821,23 +1760,12 @@ fn load_world_from_mcache(
         })
         .collect();
 
-    // Upload lightmaps straight from mmap pages (zero copy).
+    // Pack lightmaps into a single 2D padded atlas (falling back only where required)
+    // and upload world geometry with atlas-remapped UVs while leaving `bsp.vertices` untouched.
     let lm_count = mcache.meta.lm_count as usize;
-    let mut maps = Vec::with_capacity(lm_count);
-    for page in 0..lm_count {
-        let rgba = mcache
-            .lightmap_rgba_page(page)
-            .ok_or("invalid mcache lightmap")?;
-        let tex = r.ui.gpu.create_picture(128, 128, true);
-        r.ui.gpu.write_picture(&tex, rgba);
-        maps.push(tex.groups.world);
-    }
-
-    let probe_faces = if rt_enabled {
-        mcache.extract_probe_faces()
-    } else {
-        Default::default()
-    };
+    let lm_build = build_lightmaps_and_world_mesh(r, &bsp, &kinds, &shaders, lm_count, |page| {
+        mcache.lightmap_rgba_page(page)
+    })?;
 
     // Unmap .mcache cleanly before pre-warming companion .tcache.
     drop(mcache);
@@ -845,24 +1773,38 @@ fn load_world_from_mcache(
     r.prewarmed_missing.clear();
     let ent_prewarmed = prewarm_tcache(r, ri, &cache_key);
 
+    let deformed_bounds: Vec<Bounds> = deformed_props.iter().map(|dp| dp.bounds).collect();
+    let accel = WorldAccel::build_with_kinds(&bsp, Some(&kinds), &prop_bounds, &deformed_bounds);
+    let bsp_shader_canon = build_bsp_shader_canon(&kinds, &shaders);
+    let (prop_surfaces, mesh_surf_ranges) = build_prop_surface_table(&static_meshes);
+    let static_prop_hot = build_static_prop_hot(&static_props, &prop_bounds, &mesh_surf_ranges);
+    let terrain_cull = build_terrain_cull_blocks(&bsp.terrain, &kinds);
+    let inline_model_bounds = build_inline_model_bounds(&bsp, &kinds);
+
     r.map = Some(Map {
-        rt: None,
-        rt_attempted: false,
-        rt_cache_source: Some((cache_key.mcache_path, cache_key.config_hash)),
-        probe_faces,
-        rt_materials,
+        accel,
         static_meshes,
+        prop_surfaces,
+        static_prop_hot,
         static_props,
         deformed_props,
         prop_colors,
-        prop_color_cpu,
         kinds,
+        skybox_mesh,
         skies,
+        sky_for_shader,
         portals,
         bsp,
-        mesh,
+        mesh: lm_build.mesh,
         shaders,
-        maps,
+        bsp_shader_canon,
+        lightmap_atlas: lm_build.atlas,
+        lightmap_layout: lm_build.layout,
+        face_uses_atlas: lm_build.face_uses_atlas,
+        terrain_uses_atlas: lm_build.terrain_uses_atlas,
+        terrain_cull,
+        inline_model_bounds,
+        maps: lm_build.maps,
     });
     r.awaiting_first_3d_frame = true;
 
@@ -884,163 +1826,273 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
     guard_void(|| {
         let path = assets::name(path);
         let ri = IMPORTS.get();
-        let result = with(|r| {
-            let load_start = std::time::Instant::now();
+        let load_start = std::time::Instant::now();
+        crate::tiki::invalidate_pose_cache();
+        RENDER_SCRATCH.with(|cell| cell.borrow_mut().reset_map());
+
+        struct ColdPrepConfig {
+            timing: bool,
+            shader_db_key16: [u8; 16],
+            picmip: u32,
+            image_options: assets::ImageOptions,
+            max_tex: u32,
+            cache_root: Option<PathBuf>,
+            pak_manifest: String,
+            precomputed_key: Option<WorldCacheKey>,
+            external: *const u8,
+        }
+        enum Phase1Outcome {
+            NoRenderer,
+            Done(Result<(), &'static str>),
+            Continue(Box<ColdPrepConfig>),
+        }
+
+        let phase1 = with(|r| {
             let timing = r.timing;
             r.map = None;
-            r.submission = Default::default();
+            r.submission.clear();
             r.awaiting_first_3d_frame = false;
             r.first_3d_scene_start = None;
             r.clear_ent_texture_cache_state();
             let external = std::mem::replace(&mut r.pending_vis, ptr::null());
-            let was_batching = r.ui.gpu.is_upload_batch_active();
-            r.ui.gpu.begin_upload_batch();
-            let outcome = (|| -> Result<(), &'static str> {
-                let cache_root = crate::cache::cache_dir(&ri);
-                r.cache_max_bytes = crate::cache::cache_max_bytes(&ri);
-                let pak_manifest = crate::cache::cvar_string(&ri, c"fs_pak_manifest_hash");
-                let max_tex = r.ui.gpu.max_texture();
+            let cache_root = crate::cache::cache_dir(&ri);
+            r.cache_max_bytes = crate::cache::cache_max_bytes(&ri);
+            let pak_manifest = crate::cache::cvar_string(&ri, c"fs_pak_manifest_hash");
+            let max_tex = r.ui.gpu.max_texture();
 
-                // Fast warm probe without reading/decompressing the 20-50 MB BSP when
-                // fs_pak_manifest_hash is available.
-                let mut precomputed_key: Option<WorldCacheKey> = None;
-                if let Some(root) = &cache_root
-                    && !pak_manifest.is_empty()
-                    && let Some(bsp_len) = assets::file_len(&ri, &path)
-                {
-                    let cfg = WorldCacheConfig::from_engine(
-                        &ri,
-                        &path,
-                        bsp_len,
-                        None,
-                        r.shader_db_key16,
-                        r.picmip,
-                        r.image_options,
-                        max_tex,
+            // Fast warm probe without reading/decompressing the 20-50 MB BSP when
+            // fs_pak_manifest_hash is available (never invokes engine.register).
+            let mut precomputed_key: Option<WorldCacheKey> = None;
+            if let Some(root) = &cache_root
+                && !pak_manifest.is_empty()
+                && let Some(bsp_len) = assets::file_len(&ri, &path)
+            {
+                let cfg = WorldCacheConfig::from_engine(
+                    &ri,
+                    &path,
+                    bsp_len,
+                    None,
+                    r.shader_db_key16,
+                    r.picmip,
+                    r.image_options,
+                    max_tex,
+                );
+                let key = cfg.paths(root);
+                if let Some(mcache) = McacheMmap::open(&key.mcache_path, key.config_hash) {
+                    let was_batching = r.ui.gpu.is_upload_batch_active();
+                    r.ui.gpu.begin_upload_batch();
+                    let outcome = load_world_from_mcache(
+                        r, &ri, &path, external, mcache, key, load_start,
                     );
-                    let key = cfg.paths(root);
-                    if let Some(mcache) = McacheMmap::open(&key.mcache_path, key.config_hash) {
-                        return load_world_from_mcache(
-                            r, &ri, &path, external, mcache, key, load_start,
-                        );
+                    if !was_batching {
+                        r.ui.gpu.end_upload_batch();
+                    } else if outcome.is_err() {
+                        r.ui.gpu.flush_upload_batch();
                     }
-                    precomputed_key = Some(key);
+                    return Some(Phase1Outcome::Done(outcome));
                 }
+                precomputed_key = Some(key);
+            }
 
-                // Cold path: zero-copy BSP borrow via assets::with_file (eliminates 20-50 MB copy).
-                let parse_start = std::time::Instant::now();
-                enum BspLoadOutcome {
-                    WarmHit(Box<McacheMmap>, WorldCacheKey),
-                    Parsed(Box<World>, StaticModelsOwned, Option<WorldCacheKey>),
-                }
-                let bsp_outcome = assets::with_file(&ri, &path, |bytes| {
-                    let bsp_len = bytes.len() as u64;
-                    let cache_key = if let Some(existing) = precomputed_key.take() {
-                        Some(existing)
-                    } else if let Some(root) = &cache_root {
-                        let bsp_hash = if pak_manifest.is_empty() {
-                            Some(*blake3::hash(bytes).as_bytes())
-                        } else {
-                            None
+            Some(Phase1Outcome::Continue(Box::new(ColdPrepConfig {
+                timing,
+                shader_db_key16: r.shader_db_key16,
+                picmip: r.picmip,
+                image_options: r.image_options,
+                max_tex,
+                cache_root,
+                pak_manifest,
+                precomputed_key,
+                external,
+            })))
+        })
+        .unwrap_or(Phase1Outcome::NoRenderer);
+
+        let cfg = match phase1 {
+            Phase1Outcome::NoRenderer => return,
+            Phase1Outcome::Done(outcome) => {
+                if let Err(error) = outcome {
+                    crate::log(&format!("Loading {path} failed: {error}\n"));
+                    if let Some(drop_client) = ri.Error {
+                        unsafe {
+                            drop_client(1, c"wgpu: could not load BSP (see console)".as_ptr())
                         };
-                        let cfg = WorldCacheConfig::from_engine(
-                            &ri,
-                            &path,
-                            bsp_len,
-                            bsp_hash,
-                            r.shader_db_key16,
-                            r.picmip,
-                            r.image_options,
-                            max_tex,
-                        );
-                        let key = cfg.paths(root);
-                        if let Some(mcache) = McacheMmap::open(&key.mcache_path, key.config_hash) {
-                            return Ok(BspLoadOutcome::WarmHit(Box::new(mcache), key));
-                        }
-                        Some(key)
+                    }
+                }
+                return;
+            }
+            Phase1Outcome::Continue(cfg) => cfg,
+        };
+
+        // Phase 2 (OUTSIDE `with()`): parse BSP and register/bake static prop TIKIs while
+        // `STATE` is unborrowed so `TIKI_RegisterTikiFlags -> UI_LoadResource -> SCR_UpdateScreen`
+        // can re-entrantly draw loading screens and call `LoadFont` without borrow conflicts.
+        struct ColdWorldData {
+            bsp: Box<World>,
+            static_models: StaticModelsOwned,
+            cache_key: Option<WorldCacheKey>,
+            loose_tracker: Option<LooseTracker>,
+            raw_meshes: Vec<(String, RawBatch)>,
+            placement_mesh_ids: Vec<Option<usize>>,
+            props_start: std::time::Instant,
+        }
+        enum Phase2Data {
+            WarmHit(Box<McacheMmap>, WorldCacheKey),
+            Cold(Box<ColdWorldData>),
+        }
+        let external = cfg.external;
+        let phase2: Result<Phase2Data, &'static str> = (|| {
+            let mut precomputed_key = cfg.precomputed_key;
+            let parse_start = std::time::Instant::now();
+            enum BspLoadOutcome {
+                WarmHit(Box<McacheMmap>, WorldCacheKey),
+                Parsed(Box<World>, StaticModelsOwned, Option<WorldCacheKey>),
+            }
+            let bsp_outcome = assets::with_file(&ri, &path, |bytes| {
+                let bsp_len = bytes.len() as u64;
+                let cache_key = if let Some(existing) = precomputed_key.take() {
+                    Some(existing)
+                } else if let Some(root) = &cfg.cache_root {
+                    let bsp_hash = if cfg.pak_manifest.is_empty() {
+                        Some(*blake3::hash(bytes).as_bytes())
                     } else {
                         None
                     };
-                    let bsp = World::parse(bytes)?;
-                    let static_models = StaticModelsOwned::parse(bytes)?;
-                    Ok(BspLoadOutcome::Parsed(
-                        Box::new(bsp),
-                        static_models,
-                        cache_key,
-                    ))
-                })
-                .ok_or("could not read BSP")??;
-
-                let (mut bsp, static_models, cache_key) = match bsp_outcome {
-                    BspLoadOutcome::WarmHit(mcache, key) => {
-                        return load_world_from_mcache(
-                            r, &ri, &path, external, *mcache, key, load_start,
-                        );
-                    }
-                    BspLoadOutcome::Parsed(bsp, static_models, key) => (*bsp, static_models, key),
-                };
-
-                // CM_VisibilityPointer supplies the current map's row data, without
-                // a header. The validated BSP header supplies its length.
-                if !external.is_null() && !bsp.vis.is_empty() {
-                    let len = bsp.vis.len();
-                    bsp.vis
-                        .copy_from_slice(unsafe { std::slice::from_raw_parts(external, len) });
-                }
-                if timing {
-                    crate::emit_timing(
-                        "wgpu_bsp_parse",
-                        parse_start.elapsed(),
-                        &format!(
-                            "{} faces, {} terrain, {} shaders",
-                            bsp.faces.len(),
-                            bsp.terrain.len(),
-                            bsp.shaders.len()
-                        ),
+                    let wcfg = WorldCacheConfig::from_engine(
+                        &ri,
+                        &path,
+                        bsp_len,
+                        bsp_hash,
+                        cfg.shader_db_key16,
+                        cfg.picmip,
+                        cfg.image_options,
+                        cfg.max_tex,
                     );
-                }
+                    let key = wcfg.paths(root);
+                    if let Some(mcache) = McacheMmap::open(&key.mcache_path, key.config_hash) {
+                        return Ok(BspLoadOutcome::WarmHit(Box::new(mcache), key));
+                    }
+                    Some(key)
+                } else {
+                    None
+                };
+                let bsp = World::parse(bytes)?;
+                let static_models = StaticModelsOwned::parse(bytes)?;
+                Ok(BspLoadOutcome::Parsed(
+                    Box::new(bsp),
+                    static_models,
+                    cache_key,
+                ))
+            })
+            .ok_or("could not read BSP")??;
 
-                let mut loose_tracker = cache_key
-                    .as_ref()
-                    .map(|_| LooseTracker::new(&SearchDirs::from_engine(&ri)));
+            let (mut bsp, static_models, cache_key) = match bsp_outcome {
+                BspLoadOutcome::WarmHit(mcache, key) => {
+                    return Ok(Phase2Data::WarmHit(mcache, key));
+                }
+                BspLoadOutcome::Parsed(bsp, static_models, key) => (bsp, static_models, key),
+            };
+
+            // CM_VisibilityPointer supplies the current map's row data, without
+            // a header. The validated BSP header supplies its length.
+            if !external.is_null() && !bsp.vis.is_empty() {
+                let len = bsp.vis.len();
+                bsp.vis
+                    .copy_from_slice(unsafe { std::slice::from_raw_parts(external, len) });
+            }
+            if cfg.timing {
+                crate::emit_timing(
+                    "wgpu_bsp_parse",
+                    parse_start.elapsed(),
+                    &format!(
+                        "{} faces, {} terrain, {} shaders",
+                        bsp.faces.len(),
+                        bsp.terrain.len(),
+                        bsp.shaders.len()
+                    ),
+                );
+            }
+
+            let mut loose_tracker = cache_key
+                .as_ref()
+                .map(|_| LooseTracker::new(&SearchDirs::from_engine(&ri)));
+            if let Some(tracker) = loose_tracker.as_mut() {
+                tracker.record_asset(&path);
+            }
+
+            // Step 1: Bake unique static prop TIKIs on main thread outside `with()`.
+            let props_start = std::time::Instant::now();
+            let engine = unsafe { Engine::new(&ri) };
+            let mut raw_mesh_by_key: HashMap<String, Option<usize>> = HashMap::new();
+            let mut raw_meshes: Vec<(String, RawBatch)> = Vec::new();
+            let mut placement_mesh_ids: Vec<Option<usize>> =
+                Vec::with_capacity(static_models.placements.len());
+            for p in &static_models.placements {
+                let model_str = p.model.to_string_lossy();
+                let model_key = model_str.to_ascii_lowercase();
+                if let Some(&cached_id) = raw_mesh_by_key.get(&model_key) {
+                    placement_mesh_ids.push(cached_id);
+                    continue;
+                }
                 if let Some(tracker) = loose_tracker.as_mut() {
-                    tracker.record_asset(&path);
+                    tracker.record_asset(&model_str);
                 }
-
-                // Step 1: Bake unique static prop TIKIs on main thread without decoding textures yet.
-                let props_start = std::time::Instant::now();
-                let engine = unsafe { Engine::new(&ri) };
-                let mut raw_mesh_by_key: HashMap<String, Option<usize>> = HashMap::new();
-                let mut raw_meshes: Vec<(String, RawBatch)> = Vec::new();
-                let mut placement_mesh_ids: Vec<Option<usize>> =
-                    Vec::with_capacity(static_models.placements.len());
-                for p in &static_models.placements {
-                    let model_str = p.model.to_string_lossy();
-                    let model_key = model_str.to_ascii_lowercase();
-                    if let Some(&cached_id) = raw_mesh_by_key.get(&model_key) {
-                        placement_mesh_ids.push(cached_id);
-                        continue;
-                    }
-                    if let Some(tracker) = loose_tracker.as_mut() {
-                        tracker.record_asset(&model_str);
-                    }
-                    let built = engine
-                        .register(&p.model, false)
-                        .and_then(|t| engine.bake_local_raw(t).ok())
-                        .map(|batch| {
-                            let id = raw_meshes.len();
-                            raw_meshes.push((model_key.clone(), batch));
-                            id
-                        });
-                    if built.is_none() {
-                        crate::log(&format!("wgpu static {:?}: missing static TIKI\n", p.model));
-                    }
-                    raw_mesh_by_key.insert(model_key, built);
-                    placement_mesh_ids.push(built);
+                let built = engine
+                    .register(&p.model, false)
+                    .and_then(|t| engine.bake_local_raw(t).ok())
+                    .map(|batch| {
+                        let id = raw_meshes.len();
+                        raw_meshes.push((model_key.clone(), batch));
+                        id
+                    });
+                if built.is_none() {
+                    crate::log(&format!("wgpu static {:?}: missing static TIKI\n", p.model));
                 }
+                raw_mesh_by_key.insert(model_key, built);
+                placement_mesh_ids.push(built);
+            }
 
-                // Step 2: Classify BSP shaders & collect ALL unique image requests across
-                // static props, skybox faces, and BSP shaders.
+            Ok(Phase2Data::Cold(Box::new(ColdWorldData {
+                bsp,
+                static_models,
+                cache_key,
+                loose_tracker,
+                raw_meshes,
+                placement_mesh_ids,
+                props_start,
+            })))
+        })();
+
+        // Phase 3 (inside `with()`): decode/upload textures, props, lightmap atlas, WorldAccel.
+        let result = match phase2 {
+            Err(err) => Some(Err(err)),
+            Ok(data) => with(|r| {
+                let timing = r.timing;
+                let max_tex = r.ui.gpu.max_texture();
+                let was_batching = r.ui.gpu.is_upload_batch_active();
+                r.ui.gpu.begin_upload_batch();
+                let outcome = match data {
+                    Phase2Data::WarmHit(mcache, key) => load_world_from_mcache(
+                        r,
+                        &ri,
+                        &path,
+                        external,
+                        *mcache,
+                        key,
+                        load_start,
+                    ),
+                    Phase2Data::Cold(cold) => (|| -> Result<(), &'static str> {
+                        let ColdWorldData {
+                            mut bsp,
+                            static_models,
+                            cache_key,
+                            mut loose_tracker,
+                            raw_meshes,
+                            placement_mesh_ids,
+                            props_start,
+                        } = *cold;
+                        // Step 2: Classify BSP shaders & collect ALL unique image requests across
+                        // static props, skybox faces, and BSP shaders.
                 let shaders_start = std::time::Instant::now();
                 let mut kinds = Vec::with_capacity(bsp.shaders.len());
                 let mut portals = Vec::with_capacity(bsp.shaders.len());
@@ -1159,8 +2211,8 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                     })
                     .collect();
 
-                // Step 5: Apply r_picmip + generate full CPU alpha-weighted mip chains +
-                // analyze_rgba in parallel across all CPU cores!
+                // Step 5: Apply r_picmip + generate full CPU alpha-weighted mip chains
+                // in parallel across all CPU cores!
                 let picmip = r.picmip;
                 let variant_list: Vec<(String, bool, bool)> = needed_variants.into_iter().collect();
                 let decoded_chains_vec: Vec<CachedTextureInput> = variant_list
@@ -1191,6 +2243,7 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                         })
                     })
                     .collect();
+                drop(decoded_base);
 
                 let mut chain_index: HashMap<(&str, bool, bool), usize> =
                     HashMap::with_capacity(decoded_chains_vec.len());
@@ -1222,7 +2275,6 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                             groups: pic.groups,
                             logical_w: item.logical_w,
                             logical_h: item.logical_h,
-                            albedo: item.chain.average_rgb,
                             bytes: pic.bytes,
                             claimed: false,
                         },
@@ -1242,7 +2294,6 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                     Vec::with_capacity(raw_meshes.len());
 
                 for (model_key, batch) in raw_meshes {
-                    let gpu = Mesh::new(&device, &batch.vertices, &batch.indices);
                     let vertex_count = batch.vertices.len();
                     let mut surfaces = Vec::with_capacity(batch.surfaces.len());
                     let mut cached_surfs = Vec::with_capacity(batch.surfaces.len());
@@ -1252,8 +2303,9 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                             Some(sh) => r.shader(&ri, sh),
                             None => s.override_handle,
                         };
-                        surfaces.push(TikiSurface {
+                        surfaces.push(StaticSurface {
                             indices: s.indices.clone(),
+                            mega_indices: 0..0,
                             bounds: s.bounds,
                             shader: handle,
                         });
@@ -1279,21 +2331,24 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                     static_meshes.push_prebuilt(
                         model_key,
                         StaticMesh {
-                            gpu,
+                            gpu: None,
                             vertices: batch.vertices,
                             indices: batch.indices,
                             vertex_count,
+                            vertex_base: 0,
                             bounds: batch.bounds,
                             surfaces,
                         },
                     );
                 }
+                static_meshes.build_mega_mesh(&device);
 
                 // Prepare parallel baked color shifting for valid placements.
                 let mut valid_placements: Vec<(usize, usize)> =
                     Vec::with_capacity(static_models.placements.len());
                 let mut color_jobs: Vec<(Option<&[u8]>, usize)> =
                     Vec::with_capacity(static_models.placements.len());
+                let has_mega = static_meshes.mega_mesh().is_some();
                 for (pi, mesh_opt) in placement_mesh_ids.iter().enumerate() {
                     let Some(mesh_id) = *mesh_opt else {
                         continue;
@@ -1301,7 +2356,8 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                     let Some(m) = static_meshes.get(mesh_id) else {
                         continue;
                     };
-                    if m.gpu.is_none() || m.vertex_count == 0 {
+                    if (!has_mega && m.gpu.is_none()) || m.vertex_count == 0 || m.indices.is_empty()
+                    {
                         continue;
                     }
                     valid_placements.push((pi, mesh_id));
@@ -1314,6 +2370,7 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                     BakedColorTable::build_parallel(&color_jobs, color_shift_lighting_bytes);
 
                 let mut static_props = Vec::with_capacity(valid_placements.len());
+                let mut prop_bounds = Vec::with_capacity(valid_placements.len());
                 let mut cached_static_props = Vec::with_capacity(valid_placements.len());
                 let mut deformed_props = Vec::new();
                 let mut cached_deformed_props = Vec::new();
@@ -1331,7 +2388,7 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                     let world_bounds = transform_bounds(local_bounds, matrix);
                     if let Some(m) = static_meshes.get(mesh_id) {
                         for (si, surf) in m.surfaces.iter().enumerate() {
-                            if has_cpu_deform(r, surf.shader)
+                            if r.shader_meta(surf.shader).has_cpu_deform
                                 && let Some(surf_indices) = m
                                     .indices
                                     .get(surf.indices.start as usize..surf.indices.end as usize)
@@ -1393,12 +2450,17 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                     static_props.push(StaticPropPlacement {
                         mesh_id,
                         matrix,
-                        world_bounds,
                         color_offset,
                     });
+                    prop_bounds.push(world_bounds);
                 }
+                static_meshes.drop_cpu_geometry();
                 let prop_colors = PropColors::new(&device, color_table.as_slice());
-                let prop_color_cpu = color_table.colors;
+                let cached_prop_colors = if cache_key.is_some() {
+                    color_table.colors
+                } else {
+                    Vec::new()
+                };
                 crate::log(&format!(
                     "wgpu world: {} terrain groups, {} unique static meshes, {} prop placements, {} leaf references\n",
                     bsp.terrain.len(),
@@ -1419,16 +2481,12 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                 }
 
                 // Step 7: Register skybox faces & BSP shaders (hitting prewarmed GPU textures!).
-                let mut skies = HashMap::new();
+                let mut sky_entries = Vec::with_capacity(sky_specs.len());
                 let mut cached_skies = Vec::with_capacity(sky_specs.len());
-                let mut probe_faces: [Option<image::RgbaImage>; 6] = Default::default();
-                let mut probe_face_keys: [Option<String>; 6] = Default::default();
 
                 for (index, parms, has_stages, name) in sky_specs {
                     let mut faces = [None; 6];
                     let mut farbox_paths: [Option<String>; 6] = Default::default();
-                    let mut face_imgs: [Option<image::RgbaImage>; 6] = Default::default();
-                    let mut face_keys: [Option<String>; 6] = Default::default();
                     if let Some(base) = &parms.farbox {
                         let box_paths = crate::sky::box_images(base);
                         for (fi, face_path) in box_paths.into_iter().enumerate() {
@@ -1443,21 +2501,15 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                                 };
                                 let groups = pw.groups.clone();
                                 let logical_size = (pw.logical_w, pw.logical_h);
-                                let albedo = pw.albedo;
                                 faces[fi] = r.ui.store_prewarmed_group(
                                     &face_path,
                                     logical_size,
                                     groups,
-                                    albedo,
                                     bytes,
                                     None,
                                 );
                                 if faces[fi].is_some() {
                                     farbox_paths[fi] = Some(face_path);
-                                    face_keys[fi] = Some(lower.clone());
-                                    if let Some(img) = decoded_base.get(&lower) {
-                                        face_imgs[fi] = Some(img.clone());
-                                    }
                                 }
                             } else if !r.prewarmed_missing.contains(&lower)
                                 && let Some(img) = assets::decode(&ri, &face_path, r.image_options)
@@ -1475,23 +2527,25 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                                         &chain.mip_offsets,
                                         true,
                                         (tw, th),
-                                        chain.average_rgb,
                                         None,
                                     );
                                     if faces[fi].is_some() {
                                         farbox_paths[fi] = Some(face_path);
-                                        face_keys[fi] = Some(lower);
-                                        face_imgs[fi] = Some(img);
                                     }
                                 }
                             }
                         }
-                        if faces.iter().flatten().count() > probe_faces.iter().flatten().count() {
-                            probe_faces = face_imgs;
-                            probe_face_keys = face_keys;
-                        }
                     }
-                    let clouds = has_stages.then(|| (parms.clone(), r.shader(&ri, &name)));
+                    let clouds = has_stages.then(|| {
+                        let (vs, idxs) = crate::sky::static_cloud_layer(&parms);
+                        let cloud_mesh =
+                            Mesh::new(&device, &vs, &idxs).map(|m| (m, idxs.len() as u32));
+                        SkyClouds {
+                            parms: parms.clone(),
+                            shader: r.shader(&ri, &name),
+                            mesh: cloud_mesh,
+                        }
+                    });
                     if cache_key.is_some() {
                         cached_skies.push(CachedSky {
                             bsp_shader_idx: index as u32,
@@ -1499,8 +2553,15 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                             clouds: has_stages.then_some((parms, name)),
                         });
                     }
-                    skies.insert(index, Sky { faces, clouds });
+                    sky_entries.push((index, Sky { faces, clouds }));
                 }
+                let (skies, sky_for_shader) = pack_skies(bsp.shaders.len(), sky_entries);
+                let skybox_mesh = (!skies.is_empty())
+                    .then(|| {
+                        let (vs, idxs) = crate::sky::static_skybox();
+                        Mesh::new(&device, &vs, &idxs)
+                    })
+                    .flatten();
 
                 let mut registered_shaders = 0usize;
                 let mut skipped_shaders = 0usize;
@@ -1514,11 +2575,12 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                             0
                         }
                         crate::sky::SurfaceKind::Sky => {
-                            if let Some((_, cloud_shader)) =
-                                skies.get(&i).and_then(|s| s.clouds.as_ref())
+                            let sky_slot = sky_for_shader[i];
+                            if sky_slot != u32::MAX
+                                && let Some(clouds) = skies[sky_slot as usize].clouds.as_ref()
                             {
                                 registered_shaders += 1;
-                                *cloud_shader
+                                clouds.shader
                             } else if sky_has_stages[i] {
                                 registered_shaders += 1;
                                 r.shader(&ri, name)
@@ -1541,64 +2603,60 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                     );
                 }
 
-                // Step 8: Parallel lightmap color shift + RGB -> RGBA8 expansion + GPU upload.
+                // Step 8 & 9: Parallel lightmap color shift + RGB -> RGBA8 expansion, single 2D
+                // padded atlas packing, and world geometry upload (`bsp.vertices` stays untouched).
                 let lm_start = std::time::Instant::now();
                 let lm_count = bsp.maps.len() / MAP_BYTES;
                 const LM_RGBA_BYTES: usize = 128 * 128 * 4;
                 let mut lm_rgba_pages = vec![255u8; lm_count * LM_RGBA_BYTES];
                 if lm_count >= 2 {
                     bsp.maps
-                        .par_chunks_exact_mut(MAP_BYTES)
+                        .par_chunks_exact(MAP_BYTES)
                         .zip(lm_rgba_pages.par_chunks_exact_mut(LM_RGBA_BYTES))
                         .for_each(|(rgb, rgba)| {
-                            for (dst, src) in rgba
+                            for (dst, &src) in rgba
                                 .as_chunks_mut::<4>()
                                 .0
                                 .iter_mut()
-                                .zip(rgb.as_chunks_mut::<3>().0)
+                                .zip(rgb.as_chunks::<3>().0)
                             {
-                                *src = color_shift_lighting_bytes(*src);
-                                dst[..3].copy_from_slice(src);
+                                dst[..3].copy_from_slice(&color_shift_lighting_bytes(src));
                             }
                         });
                 } else {
                     for (rgb, rgba) in bsp
                         .maps
-                        .as_chunks_mut::<MAP_BYTES>()
+                        .as_chunks::<MAP_BYTES>()
                         .0
-                        .iter_mut()
+                        .iter()
                         .zip(lm_rgba_pages.as_chunks_mut::<LM_RGBA_BYTES>().0)
                     {
-                        for (dst, src) in rgba
+                        for (dst, &src) in rgba
                             .as_chunks_mut::<4>()
                             .0
                             .iter_mut()
-                            .zip(rgb.as_chunks_mut::<3>().0)
+                            .zip(rgb.as_chunks::<3>().0)
                         {
-                            *src = color_shift_lighting_bytes(*src);
-                            dst[..3].copy_from_slice(src);
+                            dst[..3].copy_from_slice(&color_shift_lighting_bytes(src));
                         }
                     }
                 }
-                let mut maps = Vec::with_capacity(lm_count);
-                for page in lm_rgba_pages.as_chunks::<LM_RGBA_BYTES>().0 {
-                    let tex = r.ui.gpu.create_picture(128, 128, true);
-                    r.ui.gpu.write_picture(&tex, page);
-                    maps.push(tex.groups.world);
-                }
+                bsp.maps = Vec::new();
+                let upload_start = std::time::Instant::now();
+                let lm_build =
+                    build_lightmaps_and_world_mesh(r, &bsp, &kinds, &shaders, lm_count, |page| {
+                        lm_rgba_pages.get(page * LM_RGBA_BYTES..(page + 1) * LM_RGBA_BYTES)
+                    })?;
                 if timing {
                     crate::emit_timing(
                         "wgpu_lightmaps",
                         lm_start.elapsed(),
-                        &format!("{} lightmaps", maps.len()),
+                        &format!(
+                            "{lm_count} lightmaps (atlas={}, fallback={})",
+                            u8::from(lm_build.atlas.is_some()),
+                            lm_build.maps.iter().filter(|m| m.is_some()).count(),
+                        ),
                     );
-                }
-
-                // Step 9: Upload world geometry.
-                let upload_start = std::time::Instant::now();
-                let mesh = Mesh::new(&r.ui.gpu.device, &bsp.vertices, &bsp.indices);
-                if mesh.is_none() && !bsp.indices.is_empty() {
-                    return Err("world geometry exceeds adapter limit");
                 }
                 let batched_mips = r.ui.gpu.flush_upload_batch();
                 if timing {
@@ -1614,29 +2672,12 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                     );
                 }
 
-                let rt_materials: Vec<[[f32; 4]; 2]> = bsp
-                    .shaders
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| {
-                        [false, true].map(|opaque| {
-                            rt_bvh::classify_material(
-                                name,
-                                bsp.shader_flags[i],
-                                bsp.shader_contents[i],
-                                opaque,
-                                false,
-                            )
-                        })
-                    })
-                    .collect();
-
                 // Release temporary world prewarmed map and begin recording entity/weapon
                 // textures loaded between LoadWorld and EndRegistration (+ first 3D frame).
                 r.prewarmed_textures.clear();
                 r.prewarmed_missing.clear();
 
-                let rt_cache_source = if let Some(key) = cache_key {
+                if let Some(key) = cache_key {
                     let (loose_dirs, loose_files) = loose_tracker
                         .as_ref()
                         .map(LooseTracker::finalize)
@@ -1667,13 +2708,11 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                         lm_rgba_pages,
                         kinds: kinds.clone(),
                         portals: portals.clone(),
-                        rt_materials: rt_materials.clone(),
                         skies: cached_skies,
-                        probe_face_keys,
                         static_meshes: cached_mesh_inputs,
                         static_props: cached_static_props,
                         deformed_props: cached_deformed_props,
-                        prop_colors: prop_color_cpu.clone(),
+                        prop_colors: cached_prop_colors,
                         textures: decoded_chains_vec,
                         missing_images,
                     };
@@ -1686,29 +2725,47 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                     });
                     // Pre-warm .tcache if one already exists for this config, else record one.
                     let _ = prewarm_tcache(r, &ri, &key);
-                    Some((key.mcache_path, key.config_hash))
-                } else {
-                    None
-                };
+                }
+
+                let deformed_bounds: Vec<Bounds> =
+                    deformed_props.iter().map(|dp| dp.bounds).collect();
+                let accel = WorldAccel::build_with_kinds(
+                    &bsp,
+                    Some(&kinds),
+                    &prop_bounds,
+                    &deformed_bounds,
+                );
+                let bsp_shader_canon = build_bsp_shader_canon(&kinds, &shaders);
+                let (prop_surfaces, mesh_surf_ranges) = build_prop_surface_table(&static_meshes);
+                let static_prop_hot =
+                    build_static_prop_hot(&static_props, &prop_bounds, &mesh_surf_ranges);
+                let terrain_cull = build_terrain_cull_blocks(&bsp.terrain, &kinds);
+                let inline_model_bounds = build_inline_model_bounds(&bsp, &kinds);
 
                 r.map = Some(Map {
-                    rt: None,
-                    rt_attempted: false,
-                    rt_cache_source,
-                    probe_faces,
-                    rt_materials,
+                    accel,
                     static_meshes,
+                    prop_surfaces,
+                    static_prop_hot,
                     static_props,
                     deformed_props,
                     prop_colors,
-                    prop_color_cpu,
                     kinds,
+                    skybox_mesh,
                     skies,
+                    sky_for_shader,
                     portals,
-                    bsp,
-                    mesh,
+                    bsp: *bsp,
+                    mesh: lm_build.mesh,
                     shaders,
-                    maps,
+                    bsp_shader_canon,
+                    lightmap_atlas: lm_build.atlas,
+                    lightmap_layout: lm_build.layout,
+                    face_uses_atlas: lm_build.face_uses_atlas,
+                    terrain_uses_atlas: lm_build.terrain_uses_atlas,
+                    terrain_cull,
+                    inline_model_bounds,
+                    maps: lm_build.maps,
                 });
                 r.awaiting_first_3d_frame = true;
                 if timing {
@@ -1719,14 +2776,16 @@ pub extern "C" fn LoadWorld(path: *const c_char) {
                     );
                 }
                 Ok(())
-            })();
-            if !was_batching {
-                r.ui.gpu.end_upload_batch();
-            } else if outcome.is_err() {
-                r.ui.gpu.flush_upload_batch();
-            }
-            Some(outcome)
-        });
+                    })(),
+                };
+                if !was_batching {
+                    r.ui.gpu.end_upload_batch();
+                } else if outcome.is_err() {
+                    r.ui.gpu.flush_upload_batch();
+                }
+                Some(outcome)
+            }),
+        };
         if let Some(Err(error)) = result {
             crate::log(&format!("Loading {path} failed: {error}\n"));
             if let Some(drop_client) = ri.Error {
@@ -1758,10 +2817,40 @@ pub unsafe extern "C" fn inPVS(a: *const f32, b: *const f32) -> qboolean {
 }
 fn register(name: *const c_char, how: Registration) -> Option<Registered> {
     let name = assets::name(name);
+    let kind = ModelName::parse(&name)?;
     let ri = IMPORTS.get();
     let engine = unsafe { Engine::new(&ri) };
+    if matches!(kind, ModelName::Tiki) {
+        enum Lookup {
+            Unavailable,
+            Hit(Registered),
+            Miss,
+        }
+        match with(|r| {
+            Some(match r.models.lookup_existing(&name, how) {
+                Some(reg) => Lookup::Hit(reg),
+                None => Lookup::Miss,
+            })
+        })
+        .unwrap_or(Lookup::Unavailable)
+        {
+            Lookup::Unavailable => return None,
+            Lookup::Hit(reg) => return Some(reg),
+            Lookup::Miss => {}
+        }
+        let cname = CString::new(name.as_str()).ok()?;
+        // Invoke `TIKI_RegisterTikiFlags` outside `with()` because it can re-entrantly call
+        // `UI_LoadResource() -> SCR_UpdateScreen() -> LoadFont()` while loading maps/demos.
+        let tiki = engine.register(&cname, how != Registration::Server)?;
+        return with(|r| {
+            let reg = r.models.insert_tiki(&name, tiki, how)?;
+            if let Some(t) = r.models.tiki(reg.handle) {
+                TIKI_BY_PTR.with(|map| map.borrow_mut().insert(t.as_ptr() as usize, t));
+            }
+            Some(reg)
+        });
+    }
     with(|r| {
-        let kind = ModelName::parse(&name)?;
         let other = match kind {
             ModelName::Sprite(stem) => {
                 let shader = r.shader(&ri, stem);
@@ -1812,6 +2901,8 @@ pub extern "C" fn FreeModels() {
     guard_void(|| {
         SKINNED_CACHE.with(|c| c.borrow_mut().clear());
         TIKI_BY_PTR.with(|m| m.borrow_mut().clear());
+        RENDER_SCRATCH.with(|cell| cell.borrow_mut().reset_map());
+        crate::tiki::invalidate_pose_cache();
         let ri = IMPORTS.get();
         let models = with(|r| r.models.clear());
         for t in models {
@@ -1904,18 +2995,25 @@ pub unsafe extern "C" fn AddRefSpriteToScene(ent: *const refEntity_t) {
         let Some(e) = (unsafe { ent.as_ref() }) else {
             return;
         };
+        if e.renderfx & (RF_SKYENTITY | RF_SHADOW_PLANE) as i32 != 0 {
+            return;
+        }
         with(|r| {
-            if r.submission.sprites.len() >= MAX_SPRITES as usize
-                || e.renderfx & (RF_SKYENTITY | RF_SHADOW_PLANE) as i32 != 0
-            {
+            if r.submission.sprites.len() >= MAX_SPRITES as usize {
                 return;
             }
-            let Some(mut model) = r
-                .sprites
-                .get(&e.hModel)
-                .copied()
-                .or_else(|| r.sprite_model(e.customShader))
-            else {
+            let Some(mut model) = (if e.hModel > 0 {
+                r.sprites.get(&e.hModel).copied()
+            } else {
+                None
+            })
+            .or_else(|| {
+                if e.customShader > 0 {
+                    r.sprite_model(e.customShader)
+                } else {
+                    None
+                }
+            }) else {
                 return;
             };
             if e.customShader > 0 {
@@ -1934,7 +3032,10 @@ pub unsafe extern "C" fn AddRefSpriteToScene(ent: *const refEntity_t) {
     });
 }
 pub extern "C" fn ClearScene() {
-    guard_void(|| with(|r| r.submission = Default::default()));
+    guard_void(|| {
+        with(|r| r.submission.clear());
+        ENTITY_LOOKUP.with(|cell| cell.borrow_mut().reset_sub());
+    });
 }
 pub const ENTITY_LIMIT: usize = ENTITYNUM_WORLD as usize;
 pub unsafe extern "C" fn AddRefEntityToScene(ent: *const refEntity_t, parent: i32) {
@@ -1946,17 +3047,33 @@ pub unsafe extern "C" fn AddRefEntityToScene(ent: *const refEntity_t, parent: i3
             if r.frame_entities.len() >= ENTITY_LIMIT {
                 return;
             }
+            let frame_len = r.frame_entities.len();
+            let sub_len = r.submission.entities.len();
             e.parentEntity = if parent == ENTITYNUM_NONE as i32 {
                 ENTITYNUM_NONE as i32
             } else {
-                r.submission
-                    .entities
-                    .iter()
-                    .position(|&i| r.frame_entities[i].entityNumber == parent)
-                    .map_or(ENTITYNUM_NONE as i32, |i| i as i32)
+                ENTITY_LOOKUP.with(|cell| {
+                    let mut lookup = cell.borrow_mut();
+                    lookup.sync_sub(sub_len);
+                    match lookup.find_sub(parent, sub_len) {
+                        Some(found) => found.map_or(ENTITYNUM_NONE as i32, |i| i as i32),
+                        None => r
+                            .submission
+                            .entities
+                            .iter()
+                            .position(|&i| r.frame_entities[i].entityNumber == parent)
+                            .map_or(ENTITYNUM_NONE as i32, |i| i as i32),
+                    }
+                })
             };
-            if e.reType == refEntityType_t_RT_MODEL && e.renderfx & RF_THIRD_PERSON as i32 == 0 {
-                let mut tiki_token = r.models.tiki(e.hModel);
+            if e.reType == refEntityType_t_RT_MODEL
+                && e.renderfx & (RF_THIRD_PERSON | RF_SHADOW_PLANE) as i32 == 0
+            {
+                let mut tiki_token = if e.hModel > 0 {
+                    r.models.tiki(e.hModel)
+                } else {
+                    None
+                };
                 if e.tiki.is_null() {
                     e.tiki = tiki_token.map_or(ptr::null_mut(), |t| t.as_ptr());
                 } else if tiki_token.is_none_or(|t| t.as_ptr() != e.tiki) {
@@ -1964,8 +3081,8 @@ pub unsafe extern "C" fn AddRefEntityToScene(ent: *const refEntity_t, parent: i3
                 }
                 if !e.tiki.is_null() {
                     let ri = IMPORTS.get();
-                    let ambient = r.map.as_ref().map_or_else(
-                        || crate::lighting::ModelLighting::ambient([255.; 3]),
+                    let (ambient, cap_hint) = r.map.as_ref().map_or_else(
+                        || (crate::lighting::ModelLighting::ambient([255.; 3]), None),
                         |m| {
                             let origin = e.lightingOrigin;
                             let trace_origin = r
@@ -1976,86 +3093,169 @@ pub unsafe extern "C" fn AddRefEntityToScene(ent: *const refEntity_t, parent: i3
                             let scale = unsafe { r.entity_light_scale.as_ref() }
                                 .map_or(1.3, |v| v.value)
                                 * 2.;
-                            m.bsp.lighting.sample(
-                                &ri,
-                                origin,
-                                trace_origin,
-                                m.bsp.light_at(origin),
-                                scale,
-                            )
+                            let grid = m.accel.light_at(&m.bsp, origin);
+                            RENDER_SCRATCH.with(|cell| {
+                                let mut scratch = cell.borrow_mut();
+                                let lit = m.accel.light_accel.sample_cached(
+                                    &mut scratch.lighting_cache,
+                                    &ri,
+                                    origin,
+                                    trace_origin,
+                                    grid,
+                                    scale,
+                                );
+                                (lit, Some(scratch.cap_hints[0]))
+                            })
                         },
                     );
                     let engine = unsafe { Engine::new(&ri) };
                     let mut gpu_submitted = false;
                     if let Some(tiki) = tiki_token {
-                        let device = r.ui.gpu.device.clone();
                         let bones_before = r.submission.bones.len();
-                        let pose = unsafe {
-                            engine.eval_pose(Entity::from_engine(&e), &mut r.submission.bones)
-                        };
-                        if let Some(pose) = pose {
-                            let total_scale = pose.load_scale * e.scale;
-                            let gpu_pack = SKINNED_CACHE.with(|cache| {
-                                let mut cache = cache.borrow_mut();
-                                let mesh = cache.get_or_extract(&device, engine, tiki, |name| {
-                                    r.shader(&ri, name)
-                                })?;
-                                if !mesh.can_gpu_skin(&pose)
-                                    || !total_scale.is_finite()
-                                    || total_scale <= 0.
-                                {
-                                    return None;
-                                }
-                                let gpu = mesh.gpu.clone()?;
-                                let mut passes = Vec::new();
-                                mesh.resolve_passes(&e, &mut passes);
-                                if passes.iter().any(|&(_, sh)| has_cpu_deform(r, sh)) {
-                                    return None;
-                                }
-                                Some((gpu, passes))
-                            });
-                            if let Some((gpu, passes)) = gpu_pack {
-                                let matrix = entity_matrix(e.origin, e.axis, total_scale);
-                                let lb = pose.local_bounds;
-                                let has_bounds = (0..3).all(|i| {
-                                    lb.0[i].is_finite() && lb.1[i].is_finite() && lb.0[i] <= lb.1[i]
-                                }) && (0..3)
-                                    .any(|i| lb.0[i] != 0. || lb.1[i] != 0.);
-                                let mut world_bounds = if has_bounds {
-                                    transform_bounds(lb, matrix)
-                                } else {
-                                    let rad = (pose.radius * total_scale).max(64.);
-                                    Bounds(e.origin.map(|v| v - rad), e.origin.map(|v| v + rad))
-                                };
-                                if pose.radius.is_finite() && pose.radius > 0. {
-                                    let rad = pose.radius * total_scale;
-                                    for i in 0..3 {
-                                        world_bounds.0[i] =
-                                            world_bounds.0[i].min(e.origin[i] - rad);
-                                        world_bounds.1[i] =
-                                            world_bounds.1[i].max(e.origin[i] + rad);
-                                    }
-                                }
-                                let light_offset = r.submission.entity_lights.len() as u32;
-                                r.submission.entity_lights.push(
-                                    GpuEntityLighting::from_model_lighting(&ambient, e.shaderRGBA),
-                                );
-                                r.submission.skinned_models.push(SkinnedSubmission {
-                                    gpu,
-                                    passes,
-                                    matrix,
-                                    world_bounds,
-                                    bone_offset: pose.bone_offset,
-                                    bone_count: pose.bone_count,
-                                    light_offset,
-                                    shader_rgba: e.shaderRGBA,
-                                    renderfx: e.renderfx,
-                                    shader_time: e.shaderTime,
-                                });
-                                gpu_submitted = true;
-                            } else {
-                                r.submission.bones.truncate(bones_before);
+                        let morphs_before = r.submission.morph_weights.len();
+                        if r.submission.bones.capacity() == 0
+                            && let Some(hint) = cap_hint
+                        {
+                            if hint.bones > 0 {
+                                r.submission.bones.reserve(hint.bones);
                             }
+                            if hint.entity_lights > 0 && r.submission.entity_lights.capacity() == 0
+                            {
+                                r.submission.entity_lights.reserve(hint.entity_lights);
+                            }
+                            if hint.morph_weights > 0 && r.submission.morph_weights.capacity() == 0
+                            {
+                                r.submission.morph_weights.reserve(hint.morph_weights);
+                            }
+                        }
+                        let tiki_key = tiki.as_ptr() as u64;
+                        enum SkinnedEval {
+                            CacheMiss,
+                            Fallback,
+                            Ready(SkinnedMeshGpu, crate::tiki::PoseEvalEx, f32),
+                        }
+                        let eval_cached = |r: &mut Renderer| -> SkinnedEval {
+                            SKINNED_CACHE.with(|cell| {
+                                let mut state = cell.borrow_mut();
+                                if !state.known_keys.contains(tiki_key) {
+                                    return SkinnedEval::CacheMiss;
+                                }
+                                let Some(mesh) = state.cache.get_or_extract(
+                                    &r.ui.gpu.device,
+                                    engine,
+                                    tiki,
+                                    |_| 0,
+                                ) else {
+                                    return SkinnedEval::Fallback;
+                                };
+                                if !mesh.can_gpu_skin_full() {
+                                    return SkinnedEval::Fallback;
+                                }
+                                mesh.resolve_passes(&e, &mut r.submission.skinned_pass_scratch);
+                                if r.submission
+                                    .skinned_pass_scratch
+                                    .iter()
+                                    .any(|&(_, sh)| r.shader_meta(sh).has_cpu_deform)
+                                {
+                                    return SkinnedEval::Fallback;
+                                }
+                                let Ok(pose) = (unsafe {
+                                    engine.eval_pose_ex_into(
+                                        Entity::from_engine(&e),
+                                        &mut r.submission.bones,
+                                        &mesh.morph_slots,
+                                        &mut r.submission.morph_weights,
+                                    )
+                                }) else {
+                                    return SkinnedEval::Fallback;
+                                };
+                                let total_scale = pose.load_scale * e.scale;
+                                if !total_scale.is_finite() || total_scale <= 0. {
+                                    return SkinnedEval::Fallback;
+                                }
+                                let Some(gpu) = mesh.gpu.clone() else {
+                                    return SkinnedEval::Fallback;
+                                };
+                                SkinnedEval::Ready(gpu, pose, total_scale)
+                            })
+                        };
+                        let eval = match eval_cached(r) {
+                            SkinnedEval::CacheMiss => {
+                                let device = r.ui.gpu.device.clone();
+                                SKINNED_CACHE.with(|cell| {
+                                    let mut state = cell.borrow_mut();
+                                    let _ = state.cache.get_or_extract(
+                                        &device,
+                                        engine,
+                                        tiki,
+                                        |name| r.shader(&ri, name),
+                                    );
+                                    state.known_keys.insert(tiki_key, 1);
+                                });
+                                eval_cached(r)
+                            }
+                            other => other,
+                        };
+                        if let SkinnedEval::Ready(gpu, pose, total_scale) = eval {
+                            let matrix = entity_matrix(e.origin, e.axis, total_scale);
+                            let lb = pose.bounds;
+                            let has_bounds = (0..3).all(|i| {
+                                lb.0[i].is_finite() && lb.1[i].is_finite() && lb.0[i] <= lb.1[i]
+                            }) && (0..3)
+                                .any(|i| lb.0[i] != 0. || lb.1[i] != 0.);
+                            let mut world_bounds = if has_bounds {
+                                transform_bounds_fast(lb, matrix)
+                            } else {
+                                let rad = (pose.radius * total_scale).max(64.);
+                                Bounds(e.origin.map(|v| v - rad), e.origin.map(|v| v + rad))
+                            };
+                            if pose.radius.is_finite() && pose.radius > 0. {
+                                let rad = pose.radius * total_scale;
+                                for i in 0..3 {
+                                    world_bounds.0[i] =
+                                        world_bounds.0[i].min(e.origin[i] - rad);
+                                    world_bounds.1[i] =
+                                        world_bounds.1[i].max(e.origin[i] + rad);
+                                }
+                            }
+                            let pass_start = r.submission.skinned_passes.len() as u32;
+                            r.submission.skinned_passes.extend(
+                                r.submission
+                                    .skinned_pass_scratch
+                                    .iter()
+                                    .map(|(rng, sh)| (rng.start, rng.end, *sh)),
+                            );
+                            let pass_end = r.submission.skinned_passes.len() as u32;
+                            let light_offset = r.submission.entity_lights.len() as u32;
+                            r.submission.entity_lights.push(
+                                GpuEntityLighting::from_model_lighting(&ambient, e.shaderRGBA),
+                            );
+                            let morph_offset = pose.morph_offset.unwrap_or(u32::MAX);
+                            let morph_count = if pose.morph_offset.is_some() {
+                                (r.submission.morph_weights.len() - morphs_before) as u32
+                            } else {
+                                0
+                            };
+                            r.submission.skinned_models.push(SkinnedSubmission {
+                                mesh_id: tiki.as_ptr() as usize,
+                                gpu,
+                                pass_start,
+                                pass_end,
+                                matrix,
+                                world_bounds,
+                                bone_offset: pose.bone_offset,
+                                bone_count: pose.bone_count,
+                                morph_offset,
+                                morph_count,
+                                light_offset,
+                                shader_rgba: e.shaderRGBA,
+                                renderfx: e.renderfx,
+                                shader_time: e.shaderTime,
+                            });
+                            gpu_submitted = true;
+                        } else {
+                            r.submission.bones.truncate(bones_before);
+                            r.submission.morph_weights.truncate(morphs_before);
                         }
                     }
                     if !gpu_submitted {
@@ -2070,7 +3270,14 @@ pub unsafe extern "C" fn AddRefEntityToScene(ent: *const refEntity_t, parent: i3
                     }
                 }
             }
-            r.submission.entities.push(r.frame_entities.len());
+            ENTITY_LOOKUP.with(|cell| {
+                let mut lookup = cell.borrow_mut();
+                lookup.sync_frame(frame_len);
+                lookup.sync_sub(sub_len);
+                lookup.record_frame(e.entityNumber, frame_len);
+                lookup.record_sub(e.entityNumber, sub_len);
+            });
+            r.submission.entities.push(frame_len);
             r.frame_entities.push(e);
         });
     });
@@ -2078,10 +3285,24 @@ pub unsafe extern "C" fn AddRefEntityToScene(ent: *const refEntity_t, parent: i3
 pub extern "C" fn GetRenderEntity(number: i32) -> *mut refEntity_t {
     guard(ptr::null_mut(), || {
         with(|r| {
-            r.frame_entities
-                .iter_mut()
-                .find(|e| e.entityNumber == number)
-                .map(|e| e as *mut _)
+            let len = r.frame_entities.len();
+            if len == 0 {
+                return None;
+            }
+            let cached = ENTITY_LOOKUP.with(|cell| cell.borrow().find_frame(number, len));
+            match cached {
+                Some(Some(idx)) => r
+                    .frame_entities
+                    .get_mut(idx)
+                    .filter(|e| e.entityNumber == number)
+                    .map(|e| e as *mut _),
+                Some(None) => None,
+                None => r
+                    .frame_entities
+                    .iter_mut()
+                    .find(|e| e.entityNumber == number)
+                    .map(|e| e as *mut _),
+            }
         })
         .unwrap_or(ptr::null_mut())
     })
@@ -2132,17 +3353,16 @@ pub unsafe extern "C" fn AddPolyToScene(
                 return 0;
             }
             let v = unsafe { std::slice::from_raw_parts(v, n as usize) };
-            let vertices = v
-                .iter()
-                .map(|v| Vertex {
-                    xyz: v.xyz,
-                    uv: v.st,
-                    lm: [0.; 2],
-                    color: v.modulate,
-                })
-                .collect();
+            let start = r.submission.poly_verts.len() as u32;
+            r.submission.poly_verts.extend(v.iter().map(|v| Vertex {
+                xyz: v.xyz,
+                uv: v.st,
+                lm: [0.; 2],
+                color: v.modulate,
+            }));
+            let end = r.submission.poly_verts.len() as u32;
             r.submission.verts += n as usize;
-            r.submission.polys.push(Polygon { shader, vertices });
+            r.submission.polys.push((shader, start..end));
             1
         })
     })
@@ -2201,23 +3421,6 @@ pub unsafe extern "C" fn AddAdditiveLightToScene(
     unsafe { AddLightToScene(org, radius, r, g, b, 0) }
 }
 
-fn collect_dlights(lights: &[Light]) -> Vec<([f32; 3], f32, [f32; 3])> {
-    lights
-        .iter()
-        .map(|l| {
-            (
-                [
-                    l.position_radius[0],
-                    l.position_radius[1],
-                    l.position_radius[2],
-                ],
-                l.position_radius[3],
-                [l.color[0], l.color[1], l.color[2]],
-            )
-        })
-        .collect()
-}
-
 pub unsafe extern "C" fn GetLightingForSmoke(light: *mut vec_t, origin: *const vec_t) {
     guard_void(|| {
         if light.is_null() {
@@ -2228,9 +3431,12 @@ pub unsafe extern "C" fn GetLightingForSmoke(light: *mut vec_t, origin: *const v
         {
             with(|r| {
                 let m = r.map.as_ref()?;
-                let dlights = collect_dlights(&r.submission.lights);
-                let grid = m.bsp.light_at(org).map(f32::from);
-                Some(m.bsp.lighting.lighting_for_smoke(org, grid, &dlights))
+                let grid = m.accel.light_at(&m.bsp, org).map(f32::from);
+                Some(
+                    m.accel
+                        .light_accel
+                        .lighting_for_smoke_lights(org, grid, &r.submission.lights),
+                )
             })
             .unwrap_or([1.0; 3])
         } else {
@@ -2258,9 +3464,12 @@ pub unsafe extern "C" fn GetLightingForDecal(
                 .unwrap_or([0.; 3]);
             with(|r| {
                 let m = r.map.as_ref()?;
-                let dlights = collect_dlights(&r.submission.lights);
-                let grid = m.bsp.light_at(org).map(f32::from);
-                Some(m.bsp.lighting.lighting_for_decal(dir, org, grid, &dlights))
+                let grid = m.accel.light_at(&m.bsp, org).map(f32::from);
+                Some(
+                    m.accel
+                        .light_accel
+                        .lighting_for_decal_lights(dir, org, grid, &r.submission.lights),
+                )
             })
             .unwrap_or([255.0; 3])
         } else {
@@ -2282,8 +3491,8 @@ pub unsafe extern "C" fn LightForPoint(
         {
             with(|r| {
                 let m = r.map.as_ref()?;
-                let grid = m.bsp.light_at(pt).map(f32::from);
-                Some(m.bsp.lighting.light_for_point(pt, grid))
+                let grid = m.accel.light_at(&m.bsp, pt).map(f32::from);
+                Some(m.accel.light_accel.light_for_point(pt, grid))
             })
         } else {
             None
@@ -2334,11 +3543,10 @@ pub unsafe extern "C" fn R_GatherLightSources(
         }
         let limit = (max_lights as usize).min(8);
         let ri = IMPORTS.get();
-        let sources = with(|r| {
+        let (sources, count) = with(|r| {
             let Some(m) = r.map.as_ref() else {
-                return Vec::new();
+                return ([([0.0f32; 3], [0.0f32; 3]); 8], 0usize);
             };
-            let dlights = collect_dlights(&r.submission.lights);
             let sun_test = |sun_end: V3| -> bool {
                 let Some(cast) = ri.CM_BoxTrace else {
                     return true;
@@ -2359,11 +3567,14 @@ pub unsafe extern "C" fn R_GatherLightSources(
                 };
                 hit.surfaceFlags & 4 != 0 || hit.fraction >= 1.
             };
-            m.bsp
-                .lighting
-                .gather_light_sources_with_sun_test(origin, &dlights, limit, sun_test)
+            m.accel.light_accel.gather_light_sources_lights(
+                origin,
+                &r.submission.lights,
+                limit,
+                sun_test,
+            )
         });
-        let count = sources.len().min(limit);
+        let count = count.min(limit);
         for (i, &(p, intensity)) in sources.iter().take(count).enumerate() {
             unsafe {
                 light_pos.add(i).write(p);
@@ -2437,32 +3648,36 @@ pub unsafe extern "C" fn MarkFragments(
         let n = (num_points as usize).min(64);
         let pts = unsafe { std::slice::from_raw_parts(points, n) };
         let proj = unsafe { *projection.cast::<V3>() };
-        let (out_pts, out_frags) = with(|r| {
+        with(|r| {
             let Some(m) = r.map.as_ref() else {
-                return (Vec::new(), Vec::new());
+                return 0;
             };
-            crate::marks::mark_fragments(
-                &m.bsp,
-                None,
-                [0.; 3],
-                None,
-                pts,
-                proj,
-                max_points as usize,
-                max_fragments as usize,
-                radius_sq,
-            )
-        });
-        unsafe {
-            write_mark_results(
-                &out_pts,
-                &out_frags,
-                max_points as usize,
-                point_buffer,
-                max_fragments as usize,
-                fragment_buffer,
-            )
-        }
+            RENDER_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                crate::marks::mark_fragments_with_scratch(
+                    &m.bsp,
+                    None,
+                    [0.; 3],
+                    None,
+                    pts,
+                    proj,
+                    max_points as usize,
+                    max_fragments as usize,
+                    radius_sq,
+                    &mut scratch.mark_scratch,
+                );
+                unsafe {
+                    write_mark_results(
+                        &scratch.mark_scratch.out_points,
+                        &scratch.mark_scratch.out_fragments,
+                        max_points as usize,
+                        point_buffer,
+                        max_fragments as usize,
+                        fragment_buffer,
+                    )
+                }
+            })
+        })
     })
 }
 
@@ -2502,35 +3717,39 @@ pub unsafe extern "C" fn MarkFragmentsForInlineModel(
             .copied()
             .filter(|a| a.iter().all(|v| v.is_finite()) && (a[0] != 0. || a[1] != 0. || a[2] != 0.))
             .map(crate::marks::angle_vectors_left);
-        let (out_pts, out_frags) = with(|r| {
+        with(|r| {
             let Some(m) = r.map.as_ref() else {
-                return (Vec::new(), Vec::new());
+                return 0;
             };
             let Some(faces) = m.bsp.models.get(bmodel as usize).cloned() else {
-                return (Vec::new(), Vec::new());
+                return 0;
             };
-            crate::marks::mark_fragments(
-                &m.bsp,
-                Some(faces),
-                model_origin,
-                model_axis,
-                pts,
-                proj,
-                max_points as usize,
-                max_fragments as usize,
-                radius_sq,
-            )
-        });
-        unsafe {
-            write_mark_results(
-                &out_pts,
-                &out_frags,
-                max_points as usize,
-                point_buffer,
-                max_fragments as usize,
-                fragment_buffer,
-            )
-        }
+            RENDER_SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                crate::marks::mark_fragments_with_scratch(
+                    &m.bsp,
+                    Some(faces),
+                    model_origin,
+                    model_axis,
+                    pts,
+                    proj,
+                    max_points as usize,
+                    max_fragments as usize,
+                    radius_sq,
+                    &mut scratch.mark_scratch,
+                );
+                unsafe {
+                    write_mark_results(
+                        &scratch.mark_scratch.out_points,
+                        &scratch.mark_scratch.out_fragments,
+                        max_points as usize,
+                        point_buffer,
+                        max_fragments as usize,
+                        fragment_buffer,
+                    )
+                }
+            })
+        })
     })
 }
 
@@ -2627,45 +3846,76 @@ pub unsafe extern "C" fn RenderScene(rd: *const refdef_t) {
                     r.first_3d_scene_start = Some(std::time::Instant::now());
                 }
                 r.ui.gpu.flush_upload_batch();
-                if rd.rdflags & 1 == 0 && r.rt_settings().0 != 0 {
-                    ensure_map_rt(r);
-                }
                 let mut input = std::mem::take(&mut r.submission);
+                ENTITY_LOOKUP.with(|cell| cell.borrow_mut().reset_sub());
                 if rd.rdflags & 1 != 0 {
                     apply_noworldmodel_lighting(&mut input);
                 }
-                let debug_lines = if rd.rdflags & 1 == 0 {
+                let mut debug_lines = if rd.rdflags & 1 == 0 {
                     std::mem::take(&mut r.debug_lines)
                 } else {
                     Vec::new()
                 };
-                let mut sky_input = Submission::default();
-                let (sky_models, models) = input
+                let mut sky_input = RENDER_SCRATCH.with(|cell| {
+                    let mut s = std::mem::take(&mut cell.borrow_mut().sky_submission);
+                    s.clear();
+                    s
+                });
+                let has_sky_models = input
                     .models
-                    .into_iter()
-                    .partition(|(_, fx, _)| fx & RF_SKYENTITY as i32 != 0);
-                input.models = models;
-                sky_input.models = sky_models;
-                let (sky_skinned, world_skinned): (Vec<_>, Vec<_>) = input
-                    .skinned_models
-                    .into_iter()
-                    .partition(|m| m.renderfx & RF_SKYENTITY as i32 != 0);
-                input.skinned_models = world_skinned;
-                for mut m in sky_skinned {
-                    let bone_start = sky_input.bones.len() as u32;
-                    let bone_end = m.bone_offset.saturating_add(m.bone_count) as usize;
-                    if let Some(slice) = input.bones.get(m.bone_offset as usize..bone_end) {
-                        sky_input.bones.extend_from_slice(slice);
-                        m.bone_offset = bone_start;
+                    .iter()
+                    .any(|(_, fx, _)| fx & RF_SKYENTITY as i32 != 0);
+                if has_sky_models {
+                    for item in input
+                        .models
+                        .extract_if(.., |(_, fx, _)| *fx & RF_SKYENTITY as i32 != 0)
+                    {
+                        sky_input.models.push(item);
                     }
-                    let light_idx = sky_input.entity_lights.len() as u32;
-                    if let Some(&lit) = input.entity_lights.get(m.light_offset as usize) {
-                        sky_input.entity_lights.push(lit);
-                        m.light_offset = light_idx;
-                    }
-                    sky_input.skinned_models.push(m);
                 }
-                if let Some((scene, portal)) = render(r, input, &debug_lines, rd, false) {
+                let has_sky_skinned = input
+                    .skinned_models
+                    .iter()
+                    .any(|m| m.renderfx & RF_SKYENTITY as i32 != 0);
+                if has_sky_skinned {
+                    for mut m in input
+                        .skinned_models
+                        .extract_if(.., |m| m.renderfx & RF_SKYENTITY as i32 != 0)
+                    {
+                        let pass_start = sky_input.skinned_passes.len() as u32;
+                        if let Some(slice) = input
+                            .skinned_passes
+                            .get(m.pass_start as usize..m.pass_end as usize)
+                        {
+                            sky_input.skinned_passes.extend_from_slice(slice);
+                            m.pass_start = pass_start;
+                            m.pass_end = sky_input.skinned_passes.len() as u32;
+                        }
+                        let bone_start = sky_input.bones.len() as u32;
+                        let bone_end = m.bone_offset.saturating_add(m.bone_count) as usize;
+                        if let Some(slice) = input.bones.get(m.bone_offset as usize..bone_end) {
+                            sky_input.bones.extend_from_slice(slice);
+                            m.bone_offset = bone_start;
+                        }
+                        if m.morph_offset != u32::MAX && m.morph_count > 0 {
+                            let morph_start = sky_input.morph_weights.len() as u32;
+                            let morph_end = m.morph_offset.saturating_add(m.morph_count) as usize;
+                            if let Some(slice) =
+                                input.morph_weights.get(m.morph_offset as usize..morph_end)
+                            {
+                                sky_input.morph_weights.extend_from_slice(slice);
+                                m.morph_offset = morph_start;
+                            }
+                        }
+                        let light_idx = sky_input.entity_lights.len() as u32;
+                        if let Some(&lit) = input.entity_lights.get(m.light_offset as usize) {
+                            sky_input.entity_lights.push(lit);
+                            m.light_offset = light_idx;
+                        }
+                        sky_input.skinned_models.push(m);
+                    }
+                }
+                if let Some((scene, portal)) = render(r, &mut input, &debug_lines, rd, false) {
                     if portal && rd.sky_portal != 0 {
                         let mut sky = *rd;
                         sky.vieworg = rd.sky_origin;
@@ -2681,12 +3931,21 @@ pub unsafe extern "C" fn RenderScene(rd: *const refdef_t) {
                             0.
                         };
                         sky.farclipOverride = 0.;
-                        if let Some((background, _)) = render(r, sky_input, &[], &sky, true) {
+                        if let Some((background, _)) = render(r, &mut sky_input, &[], &sky, true) {
                             r.ui.push_scene(background);
                         }
                     }
                     r.ui.push_scene(scene);
                 }
+                // Preserve Submission & debug_lines Vec capacities across frames.
+                sky_input.clear();
+                RENDER_SCRATCH.with(|cell| cell.borrow_mut().sky_submission = sky_input);
+                if rd.rdflags & 1 == 0 {
+                    debug_lines.clear();
+                    r.debug_lines = debug_lines;
+                }
+                input.clear();
+                r.submission = input;
             });
         }
     });
@@ -2709,24 +3968,28 @@ fn center_distance(b: Bounds, rd: &refdef_t) -> f32 {
     )
 }
 
-#[derive(Default)]
-struct Geometry {
-    vs: Vec<Vertex>,
-    indices: Vec<u32>,
-}
-impl Geometry {
-    fn polygon(&mut self, vertices: &[Vertex]) -> Range<u32> {
-        let start = self.indices.len() as u32;
-        if vertices.len() < 3 {
-            return start..start;
-        }
-        let base = self.vs.len() as u32;
-        self.vs.extend_from_slice(vertices);
-        for i in 1..vertices.len() as u32 - 1 {
-            self.indices.extend([base, base + i, base + i + 1]);
-        }
-        start..self.indices.len() as u32
+#[inline]
+fn push_poly_indexed(
+    vs: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+    vertices: &[Vertex],
+) -> Range<u32> {
+    let start = indices.len() as u32;
+    let n = vertices.len();
+    if n < 3 {
+        return start..start;
     }
+    let base = vs.len() as u32;
+    vs.extend_from_slice(vertices);
+    if n == 4 {
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    } else {
+        indices.reserve((n - 2) * 3);
+        for i in 1..n as u32 - 1 {
+            indices.extend_from_slice(&[base, base + i, base + i + 1]);
+        }
+    }
+    start..indices.len() as u32
 }
 
 fn swipe_quads(swipe: &Swipe) -> Vec<[Vertex; 4]> {
@@ -2827,8 +4090,9 @@ fn debug_line_quad(line: &FrameDebugLine, rd: &refdef_t) -> Option<[Vertex; 4]> 
     ])
 }
 
-fn vertex_normals(vs: &[Vertex], indices: &[u32]) -> Vec<V3> {
-    let mut accum = vec![[0.0f32; 3]; vs.len()];
+fn compute_vertex_normals_into(vs: &[Vertex], indices: &[u32], out: &mut Vec<V3>) {
+    out.clear();
+    out.resize(vs.len(), [0.0f32; 3]);
     for &[i0, i1, i2] in indices.as_chunks::<3>().0 {
         let (a, b, c) = (
             vs[i0 as usize].xyz,
@@ -2838,22 +4102,25 @@ fn vertex_normals(vs: &[Vertex], indices: &[u32]) -> Vec<V3> {
         let e1 = [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
         let e2 = [c[0] - b[0], c[1] - b[1], c[2] - b[2]];
         let n = cross(e1, e2);
-        for &idx in &[i0, i1, i2] {
-            let dst = &mut accum[idx as usize];
+        for idx in [i0, i1, i2] {
+            let dst = &mut out[idx as usize];
             dst[0] += n[0];
             dst[1] += n[1];
             dst[2] += n[2];
         }
     }
-    accum
-        .into_iter()
-        .map(|n| normalize(n).unwrap_or([0., 0., 1.]))
-        .collect()
+    for n in out.iter_mut() {
+        *n = normalize(*n).unwrap_or([0., 0., 1.]);
+    }
 }
 
-fn apply_deforms_cpu(
+#[allow(clippy::too_many_arguments)]
+fn apply_deforms_cpu_with_scratch(
     vs: &mut Vec<Vertex>,
     indices: &mut Vec<u32>,
+    normals: &mut Vec<V3>,
+    alt_vs: &mut Vec<Vertex>,
+    alt_indices: &mut Vec<u32>,
     deforms: &[Deform],
     seconds: f64,
     rd: &refdef_t,
@@ -2871,7 +4138,7 @@ fn apply_deforms_cpu(
                 }
             }
             Deform::Wave { div, wave } => {
-                let normals = vertex_normals(vs, indices);
+                compute_vertex_normals_into(vs, indices, normals);
                 let spread = if div != 0. && div.is_finite() {
                     1. / div
                 } else {
@@ -2879,13 +4146,13 @@ fn apply_deforms_cpu(
                 };
                 if wave.frequency == 0. {
                     let scale = wave.eval(seconds);
-                    for (v, n) in vs.iter_mut().zip(&normals) {
+                    for (v, n) in vs.iter_mut().zip(normals.iter()) {
                         for (dst, &nk) in v.xyz.iter_mut().zip(n) {
                             *dst += nk * scale;
                         }
                     }
                 } else {
-                    for (v, n) in vs.iter_mut().zip(&normals) {
+                    for (v, n) in vs.iter_mut().zip(normals.iter()) {
                         let off = (v.xyz[0] + v.xyz[1] + v.xyz[2]) * spread;
                         let mut w = wave;
                         w.phase += off;
@@ -2901,9 +4168,9 @@ fn apply_deforms_cpu(
                 height,
                 speed,
             } => {
-                let normals = vertex_normals(vs, indices);
+                compute_vertex_normals_into(vs, indices, normals);
                 let now = seconds as f32 * speed;
-                for (v, n) in vs.iter_mut().zip(&normals) {
+                for (v, n) in vs.iter_mut().zip(normals.iter()) {
                     let phase = (v.uv[0] * width + now).rem_euclid(1.) * std::f32::consts::TAU;
                     let scale = phase.sin() * height;
                     for (dst, &nk) in v.xyz.iter_mut().zip(n) {
@@ -2913,8 +4180,11 @@ fn apply_deforms_cpu(
             }
             Deform::AutoSprite => {
                 force_two_sided = true;
-                let mut new_vs = Vec::new();
-                let mut new_indices = Vec::new();
+                alt_vs.clear();
+                alt_indices.clear();
+                let quads = indices.len() / 6;
+                alt_vs.reserve(quads * 4);
+                alt_indices.reserve(quads * 6);
                 for pair in indices.as_chunks::<6>().0 {
                     let mut ids = *pair;
                     ids.sort_unstable();
@@ -2935,9 +4205,9 @@ fn apply_deforms_cpu(
                         array::from_fn(|i| corners.iter().map(|v| v[i]).sum::<f32>() * 0.25);
                     let delta = array::from_fn(|i| corners[0][i] - center[i]);
                     let radius = dot(delta, delta).sqrt() * std::f32::consts::FRAC_1_SQRT_2;
-                    let base = new_vs.len() as u32;
+                    let base = alt_vs.len() as u32;
                     for uv in [[0., 0.], [1., 0.], [1., 1.], [0., 1.]] {
-                        new_vs.push(Vertex {
+                        alt_vs.push(Vertex {
                             xyz: array::from_fn(|i| {
                                 center[i]
                                     + radius
@@ -2949,19 +4219,29 @@ fn apply_deforms_cpu(
                             color,
                         });
                     }
-                    new_indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+                    alt_indices.extend_from_slice(&[
+                        base,
+                        base + 1,
+                        base + 2,
+                        base,
+                        base + 2,
+                        base + 3,
+                    ]);
                 }
-                if !new_indices.is_empty() {
-                    *vs = new_vs;
-                    *indices = new_indices;
+                if !alt_indices.is_empty() {
+                    std::mem::swap(vs, alt_vs);
+                    std::mem::swap(indices, alt_indices);
                 }
             }
             Deform::AutoSprite2 => {
                 force_two_sided = true;
                 const EDGE_VERTS: [[usize; 2]; 6] =
                     [[0, 1], [0, 3], [0, 2], [1, 3], [1, 2], [3, 2]];
-                let mut new_vs = Vec::new();
-                let mut new_indices = Vec::new();
+                alt_vs.clear();
+                alt_indices.clear();
+                let quads = indices.len() / 6;
+                alt_vs.reserve(quads * 4);
+                alt_indices.reserve(quads * 6);
                 for pair in indices.as_chunks::<6>().0 {
                     let mut uniq = [0u32; 4];
                     let mut uniq_len = 0usize;
@@ -3036,13 +4316,13 @@ fn apply_deforms_cpu(
                             quad[i4].xyz[k] = mid1[k] + half1 * minor[k];
                         }
                     }
-                    let base = new_vs.len() as u32;
-                    new_vs.extend_from_slice(&quad);
-                    new_indices.extend(local_idx.into_iter().map(|i| base + i));
+                    let base = alt_vs.len() as u32;
+                    alt_vs.extend_from_slice(&quad);
+                    alt_indices.extend(local_idx.into_iter().map(|i| base + i));
                 }
-                if !new_indices.is_empty() {
-                    *vs = new_vs;
-                    *indices = new_indices;
+                if !alt_indices.is_empty() {
+                    std::mem::swap(vs, alt_vs);
+                    std::mem::swap(indices, alt_indices);
                 }
             }
         }
@@ -3050,9 +4330,589 @@ fn apply_deforms_cpu(
     force_two_sided
 }
 
+#[cfg(test)]
+fn apply_deforms_cpu(
+    vs: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+    deforms: &[Deform],
+    seconds: f64,
+    rd: &refdef_t,
+) -> bool {
+    let mut normals = Vec::new();
+    let mut alt_vs = Vec::new();
+    let mut alt_indices = Vec::new();
+    apply_deforms_cpu_with_scratch(
+        vs,
+        indices,
+        &mut normals,
+        &mut alt_vs,
+        &mut alt_indices,
+        deforms,
+        seconds,
+        rd,
+    )
+}
+
+struct StageEmitSpec {
+    layer: Layer,
+    shader: i32,
+    shader_start: f32,
+    lm: LmSource,
+    indices: Range<u32>,
+    cull_override: Option<CullMode>,
+    force_polygon_offset: bool,
+    blend_override: Option<Blend>,
+}
+
+struct EmitCtx<'a> {
+    r: &'a Renderer,
+    map: Option<&'a Map>,
+    white: &'a wgpu::BindGroup,
+    rd_seconds: f64,
+    draws: Vec<Draw>,
+    instances: Vec<DrawInstance>,
+    has_skinned_draws: bool,
+}
+
+impl<'a> EmitCtx<'a> {
+    fn emit_stages(
+        &mut self,
+        spec: StageEmitSpec,
+        mut push_instances: impl FnMut(
+            &mut Vec<DrawInstance>,
+            [f32; 4],
+            [f32; 4],
+            TcGen,
+        ) -> (DrawSource, Range<u32>),
+    ) {
+        if spec.indices.is_empty() {
+            return;
+        }
+        let meta = self.r.shader_meta(spec.shader);
+        let seconds = (self.rd_seconds - f64::from(spec.shader_start)).max(0.);
+        let cull = if matches!(spec.layer, Layer::Sky | Layer::ShadowFinish) {
+            CullMode::None
+        } else {
+            spec.cull_override.unwrap_or(meta.cull)
+        };
+        let polygon_offset = spec.force_polygon_offset || meta.polygon_offset;
+        let lm_bind: Option<&wgpu::BindGroup> = match spec.lm {
+            LmSource::None => None,
+            LmSource::Atlas(_) => self.map.and_then(|m| m.lightmap_atlas.as_ref()),
+            LmSource::Page(i) => self.map.and_then(|m| m.maps.get(i).and_then(Option::as_ref)),
+        };
+
+        if let Some(stages) = self.r.shader_stages(spec.shader) {
+            for stage in stages {
+                let def = &stage.definition;
+                let h = stage.handles[def.frame(seconds, stage.handles.len())];
+                let (uv_row0, uv_row1) =
+                    DrawInstance::uv_rows(def.uv_matrix(seconds), def.turb(seconds));
+                let use_lm = def.lightmap && lm_bind.is_some();
+                let lightmap = if use_lm { lm_bind.unwrap() } else { self.white }.clone();
+                let (source, inst_range) =
+                    push_instances(&mut self.instances, uv_row0, uv_row1, def.tc_gen);
+                if matches!(source, DrawSource::Skinned(_)) {
+                    self.has_skinned_draws = true;
+                }
+                self.draws.push(Draw {
+                    uv_row0,
+                    uv_row1,
+                    tc_gen: def.tc_gen,
+                    cull,
+                    polygon_offset,
+                    layer: spec.layer,
+                    source,
+                    indices: spec.indices.clone(),
+                    instance_range: Some(inst_range),
+                    diffuse: self.r.diffuse_group(h).clone(),
+                    lightmap,
+                    has_lightmap: use_lm,
+                    blend: spec.blend_override.unwrap_or(def.blend),
+                    alpha: def.test,
+                });
+            }
+        } else {
+            let blend = spec.blend_override.unwrap_or(Blend::OPAQUE);
+            let use_lm = lm_bind.is_some();
+            let lightmap = lm_bind.unwrap_or(self.white).clone();
+            let (source, inst_range) = push_instances(
+                &mut self.instances,
+                DrawInstance::IDENTITY_UV_ROW0,
+                DrawInstance::IDENTITY_UV_ROW1,
+                TcGen::Base,
+            );
+            if matches!(source, DrawSource::Skinned(_)) {
+                self.has_skinned_draws = true;
+            }
+            self.draws.push(Draw {
+                uv_row0: DrawInstance::IDENTITY_UV_ROW0,
+                uv_row1: DrawInstance::IDENTITY_UV_ROW1,
+                tc_gen: TcGen::Base,
+                cull,
+                polygon_offset,
+                layer: spec.layer,
+                source,
+                indices: spec.indices,
+                instance_range: Some(inst_range),
+                diffuse: self.r.diffuse_group(spec.shader).clone(),
+                lightmap,
+                has_lightmap: use_lm,
+                blend,
+                alpha: AlphaTest::None,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_surface_list(
+        &mut self,
+        list: &[Surface],
+        is_transparent: bool,
+        rd: &refdef_t,
+        dynamic_vs: &mut Vec<Vertex>,
+        dynamic_staging_indices: &[u32],
+        dynamic_final_indices: &mut Vec<u32>,
+        world_merged_indices: &mut Vec<u32>,
+        deform_scratch: &mut DeformScratch,
+    ) {
+        let mut idx = 0;
+        while idx < list.len() {
+            let s = &list[idx];
+            let meta = self.r.shader_meta(s.shader);
+            let single_stage_or_opaque = !is_transparent
+                || self
+                    .r
+                    .shader_stages(s.shader)
+                    .is_none_or(|st| st.len() <= 1);
+
+            // Coalesce consecutive Dynamic surfaces sharing render state (even after depth sorting).
+            if matches!(s.source, SurfaceSource::Dynamic)
+                && !meta.has_cpu_deform
+                && single_stage_or_opaque
+            {
+                let start = dynamic_final_indices.len() as u32;
+                if let Some(slice) =
+                    dynamic_staging_indices.get(s.range.start as usize..s.range.end as usize)
+                {
+                    dynamic_final_indices.extend_from_slice(slice);
+                }
+                let start_bits = s.shader_start.to_bits();
+                let mut next = idx + 1;
+                while next < list.len() {
+                    let n = &list[next];
+                    if matches!(n.source, SurfaceSource::Dynamic)
+                        && n.layer == s.layer
+                        && n.shader == s.shader
+                        && n.shader_start.to_bits() == start_bits
+                        && n.cull_override == s.cull_override
+                        && n.force_polygon_offset == s.force_polygon_offset
+                        && n.blend_override == s.blend_override
+                    {
+                        if let Some(slice) = dynamic_staging_indices
+                            .get(n.range.start as usize..n.range.end as usize)
+                        {
+                            dynamic_final_indices.extend_from_slice(slice);
+                        }
+                        next += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let end = dynamic_final_indices.len() as u32;
+                let move_delta = (meta.has_any_deform && !meta.has_cpu_deform).then(|| {
+                    let secs = (self.rd_seconds - f64::from(s.shader_start)).max(0.);
+                    eval_move_deform(&meta.deforms, secs)
+                });
+                let spec = StageEmitSpec {
+                    layer: s.layer,
+                    shader: s.shader,
+                    shader_start: s.shader_start,
+                    lm: s.lm,
+                    indices: start..end,
+                    cull_override: s.cull_override,
+                    force_polygon_offset: s.force_polygon_offset,
+                    blend_override: s.blend_override,
+                };
+                self.emit_stages(spec, |instances, uv0, uv1, tc| {
+                    let i = instances.len() as u32;
+                    if let Some(delta) = move_delta {
+                        instances.push(DrawInstance::transformed(
+                            translation_matrix(delta),
+                            uv0,
+                            uv1,
+                            tc,
+                        ));
+                    } else {
+                        instances.push(DrawInstance::world(uv0, uv1, tc));
+                    }
+                    (DrawSource::Dynamic, i..i + 1)
+                });
+                idx = next;
+                continue;
+            }
+
+            // Coalesce consecutive non-deformed World surfaces (e.g. adjacent transparent BSP faces).
+            if matches!(s.source, SurfaceSource::World)
+                && !meta.has_any_deform
+                && single_stage_or_opaque
+                && let Some(m) = self.map
+            {
+                let lm_slot = s.lm.bucket_slot();
+                let start_bits = s.shader_start.to_bits();
+                let mut next = idx + 1;
+                while next < list.len() {
+                    let n = &list[next];
+                    if matches!(n.source, SurfaceSource::World)
+                        && n.layer == s.layer
+                        && n.shader == s.shader
+                        && n.lm.bucket_slot() == lm_slot
+                        && n.shader_start.to_bits() == start_bits
+                        && n.cull_override == s.cull_override
+                        && n.force_polygon_offset == s.force_polygon_offset
+                        && n.blend_override == s.blend_override
+                    {
+                        next += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if next > idx + 1 {
+                    let merged_start = world_merged_indices.len() as u32;
+                    for item in &list[idx..next] {
+                        if let Some(slice) =
+                            m.bsp.indices.get(item.range.start as usize..item.range.end as usize)
+                        {
+                            world_merged_indices.extend_from_slice(slice);
+                        }
+                    }
+                    let merged_end = world_merged_indices.len() as u32;
+                    let spec = StageEmitSpec {
+                        layer: s.layer,
+                        shader: s.shader,
+                        shader_start: s.shader_start,
+                        lm: s.lm,
+                        indices: merged_start..merged_end,
+                        cull_override: s.cull_override,
+                        force_polygon_offset: s.force_polygon_offset,
+                        blend_override: s.blend_override,
+                    };
+                    self.emit_stages(spec, |instances, uv0, uv1, tc| {
+                        let i = instances.len() as u32;
+                        instances.push(DrawInstance::world(uv0, uv1, tc));
+                        (DrawSource::WorldMerged, i..i + 1)
+                    });
+                } else {
+                    let spec = StageEmitSpec {
+                        layer: s.layer,
+                        shader: s.shader,
+                        shader_start: s.shader_start,
+                        lm: s.lm,
+                        indices: s.range.clone(),
+                        cull_override: s.cull_override,
+                        force_polygon_offset: s.force_polygon_offset,
+                        blend_override: s.blend_override,
+                    };
+                    self.emit_stages(spec, |instances, uv0, uv1, tc| {
+                        let i = instances.len() as u32;
+                        instances.push(DrawInstance::world(uv0, uv1, tc));
+                        (DrawSource::World, i..i + 1)
+                    });
+                }
+                idx = next;
+                continue;
+            }
+
+            // General single-surface path (handles CPU deforms, Deform::Move, InlineModel, StaticProp, Skinned).
+            let seconds = (self.rd_seconds - f64::from(s.shader_start)).max(0.);
+            let mut cull_override = s.cull_override;
+
+            if meta.has_cpu_deform {
+                let extracted = match &s.source {
+                    SurfaceSource::World => self
+                        .map
+                        .map(|m| (m.bsp.vertices.as_slice(), m.bsp.indices.as_slice(), None, true)),
+                    SurfaceSource::InlineModel { matrix } => self.map.map(|m| {
+                        (
+                            m.bsp.vertices.as_slice(),
+                            m.bsp.indices.as_slice(),
+                            Some(*matrix),
+                            true,
+                        )
+                    }),
+                    SurfaceSource::Dynamic => {
+                        Some((dynamic_vs.as_slice(), dynamic_staging_indices, None, false))
+                    }
+                    SurfaceSource::StaticProp { .. } | SurfaceSource::Skinned { .. } => None,
+                };
+                if let Some((src_vs, src_indices, xform, from_bsp)) = extracted
+                    && let Some(idx_slice) =
+                        src_indices.get(s.range.start as usize..s.range.end as usize)
+                {
+                    let atlas_remap = if from_bsp
+                        && let LmSource::Atlas(lm_idx) = s.lm
+                        && let Some(layout) = self.map.and_then(|m| m.lightmap_layout)
+                    {
+                        Some((layout, lm_idx))
+                    } else {
+                        None
+                    };
+                    let DeformScratch {
+                        vs: local_vs,
+                        indices: local_indices,
+                        remap,
+                        normals,
+                        alt_vs,
+                        alt_indices,
+                    } = deform_scratch;
+                    local_vs.clear();
+                    local_indices.clear();
+                    local_indices.reserve(idx_slice.len());
+                    remap.reset();
+                    for &vi in idx_slice {
+                        let mapped = remap.get_or_insert_with(u64::from(vi), || {
+                            let mut v = src_vs[vi as usize];
+                            if let Some(mat) = xform {
+                                v.xyz = transform_point(mat, v.xyz);
+                            }
+                            if let Some((layout, lm_idx)) = atlas_remap {
+                                v.lm = layout.remap_uv(lm_idx, v.lm);
+                            }
+                            let id = local_vs.len() as u32;
+                            local_vs.push(v);
+                            id
+                        });
+                        local_indices.push(mapped);
+                    }
+                    let force_two_sided = apply_deforms_cpu_with_scratch(
+                        local_vs,
+                        local_indices,
+                        normals,
+                        alt_vs,
+                        alt_indices,
+                        &meta.deforms,
+                        seconds,
+                        rd,
+                    );
+                    if force_two_sided {
+                        cull_override = Some(CullMode::None);
+                    }
+                    if !local_indices.is_empty() {
+                        let base = dynamic_vs.len() as u32;
+                        let start = dynamic_final_indices.len() as u32;
+                        dynamic_vs.extend_from_slice(local_vs);
+                        dynamic_final_indices.extend(local_indices.iter().map(|&i| base + i));
+                        let end = dynamic_final_indices.len() as u32;
+                        let spec = StageEmitSpec {
+                            layer: s.layer,
+                            shader: s.shader,
+                            shader_start: s.shader_start,
+                            lm: s.lm,
+                            indices: start..end,
+                            cull_override,
+                            force_polygon_offset: s.force_polygon_offset,
+                            blend_override: s.blend_override,
+                        };
+                        self.emit_stages(spec, |instances, uv0, uv1, tc| {
+                            let i = instances.len() as u32;
+                            instances.push(DrawInstance::world(uv0, uv1, tc));
+                            (DrawSource::Dynamic, i..i + 1)
+                        });
+                        idx += 1;
+                        continue;
+                    }
+                }
+            }
+
+            let move_delta = (meta.has_any_deform && !meta.has_cpu_deform)
+                .then(|| eval_move_deform(&meta.deforms, seconds));
+
+            match &s.source {
+                SurfaceSource::World => {
+                    let spec = StageEmitSpec {
+                        layer: s.layer,
+                        shader: s.shader,
+                        shader_start: s.shader_start,
+                        lm: s.lm,
+                        indices: s.range.clone(),
+                        cull_override,
+                        force_polygon_offset: s.force_polygon_offset,
+                        blend_override: s.blend_override,
+                    };
+                    self.emit_stages(spec, |instances, uv0, uv1, tc| {
+                        let i = instances.len() as u32;
+                        if let Some(delta) = move_delta {
+                            instances.push(DrawInstance::transformed(
+                                translation_matrix(delta),
+                                uv0,
+                                uv1,
+                                tc,
+                            ));
+                        } else {
+                            instances.push(DrawInstance::world(uv0, uv1, tc));
+                        }
+                        (DrawSource::World, i..i + 1)
+                    });
+                }
+                SurfaceSource::Dynamic => {
+                    let start = dynamic_final_indices.len() as u32;
+                    if let Some(slice) =
+                        dynamic_staging_indices.get(s.range.start as usize..s.range.end as usize)
+                    {
+                        dynamic_final_indices.extend_from_slice(slice);
+                    }
+                    let end = dynamic_final_indices.len() as u32;
+                    let spec = StageEmitSpec {
+                        layer: s.layer,
+                        shader: s.shader,
+                        shader_start: s.shader_start,
+                        lm: s.lm,
+                        indices: start..end,
+                        cull_override,
+                        force_polygon_offset: s.force_polygon_offset,
+                        blend_override: s.blend_override,
+                    };
+                    self.emit_stages(spec, |instances, uv0, uv1, tc| {
+                        let i = instances.len() as u32;
+                        if let Some(delta) = move_delta {
+                            instances.push(DrawInstance::transformed(
+                                translation_matrix(delta),
+                                uv0,
+                                uv1,
+                                tc,
+                            ));
+                        } else {
+                            instances.push(DrawInstance::world(uv0, uv1, tc));
+                        }
+                        (DrawSource::Dynamic, i..i + 1)
+                    });
+                }
+                SurfaceSource::InlineModel { matrix } => {
+                    let mut mat = *matrix;
+                    if let Some(delta) = move_delta {
+                        for k in 0..3 {
+                            mat[3][k] += delta[k];
+                        }
+                    }
+                    let spec = StageEmitSpec {
+                        layer: s.layer,
+                        shader: s.shader,
+                        shader_start: s.shader_start,
+                        lm: s.lm,
+                        indices: s.range.clone(),
+                        cull_override,
+                        force_polygon_offset: s.force_polygon_offset,
+                        blend_override: s.blend_override,
+                    };
+                    self.emit_stages(spec, |instances, uv0, uv1, tc| {
+                        let i = instances.len() as u32;
+                        instances.push(DrawInstance::transformed(mat, uv0, uv1, tc));
+                        (DrawSource::World, i..i + 1)
+                    });
+                }
+                SurfaceSource::StaticProp {
+                    mesh,
+                    vertex_base,
+                    matrix,
+                    color_offset,
+                } => {
+                    let mut mat = *matrix;
+                    if let Some(delta) = move_delta {
+                        for k in 0..3 {
+                            mat[3][k] += delta[k];
+                        }
+                    }
+                    let spec = StageEmitSpec {
+                        layer: s.layer,
+                        shader: s.shader,
+                        shader_start: s.shader_start,
+                        lm: LmSource::None,
+                        indices: s.range.clone(),
+                        cull_override,
+                        force_polygon_offset: s.force_polygon_offset,
+                        blend_override: s.blend_override,
+                    };
+                    self.emit_stages(spec, |instances, uv0, uv1, tc| {
+                        let i = instances.len() as u32;
+                        instances.push(DrawInstance::static_prop_with_base(
+                            mat,
+                            *color_offset,
+                            *vertex_base,
+                            uv0,
+                            uv1,
+                            tc,
+                        ));
+                        (DrawSource::Mesh(mesh.clone()), i..i + 1)
+                    });
+                }
+                SurfaceSource::Skinned {
+                    mesh,
+                    matrix,
+                    morph_offset,
+                    bone_offset,
+                    light_offset,
+                } => {
+                    let mut mat = *matrix;
+                    if let Some(delta) = move_delta {
+                        for k in 0..3 {
+                            mat[3][k] += delta[k];
+                        }
+                    }
+                    let spec = StageEmitSpec {
+                        layer: s.layer,
+                        shader: s.shader,
+                        shader_start: s.shader_start,
+                        lm: LmSource::None,
+                        indices: s.range.clone(),
+                        cull_override,
+                        force_polygon_offset: s.force_polygon_offset,
+                        blend_override: s.blend_override,
+                    };
+                    self.emit_stages(spec, |instances, uv0, uv1, tc| {
+                        let i = instances.len() as u32;
+                        instances.push(DrawInstance::skinned_with_morphs(
+                            mat,
+                            *morph_offset,
+                            *bone_offset,
+                            *light_offset,
+                            uv0,
+                            uv1,
+                            tc,
+                        ));
+                        (DrawSource::Skinned(mesh.clone()), i..i + 1)
+                    });
+                }
+            }
+            idx += 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_classified_surface(
+    r: &Renderer,
+    surf: Surface,
+    other_solid_world: &mut Vec<Surface>,
+    other_alpha_world: &mut Vec<Surface>,
+    trans_world: &mut Vec<Surface>,
+    vm_solid: &mut Vec<Surface>,
+    vm_alpha: &mut Vec<Surface>,
+    vm_trans: &mut Vec<Surface>,
+) {
+    let pass = classify_world_pass(r, surf.shader, surf.blend_override);
+    match (surf.layer, pass) {
+        (Layer::Viewmodel, WorldPass::SolidOpaque) => vm_solid.push(surf),
+        (Layer::Viewmodel, WorldPass::AlphaTestOpaque) => vm_alpha.push(surf),
+        (Layer::Viewmodel, WorldPass::Transparent) => vm_trans.push(surf),
+        (_, WorldPass::SolidOpaque) => other_solid_world.push(surf),
+        (_, WorldPass::AlphaTestOpaque) => other_alpha_world.push(surf),
+        (_, WorldPass::Transparent) => trans_world.push(surf),
+    }
+}
+
 fn render(
     r: &Renderer,
-    mut input: Submission,
+    input: &mut Submission,
     debug_lines: &[FrameDebugLine],
     rd: &refdef_t,
     portal_view: bool,
@@ -3067,800 +4927,1531 @@ fn render(
     let viewport = viewport(rd, r.ui.gpu.logical, r.ui.gpu.drawable())?;
     let map = r.map.as_ref();
     let world = map.filter(|_| rd.rdflags & 1 == 0);
-    let leaves = world.map(|m| m.bsp.visible_leaves(rd, &camera));
-    let mut traversal = Vec::new();
-    let mut visible = |b: Bounds| {
-        camera.sees(b)
-            && world
-                .zip(leaves.as_ref())
-                .is_none_or(|(m, ls)| m.bsp.intersects_visible_leaf(b, ls, &mut traversal))
-    };
-    let mut surfaces = Vec::new();
-    let mut sky_index = None;
-    let mut portal = false;
-    if let (Some(m), Some(ls)) = (world, &leaves) {
-        let faces = m.bsp.visible_faces(ls, &camera);
-        for f in faces.into_iter().map(|i| &m.bsp.faces[i]).chain(
-            m.bsp
-                .terrain
-                .iter()
-                .filter(|f| rd.renderTerrain != 0 && camera.sees(f.bounds)),
-        ) {
-            if m.kinds[f.shader] == crate::sky::SurfaceKind::Sky {
-                portal |= m.portals[f.shader];
-                if m.skies.contains_key(&f.shader) {
-                    sky_index = Some(f.shader);
+    let pvs_slot = usize::from(portal_view);
+
+    RENDER_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.begin_render();
+        let cap_slot = if rd.rdflags & 1 != 0 {
+            2
+        } else if portal_view {
+            1
+        } else {
+            0
+        };
+        let hint = scratch.cap_hints[cap_slot];
+        let RenderScratch {
+            pvs_cache,
+            vis,
+            cap_hints,
+            vis_faces,
+            vis_props,
+            vis_deformed,
+            world_stamp,
+            world_shader_cache,
+            world_direct_slots,
+            world_page_map,
+            world_buckets,
+            world_face_nodes,
+            active_solid_world_buckets,
+            active_alpha_world_buckets,
+            face_sort_buf,
+            prop_stamp,
+            prop_slots,
+            prop_inst_nodes,
+            active_solid_prop_surfs,
+            active_alpha_prop_surfs,
+            prop_sort_buf,
+            skinned_batch_table,
+            skinned_batches,
+            skinned_inst_nodes,
+            active_skinned_batches,
+            skinned_sort_buf,
+            other_solid_world,
+            other_alpha_world,
+            trans_world,
+            vm_solid,
+            vm_alpha,
+            vm_trans,
+            dynamic_staging_indices,
+            deform_scratch,
+            ..
+        } = &mut *scratch;
+        let world_stamp = *world_stamp;
+        let prop_stamp = *prop_stamp;
+
+        if let Some(m) = world {
+            m.accel
+                .compute_visible_leaves(&m.bsp, rd, &camera, pvs_slot, pvs_cache, vis);
+        }
+
+        let is_visible = |b: Bounds, vis: &mut VisScratch| -> bool {
+            camera.sees(b)
+                && world.is_none_or(|m| {
+                    m.accel.intersects_visible_leaf_stamped(
+                        b,
+                        &vis.visible_leaves,
+                        &vis.node_vis_stamp,
+                        vis.frame_stamp,
+                        &mut vis.stack,
+                    )
+                })
+        };
+
+        let mut dynamic_vs: Vec<Vertex> = if hint.dynamic_vertices > 0 {
+            Vec::with_capacity(hint.dynamic_vertices)
+        } else {
+            Vec::new()
+        };
+        let mut total_world_merged_indices: usize = 0;
+        let mut sky_index: Option<u32> = None;
+        let mut portal = false;
+
+        // 1. Collect visible BSP faces & terrain chunks into flat-indexed WorldMerged buckets
+        //    (opaque, non-deformed) or per-surface lists (transparent / deformed).
+        if let Some(m) = world {
+            let num_bsp_sh = m.bsp.shaders.len();
+            if world_shader_cache.len() < num_bsp_sh {
+                world_shader_cache.resize(num_bsp_sh, (0, 0));
+            }
+            if world_direct_slots.len() < num_bsp_sh * 2 {
+                world_direct_slots.resize(num_bsp_sh * 2, (0, 0));
+            }
+            m.accel.collect_visible_faces(&camera, vis, vis_faces);
+            let mut add_world_face = |f: &crate::world::Face, uses_atlas: bool| {
+                let bsp_sh = f.shader;
+                let kind = m.kinds[bsp_sh];
+                if kind != crate::sky::SurfaceKind::OpaqueCandidate {
+                    if kind == crate::sky::SurfaceKind::Sky {
+                        portal |= m.portals[bsp_sh];
+                        let sky_slot = m.sky_for_shader[bsp_sh];
+                        if sky_slot != u32::MAX {
+                            sky_index = Some(sky_slot);
+                        }
+                    }
+                    return;
+                }
+                if f.indices.is_empty() {
+                    return;
+                }
+                let eff_sh = m.bsp_shader_canon[bsp_sh] as usize;
+                let shader = m.shaders[eff_sh];
+                let cache_entry = &mut world_shader_cache[eff_sh];
+                let sh_tag = if cache_entry.0 == world_stamp {
+                    cache_entry.1
+                } else {
+                    let pass = classify_world_pass(r, shader, None);
+                    let has_deform = r.shader_meta(shader).has_any_deform;
+                    let tag = match (pass, has_deform) {
+                        (WorldPass::Transparent, _) => WORLD_SH_TRANS,
+                        (WorldPass::SolidOpaque, false) => WORLD_SH_SOLID_BUCKET,
+                        (WorldPass::AlphaTestOpaque, false) => WORLD_SH_ALPHA_BUCKET,
+                        (WorldPass::SolidOpaque, true) => WORLD_SH_SOLID_DEFORM,
+                        (WorldPass::AlphaTestOpaque, true) => WORLD_SH_ALPHA_DEFORM,
+                    };
+                    *cache_entry = (world_stamp, tag);
+                    tag
+                };
+                if sh_tag == WORLD_SH_SOLID_BUCKET || sh_tag == WORLD_SH_ALPHA_BUCKET {
+                    let dist_key = bounds_dist_sq_key(f.bounds, rd.vieworg);
+                    let idx_count = f.indices.end - f.indices.start;
+                    total_world_merged_indices += idx_count as usize;
+                    let bucket_idx = match f.lightmap {
+                        None => {
+                            let slot = &mut world_direct_slots[eff_sh << 1];
+                            if slot.0 == world_stamp {
+                                slot.1 as usize
+                            } else {
+                                let idx = world_buckets.len();
+                                world_buckets.push(WorldBucket {
+                                    shader,
+                                    lm: LmSource::None,
+                                    min_dist_key: dist_key,
+                                    head: u32::MAX,
+                                    count: 0,
+                                    total_indices: 0,
+                                });
+                                if sh_tag == WORLD_SH_SOLID_BUCKET {
+                                    active_solid_world_buckets.push(idx as u32);
+                                } else {
+                                    active_alpha_world_buckets.push(idx as u32);
+                                }
+                                *slot = (world_stamp, idx as u32);
+                                idx
+                            }
+                        }
+                        Some(lm_idx) if uses_atlas => {
+                            let slot = &mut world_direct_slots[(eff_sh << 1) | 1];
+                            if slot.0 == world_stamp {
+                                slot.1 as usize
+                            } else {
+                                let idx = world_buckets.len();
+                                world_buckets.push(WorldBucket {
+                                    shader,
+                                    lm: LmSource::Atlas(lm_idx),
+                                    min_dist_key: dist_key,
+                                    head: u32::MAX,
+                                    count: 0,
+                                    total_indices: 0,
+                                });
+                                if sh_tag == WORLD_SH_SOLID_BUCKET {
+                                    active_solid_world_buckets.push(idx as u32);
+                                } else {
+                                    active_alpha_world_buckets.push(idx as u32);
+                                }
+                                *slot = (world_stamp, idx as u32);
+                                idx
+                            }
+                        }
+                        Some(lm_idx) => {
+                            let page_key = ((eff_sh as u64) << 32) | (lm_idx as u64);
+                            world_page_map.get_or_insert_with(page_key, || {
+                                let idx = world_buckets.len() as u32;
+                                world_buckets.push(WorldBucket {
+                                    shader,
+                                    lm: LmSource::Page(lm_idx),
+                                    min_dist_key: dist_key,
+                                    head: u32::MAX,
+                                    count: 0,
+                                    total_indices: 0,
+                                });
+                                if sh_tag == WORLD_SH_SOLID_BUCKET {
+                                    active_solid_world_buckets.push(idx);
+                                } else {
+                                    active_alpha_world_buckets.push(idx);
+                                }
+                                idx
+                            }) as usize
+                        }
+                    };
+                    let bucket = &mut world_buckets[bucket_idx];
+                    if dist_key < bucket.min_dist_key {
+                        bucket.min_dist_key = dist_key;
+                    }
+                    let node_idx = world_face_nodes.len() as u32;
+                    world_face_nodes.push(WorldFaceNode {
+                        dist_key,
+                        start: f.indices.start,
+                        end: f.indices.end,
+                        next: bucket.head,
+                    });
+                    bucket.head = node_idx;
+                    bucket.count += 1;
+                    bucket.total_indices += idx_count;
+                } else {
+                    let lm = match f.lightmap {
+                        Some(i) if uses_atlas => LmSource::Atlas(i),
+                        Some(i) => LmSource::Page(i),
+                        None => LmSource::None,
+                    };
+                    let surf = Surface {
+                        shader_start: 0.,
+                        range: f.indices.clone(),
+                        shader,
+                        lm,
+                        layer: Layer::World,
+                        source: SurfaceSource::World,
+                        cull_override: None,
+                        force_polygon_offset: false,
+                        blend_override: None,
+                        distance: center_distance(f.bounds, rd),
+                    };
+                    match sh_tag {
+                        WORLD_SH_SOLID_DEFORM => other_solid_world.push(surf),
+                        WORLD_SH_ALPHA_DEFORM => other_alpha_world.push(surf),
+                        _ => trans_world.push(surf),
+                    }
+                }
+            };
+            for &fi in vis_faces.iter() {
+                add_world_face(&m.bsp.faces[fi], m.face_uses_atlas[fi]);
+            }
+            if rd.renderTerrain != 0 {
+                for (block_idx, blk) in m.terrain_cull.iter().enumerate() {
+                    let mut mask =
+                        camera.sees_4(blk.cx, blk.cy, blk.cz, blk.ex, blk.ey, blk.ez)
+                            & blk.valid_mask;
+                    let base = block_idx * 4;
+                    while mask != 0 {
+                        let lane = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let ti = base + lane;
+                        add_world_face(&m.bsp.terrain[ti], m.terrain_uses_atlas[ti]);
+                    }
                 }
             }
-            if m.kinds[f.shader] != crate::sky::SurfaceKind::OpaqueCandidate {
-                continue;
+
+            // 2. Collect visible static props via inverted leaf CSR + 4-wide NEON frustum culling,
+            //    grouping directly by dense preassigned `prop_surf_id` into one contiguous arena.
+            m.accel.collect_visible_props(&camera, vis, vis_props);
+            let num_prop_surfs = m.prop_surfaces.len();
+            if prop_slots.len() < num_prop_surfs {
+                prop_slots.resize(num_prop_surfs, PropSlotState::default());
             }
-            surfaces.push(Surface {
-                bsp_shader: Some(f.shader),
-                shader_start: 0.,
-                range: f.indices.clone(),
-                shader: m.shaders[f.shader],
-                lm: f.lightmap,
-                layer: Layer::World,
-                source: SurfaceSource::World,
-                cull_override: None,
-                force_polygon_offset: false,
-                blend_override: None,
-                distance: center_distance(f.bounds, rd),
-            });
-        }
-    }
-    let mut dynamic = Geometry::default();
-    if let Some(m) = world {
-        let mut opaque_prop_batches: BTreeMap<(usize, usize, i32), Vec<(Matrix, u32)>> =
-            BTreeMap::new();
-        for p in &m.static_props {
-            if !visible(p.world_bounds) {
-                continue;
-            }
-            let Some(mesh) = m.static_meshes.get(p.mesh_id) else {
-                continue;
-            };
-            let Some(gpu) = mesh.gpu.as_ref() else {
-                continue;
-            };
-            for (surf_idx, surf) in mesh.surfaces.iter().enumerate() {
-                if surf.indices.is_empty() || has_cpu_deform(r, surf.shader) {
+            let mega_mesh = m.static_meshes.mega_mesh();
+            for &pi in vis_props.iter() {
+                let hot = m.static_prop_hot[pi];
+                if hot.surf_start >= hot.surf_end {
                     continue;
                 }
-                if transparent_shader(r, surf.shader) {
-                    let b = transform_bounds(surf.bounds, p.matrix);
-                    surfaces.push(Surface {
-                        bsp_shader: None,
-                        shader_start: 0.,
-                        range: surf.indices.clone(),
-                        shader: surf.shader,
-                        lm: None,
-                        layer: Layer::World,
-                        source: SurfaceSource::StaticProp {
-                            mesh: gpu.clone(),
-                            instances: vec![(p.matrix, p.color_offset)],
+                let prop_dist_key = dist_sq_key(hot.center, rd.vieworg);
+                let surf_start = hot.surf_start as usize;
+                let surf_end = hot.surf_end as usize;
+                for (offset, slot) in prop_slots[surf_start..surf_end].iter_mut().enumerate() {
+                    let surf_flat_id = surf_start + offset;
+                    if slot.stamp != prop_stamp {
+                        let meta = &m.prop_surfaces[surf_flat_id];
+                        let kind = if r.shader_meta(meta.shader).has_cpu_deform {
+                            PROP_KIND_SKIP
+                        } else {
+                            match classify_world_pass(r, meta.shader, None) {
+                                WorldPass::SolidOpaque => PROP_KIND_SOLID,
+                                WorldPass::AlphaTestOpaque => PROP_KIND_ALPHA,
+                                WorldPass::Transparent => PROP_KIND_TRANS,
+                            }
+                        };
+                        *slot = PropSlotState {
+                            stamp: prop_stamp,
+                            kind,
+                            head: u32::MAX,
+                            count: 0,
+                            min_dist_key: u32::MAX,
+                        };
+                    }
+                    match slot.kind {
+                        PROP_KIND_SKIP => {}
+                        PROP_KIND_TRANS => {
+                            let meta = &m.prop_surfaces[surf_flat_id];
+                            let p = &m.static_props[pi];
+                            let gpu_mesh = match mega_mesh {
+                                Some(mega) => mega.clone(),
+                                None => match m
+                                    .static_meshes
+                                    .get(meta.mesh_id as usize)
+                                    .and_then(|sm| sm.gpu.as_ref())
+                                {
+                                    Some(gpu) => gpu.clone(),
+                                    None => continue,
+                                },
+                            };
+                            let b = transform_bounds_fast(meta.bounds, p.matrix);
+                            trans_world.push(Surface {
+                                shader_start: 0.,
+                                range: meta.indices.clone(),
+                                shader: meta.shader,
+                                lm: LmSource::None,
+                                layer: Layer::World,
+                                source: SurfaceSource::StaticProp {
+                                    mesh: gpu_mesh,
+                                    vertex_base: meta.vertex_base,
+                                    matrix: p.matrix,
+                                    color_offset: p.color_offset,
+                                },
+                                cull_override: None,
+                                force_polygon_offset: false,
+                                blend_override: None,
+                                distance: center_distance(b, rd),
+                            });
+                        }
+                        kind => {
+                            if slot.count == 0 {
+                                if kind == PROP_KIND_SOLID {
+                                    active_solid_prop_surfs.push(surf_flat_id as u32);
+                                } else {
+                                    active_alpha_prop_surfs.push(surf_flat_id as u32);
+                                }
+                            }
+                            if prop_dist_key < slot.min_dist_key {
+                                slot.min_dist_key = prop_dist_key;
+                            }
+                            let node_idx = prop_inst_nodes.len() as u32;
+                            prop_inst_nodes.push(PropInstNode {
+                                dist_key: prop_dist_key,
+                                placement_idx: pi as u32,
+                                next: slot.head,
+                            });
+                            slot.head = node_idx;
+                            slot.count += 1;
+                        }
+                    }
+                }
+            }
+
+            // 3. Collect visible CPU-deformed static props via inverted leaf CSR.
+            m.accel
+                .collect_visible_deformed_props(&camera, vis, vis_deformed);
+            for &di in vis_deformed.iter() {
+                let dp = &m.deformed_props[di];
+                if !dp.indices.is_empty() {
+                    let base = dynamic_vs.len() as u32;
+                    let start = dynamic_staging_indices.len() as u32;
+                    dynamic_vs.extend_from_slice(&dp.vertices);
+                    dynamic_staging_indices.extend(dp.indices.iter().map(|&i| base + i));
+                    push_classified_surface(
+                        r,
+                        Surface {
+                            shader_start: 0.,
+                            range: start..dynamic_staging_indices.len() as u32,
+                            shader: dp.shader,
+                            lm: LmSource::None,
+                            layer: Layer::World,
+                            source: SurfaceSource::Dynamic,
+                            cull_override: None,
+                            force_polygon_offset: false,
+                            blend_override: None,
+                            distance: center_distance(dp.bounds, rd),
+                        },
+                        other_solid_world,
+                        other_alpha_world,
+                        trans_world,
+                        vm_solid,
+                        vm_alpha,
+                        vm_trans,
+                    );
+                }
+            }
+        }
+
+        // 4. Collect GPU-skinned entities (batching opaque identical meshes into instanced draws).
+        for (sub_idx, sub) in input.skinned_models.iter().enumerate() {
+            if sub.renderfx & RF_SHADOW_PLANE as i32 != 0
+                || (portal_view && sub.renderfx & RF_FIRST_PERSON as i32 != 0)
+            {
+                continue;
+            }
+            let always_visible = sub.renderfx & (RF_DEPTHHACK | RF_FIRST_PERSON) as i32 != 0;
+            if !always_visible && !camera.sees(sub.world_bounds) {
+                continue;
+            }
+            let layer = entity_layer(sub.renderfx);
+            let dist_key = bounds_dist_sq_key(sub.world_bounds, rd.vieworg);
+            let passes = &input.skinned_passes[sub.pass_start as usize..sub.pass_end as usize];
+            for &(idx_start, idx_end, shader) in passes {
+                if idx_start >= idx_end {
+                    continue;
+                }
+                let pass = classify_world_pass(r, shader, None);
+                if pass == WorldPass::Transparent {
+                    let surf = Surface {
+                        shader_start: sub.shader_time,
+                        range: idx_start..idx_end,
+                        shader,
+                        lm: LmSource::None,
+                        layer,
+                        source: SurfaceSource::Skinned {
+                            mesh: sub.gpu.clone(),
+                            matrix: sub.matrix,
+                            morph_offset: sub.morph_offset,
+                            bone_offset: sub.bone_offset,
+                            light_offset: sub.light_offset,
                         },
                         cull_override: None,
                         force_polygon_offset: false,
                         blend_override: None,
-                        distance: center_distance(b, rd),
-                    });
+                        distance: center_distance(sub.world_bounds, rd),
+                    };
+                    if layer == Layer::Viewmodel {
+                        vm_trans.push(surf);
+                    } else {
+                        trans_world.push(surf);
+                    }
                 } else {
-                    opaque_prop_batches
-                        .entry((p.mesh_id, surf_idx, surf.shader))
-                        .or_default()
-                        .push((p.matrix, p.color_offset));
+                    let slot_idx = usize::from(layer == Layer::Viewmodel) * 2
+                        + usize::from(pass == WorldPass::AlphaTestOpaque);
+                    let key = SkinnedBatchKey {
+                        mesh_id: sub.mesh_id,
+                        idx_start,
+                        idx_end,
+                        shader,
+                        shader_time_bits: sub.shader_time.to_bits(),
+                        layer_pass: slot_idx as u8,
+                    };
+                    let inst = SkinnedInst {
+                        matrix: sub.matrix,
+                        morph_offset: sub.morph_offset,
+                        bone_offset: sub.bone_offset,
+                        light_offset: sub.light_offset,
+                    };
+                    let batch_idx = skinned_batch_table.get_or_insert_with(key, || {
+                        let idx = skinned_batches.len() as u32;
+                        skinned_batches.push(SkinnedBatch {
+                            sample_sub_idx: sub_idx as u32,
+                            key,
+                            shader_time: sub.shader_time,
+                            min_dist_key: dist_key,
+                            head: u32::MAX,
+                            count: 0,
+                        });
+                        active_skinned_batches[slot_idx].push(idx);
+                        idx
+                    }) as usize;
+                    let batch = &mut skinned_batches[batch_idx];
+                    if dist_key < batch.min_dist_key {
+                        batch.min_dist_key = dist_key;
+                    }
+                    let node_idx = skinned_inst_nodes.len() as u32;
+                    skinned_inst_nodes.push(SkinnedInstNode {
+                        dist_key,
+                        inst,
+                        next: batch.head,
+                    });
+                    batch.head = node_idx;
+                    batch.count += 1;
                 }
             }
         }
-        for ((mesh_id, surf_idx, shader), inst_list) in opaque_prop_batches {
-            if let Some(mesh) = m.static_meshes.get(mesh_id)
-                && let Some(gpu) = mesh.gpu.as_ref()
-                && let Some(surf) = mesh.surfaces.get(surf_idx)
+
+        // 5. Collect CPU-skinned fallback models, polys, terrain marks, swipes, debug lines, sprites, inline models.
+        for (batch, fx, _) in input.models.drain(..) {
+            if fx & RF_SHADOW_PLANE as i32 != 0
+                || (portal_view && fx & RF_FIRST_PERSON as i32 != 0)
             {
-                surfaces.push(Surface {
-                    bsp_shader: None,
-                    shader_start: 0.,
-                    range: surf.indices.clone(),
-                    shader,
-                    lm: None,
-                    layer: Layer::World,
-                    source: SurfaceSource::StaticProp {
-                        mesh: gpu.clone(),
-                        instances: inst_list,
-                    },
-                    cull_override: None,
-                    force_polygon_offset: false,
-                    blend_override: None,
-                    distance: 0.,
-                });
+                continue;
+            }
+            let layer = entity_layer(fx);
+            if let Ok(parts) = batch.append_to(&mut dynamic_vs, dynamic_staging_indices) {
+                for part in parts {
+                    if camera.sees(part.bounds) {
+                        push_classified_surface(
+                            r,
+                            Surface {
+                                shader_start: 0.,
+                                range: part.indices,
+                                shader: part.shader,
+                                lm: LmSource::None,
+                                layer,
+                                source: SurfaceSource::Dynamic,
+                                cull_override: None,
+                                force_polygon_offset: false,
+                                blend_override: None,
+                                distance: center_distance(part.bounds, rd),
+                            },
+                            other_solid_world,
+                            other_alpha_world,
+                            trans_world,
+                            vm_solid,
+                            vm_alpha,
+                            vm_trans,
+                        );
+                    }
+                }
             }
         }
-        for dp in &m.deformed_props {
-            if visible(dp.bounds) && !dp.indices.is_empty() {
-                let base = dynamic.vs.len() as u32;
-                let start = dynamic.indices.len() as u32;
-                dynamic.vs.extend_from_slice(&dp.vertices);
-                dynamic.indices.extend(dp.indices.iter().map(|&i| base + i));
-                surfaces.push(Surface {
-                    bsp_shader: None,
-                    shader_start: 0.,
-                    range: start..dynamic.indices.len() as u32,
-                    shader: dp.shader,
-                    lm: None,
-                    layer: Layer::World,
-                    source: SurfaceSource::Dynamic,
-                    cull_override: None,
-                    force_polygon_offset: false,
-                    blend_override: None,
-                    distance: center_distance(dp.bounds, rd),
-                });
-            }
-        }
-        if let Some(sky) = sky_index.and_then(|i| m.skies.get(&i)) {
-            for (quad, texture) in crate::sky::skybox(rd.vieworg).iter().zip(sky.faces) {
-                if let Some(shader) = texture {
-                    surfaces.push(Surface {
-                        bsp_shader: None,
+        for &(shader, ref range) in &input.polys {
+            let verts = &input.poly_verts[range.start as usize..range.end as usize];
+            let b = Bounds::of(verts);
+            if is_visible(b, vis) {
+                push_classified_surface(
+                    r,
+                    Surface {
                         shader_start: 0.,
-                        range: dynamic.polygon(quad),
+                        range: push_poly_indexed(&mut dynamic_vs, dynamic_staging_indices, verts),
                         shader,
-                        lm: None,
-                        layer: Layer::Sky,
+                        lm: LmSource::None,
+                        layer: Layer::World,
+                        source: SurfaceSource::Dynamic,
+                        cull_override: Some(CullMode::None),
+                        force_polygon_offset: true,
+                        blend_override: None,
+                        distance: center_distance(b, rd),
+                    },
+                    other_solid_world,
+                    other_alpha_world,
+                    trans_world,
+                    vm_solid,
+                    vm_alpha,
+                    vm_trans,
+                );
+            }
+        }
+        if !portal_view && rd.rdflags & 1 == 0 {
+            for (_terrain_index, shader, verts) in input.terrain_marks.iter_spans() {
+                let b = Bounds::of(verts);
+                if camera.sees(b) {
+                    push_classified_surface(
+                        r,
+                        Surface {
+                            shader_start: 0.,
+                            range: push_poly_indexed(
+                                &mut dynamic_vs,
+                                dynamic_staging_indices,
+                                verts,
+                            ),
+                            shader,
+                            lm: LmSource::None,
+                            layer: Layer::World,
+                            source: SurfaceSource::Dynamic,
+                            cull_override: Some(CullMode::None),
+                            force_polygon_offset: true,
+                            blend_override: None,
+                            distance: center_distance(b, rd),
+                        },
+                        other_solid_world,
+                        other_alpha_world,
+                        trans_world,
+                        vm_solid,
+                        vm_alpha,
+                        vm_trans,
+                    );
+                }
+            }
+            if let Some(active) = input.active_swipe.take()
+                && active.points.len() >= 2
+            {
+                input.swipes.push(active);
+            }
+            for swipe in input.swipes.drain(..) {
+                let quads = swipe_quads(&swipe);
+                if quads.is_empty() {
+                    continue;
+                }
+                let start = dynamic_staging_indices.len() as u32;
+                let mut b = Bounds([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+                for quad in &quads {
+                    push_poly_indexed(&mut dynamic_vs, dynamic_staging_indices, quad);
+                    let qb = Bounds::of(quad);
+                    for k in 0..3 {
+                        b.0[k] = b.0[k].min(qb.0[k]);
+                        b.1[k] = b.1[k].max(qb.1[k]);
+                    }
+                }
+                push_classified_surface(
+                    r,
+                    Surface {
+                        shader_start: 0.,
+                        range: start..dynamic_staging_indices.len() as u32,
+                        shader: swipe.shader,
+                        lm: LmSource::None,
+                        layer: Layer::World,
                         source: SurfaceSource::Dynamic,
                         cull_override: Some(CullMode::None),
                         force_polygon_offset: false,
                         blend_override: None,
-                        distance: f32::INFINITY,
+                        distance: center_distance(b, rd),
+                    },
+                    other_solid_world,
+                    other_alpha_world,
+                    trans_world,
+                    vm_solid,
+                    vm_alpha,
+                    vm_trans,
+                );
+            }
+            if !debug_lines.is_empty() {
+                let start = dynamic_staging_indices.len() as u32;
+                for line in debug_lines {
+                    if let Some(quad) = debug_line_quad(line, rd) {
+                        push_poly_indexed(&mut dynamic_vs, dynamic_staging_indices, &quad);
+                    }
+                }
+                let end = dynamic_staging_indices.len() as u32;
+                if end > start {
+                    trans_world.push(Surface {
+                        shader_start: 0.,
+                        range: start..end,
+                        shader: 0,
+                        lm: LmSource::None,
+                        layer: Layer::World,
+                        source: SurfaceSource::Dynamic,
+                        cull_override: Some(CullMode::None),
+                        force_polygon_offset: false,
+                        blend_override: Some(Blend::ALPHA),
+                        distance: 0.,
                     });
                 }
             }
-            if let Some((parms, shader)) = &sky.clouds {
-                let (vs, idx) = crate::sky::cloud_layer(rd.vieworg, parms);
-                let base = dynamic.vs.len() as u32;
-                let start = dynamic.indices.len() as u32;
-                dynamic.vs.extend(vs);
-                dynamic.indices.extend(idx.into_iter().map(|i| i + base));
-                surfaces.push(Surface {
-                    bsp_shader: None,
-                    shader_start: 0.,
-                    range: start..dynamic.indices.len() as u32,
-                    shader: *shader,
-                    lm: None,
-                    layer: Layer::Sky,
-                    source: SurfaceSource::Dynamic,
-                    cull_override: Some(CullMode::None),
-                    force_polygon_offset: false,
-                    blend_override: None,
-                    distance: f32::INFINITY,
-                });
-            }
         }
-    }
-    for sub in input.skinned_models {
-        if sub.renderfx & RF_SHADOW_PLANE as i32 != 0
-            || (portal_view && sub.renderfx & RF_FIRST_PERSON as i32 != 0)
-        {
-            continue;
-        }
-        let always_visible = sub.renderfx & (RF_DEPTHHACK | RF_FIRST_PERSON) as i32 != 0;
-        if !always_visible && !camera.sees(sub.world_bounds) {
-            continue;
-        }
-        let layer = entity_layer(sub.renderfx);
-        let distance = center_distance(sub.world_bounds, rd);
-        for (range, shader) in sub.passes {
-            if range.is_empty() {
-                continue;
-            }
-            surfaces.push(Surface {
-                bsp_shader: None,
-                shader_start: sub.shader_time,
-                range,
-                shader,
-                lm: None,
-                layer,
-                source: SurfaceSource::Skinned {
-                    mesh: sub.gpu.clone(),
-                    matrix: sub.matrix,
-                    bone_offset: sub.bone_offset,
-                    light_offset: sub.light_offset,
-                },
-                cull_override: None,
-                force_polygon_offset: false,
-                blend_override: None,
-                distance,
-            });
-        }
-    }
-    for (batch, fx, _) in input.models {
-        if fx & RF_SHADOW_PLANE as i32 != 0 || (portal_view && fx & RF_FIRST_PERSON as i32 != 0) {
-            continue;
-        }
-        let layer = entity_layer(fx);
-        if let Ok(parts) = batch.append_to(&mut dynamic.vs, &mut dynamic.indices) {
-            for part in parts {
-                if camera.sees(part.bounds) {
-                    surfaces.push(Surface {
-                        bsp_shader: None,
-                        shader_start: 0.,
-                        range: part.indices,
-                        shader: part.shader,
-                        lm: None,
-                        layer,
-                        source: SurfaceSource::Dynamic,
-                        cull_override: None,
-                        force_polygon_offset: false,
-                        blend_override: None,
-                        distance: center_distance(part.bounds, rd),
-                    })
+        for sprite in &input.sprites {
+            if let Some(vertices) = sprite.quad(rd) {
+                let b = Bounds::of(&vertices);
+                if is_visible(b, vis) {
+                    push_classified_surface(
+                        r,
+                        Surface {
+                            shader_start: sprite.shader_time,
+                            range: push_poly_indexed(
+                                &mut dynamic_vs,
+                                dynamic_staging_indices,
+                                &vertices,
+                            ),
+                            shader: sprite.model.shader,
+                            lm: LmSource::None,
+                            layer: entity_layer(sprite.renderfx),
+                            source: SurfaceSource::Dynamic,
+                            cull_override: Some(CullMode::None),
+                            force_polygon_offset: false,
+                            blend_override: None,
+                            distance: center_distance(b, rd),
+                        },
+                        other_solid_world,
+                        other_alpha_world,
+                        trans_world,
+                        vm_solid,
+                        vm_alpha,
+                        vm_trans,
+                    );
                 }
             }
         }
-    }
-    for p in input.polys {
-        let b = Bounds::of(&p.vertices);
-        if visible(b) {
-            surfaces.push(Surface {
-                bsp_shader: None,
-                shader_start: 0.,
-                range: dynamic.polygon(&p.vertices),
-                shader: p.shader,
-                lm: None,
-                layer: Layer::World,
-                source: SurfaceSource::Dynamic,
-                cull_override: Some(CullMode::None),
-                force_polygon_offset: true,
-                blend_override: None,
-                distance: center_distance(b, rd),
-            });
-        }
-    }
-    if !portal_view && rd.rdflags & 1 == 0 {
-        for mark in input.terrain_marks.into_marks() {
-            let b = Bounds::of(&mark.vertices);
-            if camera.sees(b) {
-                surfaces.push(Surface {
-                    bsp_shader: None,
-                    shader_start: 0.,
-                    range: dynamic.polygon(&mark.vertices),
-                    shader: mark.shader,
-                    lm: None,
-                    layer: Layer::World,
-                    source: SurfaceSource::Dynamic,
-                    cull_override: Some(CullMode::None),
-                    force_polygon_offset: true,
-                    blend_override: None,
-                    distance: center_distance(b, rd),
-                });
-            }
-        }
-        if let Some(active) = input.active_swipe.take()
-            && active.points.len() >= 2
-        {
-            input.swipes.push(active);
-        }
-        for swipe in input.swipes {
-            let quads = swipe_quads(&swipe);
-            if quads.is_empty() {
+        for &index in &input.entities {
+            let e = &r.frame_entities[index];
+            if e.renderfx & RF_THIRD_PERSON as i32 != 0 {
                 continue;
             }
-            let start = dynamic.indices.len() as u32;
-            let mut b = Bounds([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
-            for quad in &quads {
-                dynamic.polygon(quad);
-                let qb = Bounds::of(quad);
-                for k in 0..3 {
-                    b.0[k] = b.0[k].min(qb.0[k]);
-                    b.1[k] = b.1[k].max(qb.1[k]);
-                }
-            }
-            surfaces.push(Surface {
-                bsp_shader: None,
-                shader_start: 0.,
-                range: start..dynamic.indices.len() as u32,
-                shader: swipe.shader,
-                lm: None,
-                layer: Layer::World,
-                source: SurfaceSource::Dynamic,
-                cull_override: Some(CullMode::None),
-                force_polygon_offset: false,
-                blend_override: None,
-                distance: center_distance(b, rd),
-            });
-        }
-        if !debug_lines.is_empty() {
-            let start = dynamic.indices.len() as u32;
-            for line in debug_lines {
-                if let Some(quad) = debug_line_quad(line, rd) {
-                    dynamic.polygon(&quad);
-                }
-            }
-            let end = dynamic.indices.len() as u32;
-            if end > start {
-                surfaces.push(Surface {
-                    bsp_shader: None,
-                    shader_start: 0.,
-                    range: start..end,
-                    shader: 0,
-                    lm: None,
-                    layer: Layer::World,
-                    source: SurfaceSource::Dynamic,
-                    cull_override: Some(CullMode::None),
-                    force_polygon_offset: false,
-                    blend_override: Some(Blend::ALPHA),
-                    distance: 0.,
-                });
-            }
-        }
-    }
-    for sprite in input.sprites {
-        if let Some(vertices) = sprite.quad(rd) {
-            let b = Bounds::of(&vertices);
-            if visible(b) {
-                surfaces.push(Surface {
-                    bsp_shader: None,
-                    shader_start: sprite.shader_time,
-                    range: dynamic.polygon(&vertices),
-                    shader: sprite.model.shader,
-                    lm: None,
-                    layer: entity_layer(sprite.renderfx),
-                    source: SurfaceSource::Dynamic,
-                    cull_override: Some(CullMode::None),
-                    force_polygon_offset: false,
-                    blend_override: None,
-                    distance: center_distance(b, rd),
-                });
-            }
-        }
-    }
-    for index in input.entities {
-        let e = &r.frame_entities[index];
-        if e.renderfx & RF_THIRD_PERSON as i32 != 0 {
-            continue;
-        }
-        if e.reType == refEntityType_t_RT_MODEL {
-            let Some(m) = map else { continue };
-            if e.hModel <= 0 {
-                continue;
-            }
-            let Some(faces) = m.bsp.models.get(e.hModel as usize) else {
-                continue;
-            };
-            let scale = if e.scale == 0. { 1. } else { e.scale };
-            let matrix = entity_matrix(e.origin, e.axis, scale);
-            let layer = entity_layer(e.renderfx);
-            for f in &m.bsp.faces[faces.clone()] {
-                if f.indices.is_empty() || m.kinds[f.shader] == crate::sky::SurfaceKind::Hidden {
+            if e.reType == refEntityType_t_RT_MODEL {
+                let Some(m) = map else { continue };
+                if e.hModel <= 0 {
                     continue;
                 }
-                let b = transform_bounds(f.bounds, matrix);
-                if !visible(b) {
+                let model_idx = e.hModel as usize;
+                let Some(faces) = m.bsp.models.get(model_idx) else {
+                    continue;
+                };
+                let Some(model_bounds) = m
+                    .inline_model_bounds
+                    .get(model_idx)
+                    .copied()
+                    .flatten()
+                else {
+                    continue;
+                };
+                let scale = if e.scale == 0. { 1. } else { e.scale };
+                let matrix = entity_matrix(e.origin, e.axis, scale);
+                if !is_visible(transform_bounds_fast(model_bounds, matrix), vis) {
                     continue;
                 }
-                surfaces.push(Surface {
-                    bsp_shader: (e.customShader == 0).then_some(f.shader),
-                    shader_start: e.shaderTime,
-                    range: f.indices.clone(),
-                    shader: if e.customShader != 0 {
-                        e.customShader
-                    } else {
-                        m.shaders[f.shader]
-                    },
-                    lm: f.lightmap,
-                    layer,
-                    source: SurfaceSource::InlineModel { matrix },
+                let layer = entity_layer(e.renderfx);
+                for fi in faces.clone() {
+                    let f = &m.bsp.faces[fi];
+                    if f.indices.is_empty()
+                        || m.kinds[f.shader] == crate::sky::SurfaceKind::Hidden
+                    {
+                        continue;
+                    }
+                    let b = transform_bounds_fast(f.bounds, matrix);
+                    if !is_visible(b, vis) {
+                        continue;
+                    }
+                    let lm = match f.lightmap {
+                        Some(i) if m.face_uses_atlas[fi] => LmSource::Atlas(i),
+                        Some(i) => LmSource::Page(i),
+                        None => LmSource::None,
+                    };
+                    push_classified_surface(
+                        r,
+                        Surface {
+                            shader_start: e.shaderTime,
+                            range: f.indices.clone(),
+                            shader: if e.customShader != 0 {
+                                e.customShader
+                            } else {
+                                m.shaders[f.shader]
+                            },
+                            lm,
+                            layer,
+                            source: SurfaceSource::InlineModel { matrix },
+                            cull_override: None,
+                            force_polygon_offset: false,
+                            blend_override: None,
+                            distance: center_distance(b, rd),
+                        },
+                        other_solid_world,
+                        other_alpha_world,
+                        trans_world,
+                        vm_solid,
+                        vm_alpha,
+                        vm_trans,
+                    );
+                }
+            } else if let Some(vertices) = entity_quad(e, rd) {
+                let b = Bounds::of(&vertices);
+                if is_visible(b, vis) {
+                    push_classified_surface(
+                        r,
+                        Surface {
+                            shader_start: e.shaderTime,
+                            range: push_poly_indexed(
+                                &mut dynamic_vs,
+                                dynamic_staging_indices,
+                                &vertices,
+                            ),
+                            shader: e.customShader,
+                            lm: LmSource::None,
+                            layer: entity_layer(e.renderfx),
+                            source: SurfaceSource::Dynamic,
+                            cull_override: Some(CullMode::None),
+                            force_polygon_offset: false,
+                            blend_override: None,
+                            distance: center_distance(b, rd),
+                        },
+                        other_solid_world,
+                        other_alpha_world,
+                        trans_world,
+                        vm_solid,
+                        vm_alpha,
+                        vm_trans,
+                    );
+                }
+            }
+        }
+
+        // 6. Emit draws in Early-Z optimal order:
+        //    Phase 0: Solid Opaque World (WorldMerged -> PropMegaMesh -> Skinned -> Other, front-to-back)
+        //    Phase 1: Alpha-Tested Opaque World (WorldMerged -> PropMegaMesh -> Skinned -> Other, front-to-back)
+        //    Phase 2: Sky (Static GPU Skybox -> Static GPU Cloud Layer, Early-Z rejected behind opaque!)
+        //    Phase 3: Transparent World (strictly back-to-front, coalescing consecutive Dynamic/World draws)
+        //    Phase 4: Viewmodel (Solid -> AlphaTest -> Transparent)
+        //    Phase 5: ShadowFinish
+        let world_merged_cap = if total_world_merged_indices == 0 && trans_world.is_empty() {
+            0
+        } else {
+            total_world_merged_indices.max(hint.world_merged_indices)
+        };
+        let mut world_merged_indices: Vec<u32> = if world_merged_cap > 0 {
+            Vec::with_capacity(world_merged_cap)
+        } else {
+            Vec::new()
+        };
+        let dyn_idx_cap = if dynamic_staging_indices.is_empty() && hint.dynamic_indices == 0 {
+            0
+        } else {
+            dynamic_staging_indices.len().max(hint.dynamic_indices)
+        };
+        let mut dynamic_final_indices: Vec<u32> = if dyn_idx_cap > 0 {
+            Vec::with_capacity(dyn_idx_cap)
+        } else {
+            Vec::new()
+        };
+
+        let other_surface_count = other_solid_world.len()
+            + other_alpha_world.len()
+            + trans_world.len()
+            + vm_solid.len()
+            + vm_alpha.len()
+            + vm_trans.len();
+        let est_draws = (world_buckets.len()
+            + active_solid_prop_surfs.len()
+            + active_alpha_prop_surfs.len()
+            + skinned_batches.len()
+            + other_surface_count
+            + 16)
+        .max(hint.draws);
+        let est_instances = (world_buckets.len()
+            + prop_inst_nodes.len()
+            + skinned_inst_nodes.len()
+            + other_surface_count
+            + 16)
+        .max(hint.instances);
+
+        let white = &r.ui.texture(0).group.world;
+        let rd_seconds = f64::from(rd.time) / 1000.;
+        let mut ctx = EmitCtx {
+            r,
+            map,
+            white,
+            rd_seconds,
+            draws: Vec::with_capacity(est_draws),
+            instances: Vec::with_capacity(est_instances),
+            has_skinned_draws: false,
+        };
+
+        let emit_world_buckets = |ctx: &mut EmitCtx<'_>,
+                                  active: &mut Vec<u32>,
+                                  buckets: &[WorldBucket],
+                                  face_nodes: &[WorldFaceNode],
+                                  sort_buf: &mut Vec<(u32, u32, u32)>,
+                                  merged: &mut Vec<u32>| {
+            let Some(m) = world else { return };
+            if active.is_empty() {
+                return;
+            }
+            if active.len() > 1 {
+                active.sort_unstable_by_key(|&bi| buckets[bi as usize].min_dist_key);
+            }
+            let bsp_indices = m.bsp.indices.as_slice();
+            for &bi in active.iter() {
+                let b = &buckets[bi as usize];
+                let start = merged.len() as u32;
+                merged.reserve(b.total_indices as usize);
+                if b.count == 1 {
+                    let node = face_nodes[b.head as usize];
+                    if let Some(slice) = bsp_indices.get(node.start as usize..node.end as usize) {
+                        merged.extend_from_slice(slice);
+                    }
+                } else {
+                    sort_buf.clear();
+                    sort_buf.reserve(b.count as usize);
+                    let mut cur = b.head;
+                    while cur != u32::MAX {
+                        let node = face_nodes[cur as usize];
+                        sort_buf.push((node.dist_key, node.start, node.end));
+                        cur = node.next;
+                    }
+                    sort_buf.sort_unstable_by_key(|&(d, _, _)| d);
+                    for &(_, f_start, f_end) in sort_buf.iter() {
+                        if let Some(slice) = bsp_indices.get(f_start as usize..f_end as usize) {
+                            merged.extend_from_slice(slice);
+                        }
+                    }
+                }
+                let end = merged.len() as u32;
+                if end == start {
+                    continue;
+                }
+                let spec = StageEmitSpec {
+                    layer: Layer::World,
+                    shader: b.shader,
+                    shader_start: 0.,
+                    lm: b.lm,
+                    indices: start..end,
                     cull_override: None,
                     force_polygon_offset: false,
                     blend_override: None,
-                    distance: center_distance(b, rd),
+                };
+                ctx.emit_stages(spec, |instances, uv0, uv1, tc| {
+                    let i = instances.len() as u32;
+                    instances.push(DrawInstance::world(uv0, uv1, tc));
+                    (DrawSource::WorldMerged, i..i + 1)
                 });
             }
-        } else if let Some(vertices) = entity_quad(e, rd) {
-            let b = Bounds::of(&vertices);
-            if visible(b) {
-                surfaces.push(Surface {
-                    bsp_shader: None,
-                    shader_start: e.shaderTime,
-                    range: dynamic.polygon(&vertices),
-                    shader: e.customShader,
-                    lm: None,
-                    layer: entity_layer(e.renderfx),
-                    source: SurfaceSource::Dynamic,
-                    cull_override: Some(CullMode::None),
+        };
+
+        let emit_prop_batches = |ctx: &mut EmitCtx<'_>,
+                                 sort_instances: bool,
+                                 active: &mut Vec<u32>,
+                                 slots: &[PropSlotState],
+                                 inst_nodes: &[PropInstNode],
+                                 sort_buf: &mut Vec<(u32, u32)>| {
+            let Some(m) = world else { return };
+            if active.is_empty() {
+                return;
+            }
+            if active.len() > 1 {
+                active.sort_unstable_by_key(|&id| slots[id as usize].min_dist_key);
+            }
+            let mega_mesh = m.static_meshes.mega_mesh();
+            let seconds = ctx.rd_seconds.max(0.);
+            for &surf_flat_id in active.iter() {
+                let slot = &slots[surf_flat_id as usize];
+                let meta = &m.prop_surfaces[surf_flat_id as usize];
+                let gpu_mesh_ref = match mega_mesh {
+                    Some(mega) => mega,
+                    None => match m
+                        .static_meshes
+                        .get(meta.mesh_id as usize)
+                        .and_then(|sm| sm.gpu.as_ref())
+                    {
+                        Some(gpu) => gpu,
+                        None => continue,
+                    },
+                };
+                let shader_meta = r.shader_meta(meta.shader);
+                let move_delta = (shader_meta.has_any_deform && !shader_meta.has_cpu_deform)
+                    .then(|| eval_move_deform(&shader_meta.deforms, seconds));
+                let use_sorted = sort_instances && slot.count > 1;
+                if use_sorted {
+                    sort_buf.clear();
+                    sort_buf.reserve(slot.count as usize);
+                    let mut cur = slot.head;
+                    while cur != u32::MAX {
+                        let node = inst_nodes[cur as usize];
+                        sort_buf.push((node.dist_key, node.placement_idx));
+                        cur = node.next;
+                    }
+                    sort_buf.sort_unstable_by_key(|&(d, _)| d);
+                }
+                let spec = StageEmitSpec {
+                    layer: Layer::World,
+                    shader: meta.shader,
+                    shader_start: 0.,
+                    lm: LmSource::None,
+                    indices: meta.indices.clone(),
+                    cull_override: None,
                     force_polygon_offset: false,
                     blend_override: None,
-                    distance: center_distance(b, rd),
-                });
-            }
-        }
-    }
-    // Keep each surface's stages contiguous and draw translucent surfaces back to front.
-    let transparent = |s: &Surface| {
-        s.blend_override.is_some_and(|b| b != Blend::OPAQUE) || transparent_shader(r, s.shader)
-    };
-    surfaces.sort_by(|a, b| {
-        a.layer
-            .cmp(&b.layer)
-            .then_with(|| match (transparent(a), transparent(b)) {
-                (true, true) => b.distance.total_cmp(&a.distance),
-                (x, y) => x.cmp(&y),
-            })
-    });
-    let white = &r.ui.texture(0).group.world;
-    let mut draws = Vec::new();
-    let mut instances = Vec::new();
-    for mut s in surfaces {
-        let seconds = (f64::from(rd.time) / 1000. - f64::from(s.shader_start)).max(0.);
-        let material = material_for(r, s.shader);
-        if has_any_deform(r, s.shader) {
-            let mut deforms = material
-                .as_deref()
-                .map(|m| m.deforms.clone())
-                .unwrap_or_default();
-            if r.autosprites.contains(&s.shader)
-                && !deforms
-                    .iter()
-                    .any(|d| matches!(d, Deform::AutoSprite | Deform::AutoSprite2))
-            {
-                deforms.push(Deform::AutoSprite);
-            }
-            if !deforms.iter().any(|d| !matches!(d, Deform::Move { .. })) {
-                let mut delta = [0.0f32; 3];
-                for deform in &deforms {
-                    if let Deform::Move { dir, wave } = *deform {
-                        let scale = wave.eval(seconds);
-                        for k in 0..3 {
-                            delta[k] += dir[k] * scale;
-                        }
-                    }
-                }
-                match &mut s.source {
-                    SurfaceSource::World => {
-                        s.source = SurfaceSource::InlineModel {
-                            matrix: translation_matrix(delta),
-                        };
-                    }
-                    SurfaceSource::Dynamic => {
-                        s.source = SurfaceSource::DynamicTransformed {
-                            matrix: translation_matrix(delta),
-                        };
-                    }
-                    SurfaceSource::DynamicTransformed { matrix }
-                    | SurfaceSource::InlineModel { matrix }
-                    | SurfaceSource::Skinned { matrix, .. } => {
-                        for k in 0..3 {
-                            matrix[3][k] += delta[k];
-                        }
-                    }
-                    SurfaceSource::StaticProp {
-                        instances: prop_insts,
-                        ..
-                    } => {
-                        for (mat, _) in prop_insts.iter_mut() {
-                            for k in 0..3 {
-                                mat[3][k] += delta[k];
-                            }
-                        }
-                    }
-                }
-            } else {
-                let extracted = match &s.source {
-                    SurfaceSource::World => map.map(|m| (&m.bsp.vertices, &m.bsp.indices, None)),
-                    SurfaceSource::InlineModel { matrix } => {
-                        map.map(|m| (&m.bsp.vertices, &m.bsp.indices, Some(*matrix)))
-                    }
-                    SurfaceSource::Dynamic => Some((&dynamic.vs, &dynamic.indices, None)),
-                    SurfaceSource::DynamicTransformed { matrix } => {
-                        Some((&dynamic.vs, &dynamic.indices, Some(*matrix)))
-                    }
-                    SurfaceSource::StaticProp { .. } | SurfaceSource::Skinned { .. } => None,
                 };
-                if let Some((src_vs, src_indices, xform)) = extracted
-                    && let Some(idx_slice) =
-                        src_indices.get(s.range.start as usize..s.range.end as usize)
-                {
-                    let mut local_vs = Vec::new();
-                    let mut local_indices = Vec::with_capacity(idx_slice.len());
-                    let mut remap = HashMap::new();
-                    for &vi in idx_slice {
-                        let mapped = *remap.entry(vi).or_insert_with(|| {
-                            let mut v = src_vs[vi as usize];
-                            if let Some(mat) = xform {
-                                v.xyz = transform_point(mat, v.xyz);
+                let vertex_base = meta.vertex_base;
+                let inst_count = slot.count as usize;
+                let head = slot.head;
+                ctx.emit_stages(spec, |instances, uv0, uv1, tc| {
+                    let start = instances.len() as u32;
+                    instances.reserve(inst_count);
+                    if use_sorted {
+                        if let Some(delta) = move_delta {
+                            for &(_, pi) in sort_buf.iter() {
+                                let p = &m.static_props[pi as usize];
+                                let mut mat = p.matrix;
+                                mat[3][0] += delta[0];
+                                mat[3][1] += delta[1];
+                                mat[3][2] += delta[2];
+                                instances.push(DrawInstance::static_prop_with_base(
+                                    mat,
+                                    p.color_offset,
+                                    vertex_base,
+                                    uv0,
+                                    uv1,
+                                    tc,
+                                ));
                             }
-                            let id = local_vs.len() as u32;
-                            local_vs.push(v);
-                            id
-                        });
-                        local_indices.push(mapped);
-                    }
-                    let force_two_sided =
-                        apply_deforms_cpu(&mut local_vs, &mut local_indices, &deforms, seconds, rd);
-                    if force_two_sided {
-                        s.cull_override = Some(CullMode::None);
-                    }
-                    if !local_indices.is_empty() {
-                        let base = dynamic.vs.len() as u32;
-                        let start = dynamic.indices.len() as u32;
-                        dynamic.vs.extend(local_vs);
-                        dynamic
-                            .indices
-                            .extend(local_indices.into_iter().map(|i| base + i));
-                        s.range = start..dynamic.indices.len() as u32;
-                        s.source = SurfaceSource::Dynamic;
-                    }
-                }
-            }
-        }
-        let cull = if matches!(s.layer, Layer::Sky | Layer::ShadowFinish) {
-            CullMode::None
-        } else {
-            s.cull_override
-                .unwrap_or_else(|| material.as_deref().map_or(CullMode::Back, |m| m.cull))
-        };
-        let polygon_offset =
-            s.force_polygon_offset || material.as_deref().is_some_and(|m| m.polygon_offset);
-        let lm = s.lm.and_then(|i| map?.maps.get(i)).unwrap_or(white);
-        let rt_mat = |blend| {
-            if s.layer == Layer::Sky {
-                return [0.; 4];
-            }
-            let opaque = blend == Blend::OPAQUE;
-            if let Some((m, i)) = map.zip(s.bsp_shader) {
-                return m.rt_materials[i][usize::from(opaque)];
-            }
-            rt_bvh::classify_material(
-                r.ui.texture(s.shader).name.to_str().unwrap_or_default(),
-                0,
-                0,
-                opaque,
-                s.layer == Layer::Viewmodel,
-            )
-        };
-        let mut emit_draw = |uv_row0: [f32; 4],
-                             uv_row1: [f32; 4],
-                             tc_gen: TcGen,
-                             rt_mat_val: [f32; 4],
-                             diffuse: wgpu::BindGroup,
-                             lightmap: wgpu::BindGroup,
-                             blend: Blend,
-                             alpha: AlphaTest| {
-            let (draw_source, instance_range) = match &s.source {
-                SurfaceSource::World => (DrawSource::World, None),
-                SurfaceSource::Dynamic => (DrawSource::Dynamic, None),
-                SurfaceSource::DynamicTransformed { matrix } => {
-                    let start = instances.len() as u32;
-                    instances.push(DrawInstance::transformed(
-                        *matrix, uv_row0, uv_row1, rt_mat_val, tc_gen,
-                    ));
-                    (DrawSource::Dynamic, Some(start..start + 1))
-                }
-                SurfaceSource::InlineModel { matrix } => {
-                    let start = instances.len() as u32;
-                    instances.push(DrawInstance::transformed(
-                        *matrix, uv_row0, uv_row1, rt_mat_val, tc_gen,
-                    ));
-                    (DrawSource::World, Some(start..start + 1))
-                }
-                SurfaceSource::StaticProp {
-                    mesh,
-                    instances: prop_insts,
-                } => {
-                    let start = instances.len() as u32;
-                    for &(mat, color_offset) in prop_insts {
-                        instances.push(DrawInstance::static_prop(
-                            mat,
-                            color_offset,
-                            uv_row0,
-                            uv_row1,
-                            rt_mat_val,
-                            tc_gen,
-                        ));
+                        } else {
+                            for &(_, pi) in sort_buf.iter() {
+                                let p = &m.static_props[pi as usize];
+                                instances.push(DrawInstance::static_prop_with_base(
+                                    p.matrix,
+                                    p.color_offset,
+                                    vertex_base,
+                                    uv0,
+                                    uv1,
+                                    tc,
+                                ));
+                            }
+                        }
+                    } else if let Some(delta) = move_delta {
+                        let mut cur = head;
+                        while cur != u32::MAX {
+                            let node = inst_nodes[cur as usize];
+                            let p = &m.static_props[node.placement_idx as usize];
+                            let mut mat = p.matrix;
+                            mat[3][0] += delta[0];
+                            mat[3][1] += delta[1];
+                            mat[3][2] += delta[2];
+                            instances.push(DrawInstance::static_prop_with_base(
+                                mat,
+                                p.color_offset,
+                                vertex_base,
+                                uv0,
+                                uv1,
+                                tc,
+                            ));
+                            cur = node.next;
+                        }
+                    } else {
+                        let mut cur = head;
+                        while cur != u32::MAX {
+                            let node = inst_nodes[cur as usize];
+                            let p = &m.static_props[node.placement_idx as usize];
+                            instances.push(DrawInstance::static_prop_with_base(
+                                p.matrix,
+                                p.color_offset,
+                                vertex_base,
+                                uv0,
+                                uv1,
+                                tc,
+                            ));
+                            cur = node.next;
+                        }
                     }
                     let end = instances.len() as u32;
-                    (DrawSource::Mesh(mesh.clone()), Some(start..end))
-                }
-                SurfaceSource::Skinned {
-                    mesh,
-                    matrix,
-                    bone_offset,
-                    light_offset,
-                } => {
-                    let start = instances.len() as u32;
-                    instances.push(DrawInstance::skinned(
-                        *matrix,
-                        *bone_offset,
-                        *light_offset,
-                        uv_row0,
-                        uv_row1,
-                        rt_mat_val,
-                        tc_gen,
-                    ));
-                    (DrawSource::Skinned(mesh.clone()), Some(start..start + 1))
-                }
-            };
-            draws.push(Draw {
-                rt_mat: rt_mat_val,
-                uv_row0,
-                uv_row1,
-                tc_gen,
-                cull,
-                polygon_offset,
-                layer: s.layer,
-                source: draw_source,
-                indices: s.range.clone(),
-                instance_range,
-                diffuse,
-                lightmap,
-                blend,
-                alpha,
-            });
-        };
-        if let Some(stages) = r.ui.stages.get(&s.shader) {
-            let primary = stages
-                .first()
-                .map(|stage| rt_mat(stage.definition.blend))
-                .unwrap_or_default();
-            for (i, stage) in stages.iter().enumerate() {
-                let def = &stage.definition;
-                let h = stage.handles[def.frame(seconds, stage.handles.len())];
-                let stage_rt_mat = if i == 0 {
-                    primary
-                } else if i == 1
-                    && primary[2] == 1.
-                    && matches!(def.blend, Blend::ADD | Blend::SRC_ALPHA_ADD)
-                    && stages[0].definition.frames == def.frames
-                {
-                    // The same wave texture is registered under two GPU handles.
-                    [0., 0., 1., 0.]
-                } else {
-                    [0.; 4]
-                };
-                let (uv_row0, uv_row1) =
-                    DrawInstance::uv_rows(def.uv_matrix(seconds), def.turb(seconds));
-                emit_draw(
-                    uv_row0,
-                    uv_row1,
-                    def.tc_gen,
-                    stage_rt_mat,
-                    diffuse_group(r, h).clone(),
-                    if def.lightmap { lm } else { white }.clone(),
-                    s.blend_override.unwrap_or(def.blend),
-                    def.test,
-                );
+                    (DrawSource::Mesh(gpu_mesh_ref.clone()), start..end)
+                });
             }
-        } else {
-            let blend = s.blend_override.unwrap_or(Blend::OPAQUE);
-            emit_draw(
+        };
+
+        let skinned_models = &input.skinned_models;
+        let emit_skinned_batches = |ctx: &mut EmitCtx<'_>,
+                                    layer: Layer,
+                                    sort_instances: bool,
+                                    active: &mut Vec<u32>,
+                                    batches: &[SkinnedBatch],
+                                    inst_nodes: &[SkinnedInstNode],
+                                    sort_buf: &mut Vec<(u32, SkinnedInst)>| {
+            if active.is_empty() {
+                return;
+            }
+            if active.len() > 1 {
+                active.sort_unstable_by_key(|&bi| batches[bi as usize].min_dist_key);
+            }
+            for &bi in active.iter() {
+                let b = &batches[bi as usize];
+                let meta = r.shader_meta(b.key.shader);
+                let move_delta = (meta.has_any_deform && !meta.has_cpu_deform).then(|| {
+                    let secs = (ctx.rd_seconds - f64::from(b.shader_time)).max(0.);
+                    eval_move_deform(&meta.deforms, secs)
+                });
+                let use_sorted = sort_instances && b.count > 1;
+                if use_sorted {
+                    sort_buf.clear();
+                    sort_buf.reserve(b.count as usize);
+                    let mut cur = b.head;
+                    while cur != u32::MAX {
+                        let node = inst_nodes[cur as usize];
+                        sort_buf.push((node.dist_key, node.inst));
+                        cur = node.next;
+                    }
+                    sort_buf.sort_unstable_by_key(|&(d, _)| d);
+                }
+                let gpu_ref = &skinned_models[b.sample_sub_idx as usize].gpu;
+                let spec = StageEmitSpec {
+                    layer,
+                    shader: b.key.shader,
+                    shader_start: b.shader_time,
+                    lm: LmSource::None,
+                    indices: b.key.idx_start..b.key.idx_end,
+                    cull_override: None,
+                    force_polygon_offset: false,
+                    blend_override: None,
+                };
+                let inst_count = b.count as usize;
+                let head = b.head;
+                ctx.emit_stages(spec, |instances, uv0, uv1, tc| {
+                    let start = instances.len() as u32;
+                    instances.reserve(inst_count);
+                    if use_sorted {
+                        if let Some(delta) = move_delta {
+                            for &(_, inst) in sort_buf.iter() {
+                                let mut mat = inst.matrix;
+                                mat[3][0] += delta[0];
+                                mat[3][1] += delta[1];
+                                mat[3][2] += delta[2];
+                                instances.push(DrawInstance::skinned_with_morphs(
+                                    mat,
+                                    inst.morph_offset,
+                                    inst.bone_offset,
+                                    inst.light_offset,
+                                    uv0,
+                                    uv1,
+                                    tc,
+                                ));
+                            }
+                        } else {
+                            for &(_, inst) in sort_buf.iter() {
+                                instances.push(DrawInstance::skinned_with_morphs(
+                                    inst.matrix,
+                                    inst.morph_offset,
+                                    inst.bone_offset,
+                                    inst.light_offset,
+                                    uv0,
+                                    uv1,
+                                    tc,
+                                ));
+                            }
+                        }
+                    } else if let Some(delta) = move_delta {
+                        let mut cur = head;
+                        while cur != u32::MAX {
+                            let node = inst_nodes[cur as usize];
+                            let inst = node.inst;
+                            let mut mat = inst.matrix;
+                            mat[3][0] += delta[0];
+                            mat[3][1] += delta[1];
+                            mat[3][2] += delta[2];
+                            instances.push(DrawInstance::skinned_with_morphs(
+                                mat,
+                                inst.morph_offset,
+                                inst.bone_offset,
+                                inst.light_offset,
+                                uv0,
+                                uv1,
+                                tc,
+                            ));
+                            cur = node.next;
+                        }
+                    } else {
+                        let mut cur = head;
+                        while cur != u32::MAX {
+                            let node = inst_nodes[cur as usize];
+                            let inst = node.inst;
+                            instances.push(DrawInstance::skinned_with_morphs(
+                                inst.matrix,
+                                inst.morph_offset,
+                                inst.bone_offset,
+                                inst.light_offset,
+                                uv0,
+                                uv1,
+                                tc,
+                            ));
+                            cur = node.next;
+                        }
+                    }
+                    let end = instances.len() as u32;
+                    (DrawSource::Skinned(gpu_ref.clone()), start..end)
+                });
+            }
+        };
+
+        // Phase 0: Solid Opaque World (front-to-back).
+        emit_world_buckets(
+            &mut ctx,
+            active_solid_world_buckets,
+            world_buckets,
+            world_face_nodes,
+            face_sort_buf,
+            &mut world_merged_indices,
+        );
+        emit_prop_batches(
+            &mut ctx,
+            false,
+            active_solid_prop_surfs,
+            prop_slots,
+            prop_inst_nodes,
+            prop_sort_buf,
+        );
+        emit_skinned_batches(
+            &mut ctx,
+            Layer::World,
+            false,
+            &mut active_skinned_batches[0],
+            skinned_batches,
+            skinned_inst_nodes,
+            skinned_sort_buf,
+        );
+        if other_solid_world.len() > 1 {
+            other_solid_world.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance));
+        }
+        ctx.emit_surface_list(
+            other_solid_world,
+            false,
+            rd,
+            &mut dynamic_vs,
+            dynamic_staging_indices,
+            &mut dynamic_final_indices,
+            &mut world_merged_indices,
+            deform_scratch,
+        );
+
+        // Phase 1: Alpha-Tested Opaque World (front-to-back).
+        emit_world_buckets(
+            &mut ctx,
+            active_alpha_world_buckets,
+            world_buckets,
+            world_face_nodes,
+            face_sort_buf,
+            &mut world_merged_indices,
+        );
+        emit_prop_batches(
+            &mut ctx,
+            true,
+            active_alpha_prop_surfs,
+            prop_slots,
+            prop_inst_nodes,
+            prop_sort_buf,
+        );
+        emit_skinned_batches(
+            &mut ctx,
+            Layer::World,
+            true,
+            &mut active_skinned_batches[1],
+            skinned_batches,
+            skinned_inst_nodes,
+            skinned_sort_buf,
+        );
+        if other_alpha_world.len() > 1 {
+            other_alpha_world.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance));
+        }
+        ctx.emit_surface_list(
+            other_alpha_world,
+            false,
+            rd,
+            &mut dynamic_vs,
+            dynamic_staging_indices,
+            &mut dynamic_final_indices,
+            &mut world_merged_indices,
+            deform_scratch,
+        );
+
+        // Phase 2: Sky (Static GPU Skybox faces FIRST, then Static GPU Cloud Layer) AFTER Opaque!
+        if let Some(m) = world
+            && let Some(sky_slot) = sky_index
+        {
+            let sky = &m.skies[sky_slot as usize];
+            let sky_mat = translation_matrix(rd.vieworg);
+            let seconds = rd_seconds.max(0.);
+            for (face_idx, texture) in sky.faces.into_iter().enumerate() {
+                let Some(shader) = texture else { continue };
+                let meta = r.shader_meta(shader);
+                if let Some(sb_mesh) = m.skybox_mesh.as_ref()
+                    && !meta.has_cpu_deform
+                {
+                    let mut mat = sky_mat;
+                    if meta.has_any_deform {
+                        let delta = eval_move_deform(&meta.deforms, seconds);
+                        for k in 0..3 {
+                            mat[3][k] += delta[k];
+                        }
+                    }
+                    let start = face_idx as u32 * 6;
+                    let spec = StageEmitSpec {
+                        layer: Layer::Sky,
+                        shader,
+                        shader_start: 0.,
+                        lm: LmSource::None,
+                        indices: start..start + 6,
+                        cull_override: Some(CullMode::None),
+                        force_polygon_offset: false,
+                        blend_override: None,
+                    };
+                    ctx.emit_stages(spec, |instances, uv0, uv1, tc| {
+                        let i = instances.len() as u32;
+                        instances.push(DrawInstance::transformed(mat, uv0, uv1, tc));
+                        (DrawSource::Mesh(sb_mesh.clone()), i..i + 1)
+                    });
+                } else {
+                    let quad = crate::sky::skybox(rd.vieworg)[face_idx];
+                    let range = push_poly_indexed(&mut dynamic_vs, &mut dynamic_final_indices, &quad);
+                    let spec = StageEmitSpec {
+                        layer: Layer::Sky,
+                        shader,
+                        shader_start: 0.,
+                        lm: LmSource::None,
+                        indices: range,
+                        cull_override: Some(CullMode::None),
+                        force_polygon_offset: false,
+                        blend_override: None,
+                    };
+                    ctx.emit_stages(spec, |instances, uv0, uv1, tc| {
+                        let i = instances.len() as u32;
+                        instances.push(DrawInstance::world(uv0, uv1, tc));
+                        (DrawSource::Dynamic, i..i + 1)
+                    });
+                }
+            }
+            if let Some(SkyClouds {
+                parms,
+                shader,
+                mesh: cloud_mesh_opt,
+            }) = &sky.clouds
+            {
+                let meta = r.shader_meta(*shader);
+                if let Some((cloud_mesh, index_count)) = cloud_mesh_opt
+                    && !meta.has_cpu_deform
+                {
+                    let mut mat = sky_mat;
+                    if meta.has_any_deform {
+                        let delta = eval_move_deform(&meta.deforms, seconds);
+                        for k in 0..3 {
+                            mat[3][k] += delta[k];
+                        }
+                    }
+                    let spec = StageEmitSpec {
+                        layer: Layer::Sky,
+                        shader: *shader,
+                        shader_start: 0.,
+                        lm: LmSource::None,
+                        indices: 0..*index_count,
+                        cull_override: Some(CullMode::None),
+                        force_polygon_offset: false,
+                        blend_override: None,
+                    };
+                    ctx.emit_stages(spec, |instances, uv0, uv1, tc| {
+                        let i = instances.len() as u32;
+                        instances.push(DrawInstance::transformed(mat, uv0, uv1, tc));
+                        (DrawSource::Mesh(cloud_mesh.clone()), i..i + 1)
+                    });
+                } else {
+                    let (vs, idx) = crate::sky::cloud_layer(rd.vieworg, parms);
+                    let base = dynamic_vs.len() as u32;
+                    let start = dynamic_final_indices.len() as u32;
+                    dynamic_vs.extend(vs);
+                    dynamic_final_indices.extend(idx.into_iter().map(|i| i + base));
+                    let end = dynamic_final_indices.len() as u32;
+                    let spec = StageEmitSpec {
+                        layer: Layer::Sky,
+                        shader: *shader,
+                        shader_start: 0.,
+                        lm: LmSource::None,
+                        indices: start..end,
+                        cull_override: Some(CullMode::None),
+                        force_polygon_offset: false,
+                        blend_override: None,
+                    };
+                    ctx.emit_stages(spec, |instances, uv0, uv1, tc| {
+                        let i = instances.len() as u32;
+                        instances.push(DrawInstance::world(uv0, uv1, tc));
+                        (DrawSource::Dynamic, i..i + 1)
+                    });
+                }
+            }
+        }
+
+        // Phase 3: Transparent World (strictly back-to-front!).
+        if trans_world.len() > 1 {
+            trans_world.sort_by(|a, b| b.distance.total_cmp(&a.distance));
+        }
+        ctx.emit_surface_list(
+            trans_world,
+            true,
+            rd,
+            &mut dynamic_vs,
+            dynamic_staging_indices,
+            &mut dynamic_final_indices,
+            &mut world_merged_indices,
+            deform_scratch,
+        );
+
+        // Phase 4: Viewmodel (Solid -> AlphaTest -> Transparent back-to-front).
+        emit_skinned_batches(
+            &mut ctx,
+            Layer::Viewmodel,
+            false,
+            &mut active_skinned_batches[2],
+            skinned_batches,
+            skinned_inst_nodes,
+            skinned_sort_buf,
+        );
+        if vm_solid.len() > 1 {
+            vm_solid.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance));
+        }
+        ctx.emit_surface_list(
+            vm_solid,
+            false,
+            rd,
+            &mut dynamic_vs,
+            dynamic_staging_indices,
+            &mut dynamic_final_indices,
+            &mut world_merged_indices,
+            deform_scratch,
+        );
+        emit_skinned_batches(
+            &mut ctx,
+            Layer::Viewmodel,
+            true,
+            &mut active_skinned_batches[3],
+            skinned_batches,
+            skinned_inst_nodes,
+            skinned_sort_buf,
+        );
+        if vm_alpha.len() > 1 {
+            vm_alpha.sort_unstable_by(|a, b| a.distance.total_cmp(&b.distance));
+        }
+        ctx.emit_surface_list(
+            vm_alpha,
+            false,
+            rd,
+            &mut dynamic_vs,
+            dynamic_staging_indices,
+            &mut dynamic_final_indices,
+            &mut world_merged_indices,
+            deform_scratch,
+        );
+        if vm_trans.len() > 1 {
+            vm_trans.sort_by(|a, b| b.distance.total_cmp(&a.distance));
+        }
+        ctx.emit_surface_list(
+            vm_trans,
+            true,
+            rd,
+            &mut dynamic_vs,
+            dynamic_staging_indices,
+            &mut dynamic_final_indices,
+            &mut world_merged_indices,
+            deform_scratch,
+        );
+
+        // Phase 5: ShadowFinish (stencil overlay).
+        let shadow_mode = unsafe { r.shadows.as_ref() }.map_or(0, |cv| cv.integer);
+        if shadow_mode == 2 && r.stencil_bits >= 4 {
+            // RB_RenderDrawSurfList runs RB_ShadowFinish before and after the flares.
+            // Its quad is ten units from the eye, so foreground viewmodels retain their color.
+            let [forward, left, up] = rd.viewaxis;
+            let quad = [[-100., 100.], [100., 100.], [100., -100.], [-100., -100.]].map(
+                |[x, y]| Vertex {
+                    xyz: array::from_fn(|i| {
+                        rd.vieworg[i] + 10. * forward[i] - x * left[i] + y * up[i]
+                    }),
+                    ..Default::default()
+                },
+            );
+            let range = push_poly_indexed(&mut dynamic_vs, &mut dynamic_final_indices, &quad);
+            let inst_idx = ctx.instances.len() as u32;
+            ctx.instances.push(DrawInstance::world(
                 DrawInstance::IDENTITY_UV_ROW0,
                 DrawInstance::IDENTITY_UV_ROW1,
                 TcGen::Base,
-                rt_mat(blend),
-                diffuse_group(r, s.shader).clone(),
-                lm.clone(),
-                blend,
-                AlphaTest::None,
-            );
-        }
-    }
-    let shadow_mode = unsafe { r.shadows.as_ref() }.map_or(0, |cv| cv.integer);
-    if shadow_mode == 2 && r.stencil_bits >= 4 {
-        // RB_RenderDrawSurfList runs RB_ShadowFinish before and after the flares.
-        // Its quad is ten units from the eye, so foreground viewmodels retain their color.
-        let [forward, left, up] = rd.viewaxis;
-        let quad =
-            [[-100., 100.], [100., 100.], [100., -100.], [-100., -100.]].map(|[x, y]| Vertex {
-                xyz: array::from_fn(|i| rd.vieworg[i] + 10. * forward[i] - x * left[i] + y * up[i]),
-                ..Default::default()
-            });
-        let range = dynamic.polygon(&quad);
-        for _ in 0..2 {
-            draws.push(Draw {
-                uv_row0: DrawInstance::IDENTITY_UV_ROW0,
-                uv_row1: DrawInstance::IDENTITY_UV_ROW1,
-                tc_gen: TcGen::Base,
-                cull: CullMode::None,
-                polygon_offset: false,
-                rt_mat: [0.; 4],
-                layer: Layer::ShadowFinish,
-                source: DrawSource::Dynamic,
-                indices: range.clone(),
-                instance_range: None,
-                diffuse: white.clone(),
-                lightmap: white.clone(),
-                blend: Blend::FILTER,
-                alpha: AlphaTest::None,
-            });
-        }
-    }
-    let mut uniforms = Uniform {
-        fog_color: [
-            rd.farplane_color[0],
-            rd.farplane_color[1],
-            rd.farplane_color[2],
-            1.,
-        ],
-        fog: [
-            rd.farplane_bias,
-            if fog { rd.farplane_distance } else { 0. },
-        ],
-        foliage: r.ui.foliage_thresholds,
-        matrix: camera.matrix,
-        lights: [Light::default(); 32],
-        counts: [input.lights.len() as u32, 0, 0, 0],
-    };
-    uniforms.lights[..input.lights.len()].copy_from_slice(&input.lights);
-    let (rt_mode, [shadows, ao, reflections, gi, bump]) = r.rt_settings();
-    let rt = (rt_mode != 0)
-        .then(|| world.and_then(|m| m.rt.clone()))
-        .flatten();
-    let rt_uniform = rt.as_ref().map_or_else(RtUniform::default, |rt| {
-        let sky = &rt.sky_env;
-        let mut points = [Light::default(); 8];
-        let mut cones = [[0.; 4]; 8];
-        let mut count = 0;
-        if let Some(map) = world.filter(|_| rt_mode != 0) {
-            let light_fade = |origin: V3, radius: f32| {
-                let offset = array::from_fn(|i| origin[i] - rd.vieworg[i]);
-                ((2048. + radius - dot(offset, offset).sqrt()) / 512.).clamp(0., 1.)
-            };
-            for (position_radius, color) in
-                map.bsp
-                    .lighting
-                    .nearest_points(rd.vieworg, 8, |origin, radius| {
-                        let bounds = Bounds(origin.map(|v| v - radius), origin.map(|v| v + radius));
-                        light_fade(origin, radius) > 0. && visible(bounds)
-                    })
-            {
-                let [x, y, z, radius] = position_radius;
-                let fade = light_fade([x, y, z], radius);
-                cones[count] = map.bsp.lighting.spot_cone(color[3] as usize);
-                let color = [color[0] * fade, color[1] * fade, color[2] * fade, 1.];
-                points[count] = Light {
-                    position_radius,
-                    color,
-                };
-                count += 1;
+            ));
+            for _ in 0..2 {
+                ctx.draws.push(Draw {
+                    uv_row0: DrawInstance::IDENTITY_UV_ROW0,
+                    uv_row1: DrawInstance::IDENTITY_UV_ROW1,
+                    tc_gen: TcGen::Base,
+                    cull: CullMode::None,
+                    polygon_offset: false,
+                    layer: Layer::ShadowFinish,
+                    source: DrawSource::Dynamic,
+                    indices: range.clone(),
+                    instance_range: Some(inst_idx..inst_idx + 1),
+                    diffuse: white.clone(),
+                    lightmap: white.clone(),
+                    has_lightmap: false,
+                    blend: Blend::FILTER,
+                    alpha: AlphaTest::None,
+                });
             }
         }
-        let vec4 = |[x, y, z]: V3, w| [x, y, z, w];
-        RtUniform {
-            camera_pos: vec4(rd.vieworg, rd.time as f32 * 0.001),
-            sun_dir: vec4(sky.sun_dir, sky.sun_strength),
-            sun_color: vec4(sky.sun_color, 1.),
-            sky_zenith: vec4(sky.zenith, 0.),
-            sky_horizon: vec4(sky.horizon, 0.),
-            params: [shadows, ao, reflections, f32::from(sky.has_sky_tex)],
-            counts: [rt_mode, rt.node_count, rt.tri_count, count as u32],
-            effects: [gi, bump, sky.sun_disk, rt_bvh::luminance(sky.horizon)],
-            points,
-            cones,
-        }
-    });
-    Some((
-        Scene {
-            rt,
-            rt_uniform,
-            rt_scale: r.rt_scale(),
-            camera_pos: Some(rd.vieworg),
-            portal_background: portal_view,
-            clear_stencil: shadow_mode == 3,
-            viewport,
-            uniforms,
-            draws,
-            instances,
-            bones: input.bones,
-            entity_lights: input.entity_lights,
-            prop_colors: world.and_then(|m| m.prop_colors.clone()),
-            world: world.and_then(|m| m.mesh.clone()),
-            dynamic: None,
-            dynamic_vertices: dynamic.vs,
-            dynamic_indices: dynamic.indices,
-        },
-        portal,
-    ))
+
+        let mut uniforms = Uniform {
+            fog_color: [
+                rd.farplane_color[0],
+                rd.farplane_color[1],
+                rd.farplane_color[2],
+                1.,
+            ],
+            fog: [
+                rd.farplane_bias,
+                if fog { rd.farplane_distance } else { 0. },
+            ],
+            foliage: r.ui.foliage_thresholds,
+            matrix: camera.matrix,
+            lights: [Light::default(); 32],
+            counts: [input.lights.len() as u32, 0, 0, 0],
+        };
+        uniforms.lights[..input.lights.len()].copy_from_slice(&input.lights);
+        let skinned_aux = ctx
+            .has_skinned_draws
+            .then(|| SKINNED_CACHE.with(|c| c.borrow_mut().cache.aux_gpu(&r.ui.gpu.device)))
+            .flatten();
+
+        let bones = if input.bones.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut input.bones)
+        };
+        let entity_lights = if input.entity_lights.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut input.entity_lights)
+        };
+        let morph_weights = if input.morph_weights.is_empty() {
+            Vec::new()
+        } else {
+            std::mem::take(&mut input.morph_weights)
+        };
+
+        let slot_hint = &mut cap_hints[cap_slot];
+        slot_hint.draws = update_cap_hint(slot_hint.draws, ctx.draws.len());
+        slot_hint.instances = update_cap_hint(slot_hint.instances, ctx.instances.len());
+        slot_hint.world_merged_indices =
+            update_cap_hint(slot_hint.world_merged_indices, world_merged_indices.len());
+        slot_hint.dynamic_vertices =
+            update_cap_hint(slot_hint.dynamic_vertices, dynamic_vs.len());
+        slot_hint.dynamic_indices =
+            update_cap_hint(slot_hint.dynamic_indices, dynamic_final_indices.len());
+        slot_hint.bones = update_cap_hint(slot_hint.bones, bones.len());
+        slot_hint.entity_lights = update_cap_hint(slot_hint.entity_lights, entity_lights.len());
+        slot_hint.morph_weights = update_cap_hint(slot_hint.morph_weights, morph_weights.len());
+
+        Some((
+            Scene {
+                camera_pos: Some(rd.vieworg),
+                portal_background: portal_view,
+                clear_stencil: shadow_mode == 3,
+                viewport,
+                uniforms,
+                draws: ctx.draws,
+                instances: ctx.instances,
+                bones,
+                entity_lights,
+                morph_weights,
+                skinned_aux,
+                prop_colors: world.and_then(|m| m.prop_colors.clone()),
+                world: world.and_then(|m| m.mesh.clone()),
+                world_merged_indices,
+                dynamic: None,
+                dynamic_vertices: dynamic_vs,
+                dynamic_indices: dynamic_final_indices,
+            },
+            portal,
+        ))
+    })
 }
 fn entity_layer(flags: i32) -> Layer {
     if flags & RF_DEPTHHACK as i32 != 0 {
@@ -4152,5 +6743,568 @@ mod tests {
                 .iter()
                 .all(|v| v.color == [255, 255, 255, 255])
         );
+    }
+
+    #[test]
+    fn lightmap_atlas_layout_packing_and_uv_remapping_are_bit_exact() {
+        assert!(LightmapAtlasLayout::fit(0, 16384).is_none());
+        assert!(LightmapAtlasLayout::fit(1, 129).is_none());
+        let single = LightmapAtlasLayout::fit(1, 130).unwrap();
+        assert_eq!((single.cols, single.atlas_w, single.atlas_h), (1, 130, 130));
+        // 225 tiles of 130x130 fit in 15x15 = 1950x1950 <= 2048; 226 does not fit in 2048.
+        let lim = LightmapAtlasLayout::fit(225, 2048).unwrap();
+        assert_eq!((lim.cols, lim.atlas_w, lim.atlas_h), (15, 1950, 1950));
+        assert!(LightmapAtlasLayout::fit(226, 2048).is_none());
+
+        let layout = LightmapAtlasLayout::fit(3, 4096).unwrap();
+        assert_eq!((layout.cols, layout.atlas_w, layout.atlas_h), (2, 260, 260));
+        assert_eq!(layout.tile_origin(0), (0, 0));
+        assert_eq!(layout.tile_origin(1), (130, 0));
+        assert_eq!(layout.tile_origin(2), (0, 130));
+
+        // Verify texel-center and ClampToEdge boundary exactness for tile 1 (ox = 130, oy = 0).
+        let eps = 1e-6;
+        let uv0 = layout.remap_uv(1, [0.0, 0.0]);
+        assert!((uv0[0] * 260.0 - 131.0).abs() < eps);
+        assert!((uv0[1] * 260.0 - 1.0).abs() < eps);
+        let uv_first_center = layout.remap_uv(1, [0.5 / 128.0, 0.5 / 128.0]);
+        assert!((uv_first_center[0] * 260.0 - 131.5).abs() < eps);
+        assert!((uv_first_center[1] * 260.0 - 1.5).abs() < eps);
+        let uv_last_center = layout.remap_uv(1, [127.5 / 128.0, 127.5 / 128.0]);
+        assert!((uv_last_center[0] * 260.0 - 258.5).abs() < eps);
+        assert!((uv_last_center[1] * 260.0 - 128.5).abs() < eps);
+        let uv1 = layout.remap_uv(1, [1.0, 1.0]);
+        assert!((uv1[0] * 260.0 - 259.0).abs() < eps);
+        assert!((uv1[1] * 260.0 - 129.0).abs() < eps);
+        // Out-of-range UVs clamp identically to [0, 1].
+        assert_eq!(layout.remap_uv(1, [-0.5, 1.5]), layout.remap_uv(1, [0.0, 1.0]));
+
+        // Verify 1px repeated border packing (all 4 corners + edges + interior).
+        let mut src = vec![0u8; 128 * 128 * 4];
+        for y in 0..128 {
+            for x in 0..128 {
+                let off = (y * 128 + x) * 4;
+                src[off] = x as u8;
+                src[off + 1] = y as u8;
+                src[off + 2] = 200;
+                src[off + 3] = 255;
+            }
+        }
+        let mut atlas = vec![0u8; layout.atlas_w as usize * layout.atlas_h as usize * 4];
+        layout.pack_tile(2, &src, &mut atlas); // ox = 0, oy = 130
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let off = (y * layout.atlas_w as usize + x) * 4;
+            atlas[off..off + 4].try_into().unwrap()
+        };
+        assert_eq!(px(0, 130), [0, 0, 200, 255]); // top-left corner border
+        assert_eq!(px(1, 130), [0, 0, 200, 255]); // top edge border
+        assert_eq!(px(129, 130), [127, 0, 200, 255]); // top-right corner border
+        assert_eq!(px(0, 131), [0, 0, 200, 255]); // left edge border
+        assert_eq!(px(1, 131), [0, 0, 200, 255]); // interior (0, 0)
+        assert_eq!(px(43, 131 + 19), [42, 19, 200, 255]); // interior (42, 19)
+        assert_eq!(px(128, 130 + 128), [127, 127, 200, 255]); // interior (127, 127)
+        assert_eq!(px(129, 130 + 129), [127, 127, 200, 255]); // bottom-right corner border
+        assert_eq!(px(0, 130 + 129), [0, 127, 200, 255]); // bottom-left corner border
+    }
+
+    #[test]
+    fn lightmap_atlas_plan_handles_tcgen_lightmap_and_vertex_conflicts() {
+        let bsp = World {
+            version: 19,
+            shaders: vec!["normal".into(), "tcgen_lm".into()],
+            shader_flags: vec![0, 0],
+            shader_contents: vec![0, 0],
+            vertices: vec![Vertex::default(); 14],
+            indices: vec![
+                0, 1, 2, // face 0: lm 0, normal (clean)
+                3, 4, 5, // face 1: lm 1, tcGen lightmap (excluded)
+                6, 7, 8, // face 2: lm 0, normal (shares vert 8 with face 3 -> conflict!)
+                8, 9, 10, // face 3: lm 1, normal (shares vert 8 with face 2 -> conflict!)
+                11, 12, 13, // face 4: lm 0, normal (disjoint -> clean!)
+            ],
+            faces: vec![
+                crate::world::Face {
+                    indices: 0..3,
+                    shader: 0,
+                    lightmap: Some(0),
+                    bounds: Bounds([0.; 3], [1.; 3]),
+                },
+                crate::world::Face {
+                    indices: 3..6,
+                    shader: 1,
+                    lightmap: Some(1),
+                    bounds: Bounds([0.; 3], [1.; 3]),
+                },
+                crate::world::Face {
+                    indices: 6..9,
+                    shader: 0,
+                    lightmap: Some(0),
+                    bounds: Bounds([0.; 3], [1.; 3]),
+                },
+                crate::world::Face {
+                    indices: 9..12,
+                    shader: 0,
+                    lightmap: Some(1),
+                    bounds: Bounds([0.; 3], [1.; 3]),
+                },
+                crate::world::Face {
+                    indices: 12..15,
+                    shader: 0,
+                    lightmap: Some(0),
+                    bounds: Bounds([0.; 3], [1.; 3]),
+                },
+            ],
+            terrain: Vec::new(),
+            maps: Vec::new(),
+            models: std::iter::once(0..5).collect(),
+            model_bounds: vec![Bounds([0.; 3], [1.; 3])],
+            planes: Vec::new(),
+            nodes: Vec::new(),
+            leaves: Vec::new(),
+            marks: Vec::new(),
+            vis: Vec::new(),
+            row_bytes: 0,
+            lighting: crate::lighting::MapLights::parse(&[], &[]),
+            grid: None,
+        };
+        let kinds = [
+            crate::sky::SurfaceKind::OpaqueCandidate,
+            crate::sky::SurfaceKind::OpaqueCandidate,
+        ];
+        let plan = plan_lightmap_atlas(&bsp, &kinds, 2, |sh| sh == 1);
+        assert!(plan.any_atlas);
+        assert_eq!(plan.face_uses_atlas, vec![true, false, false, false, true]);
+        assert_eq!(plan.needs_fallback, vec![true, true]);
+        // Clean faces' vertices get remapped to lm 0; excluded/conflicted faces' vertices stay -2.
+        assert_eq!(&plan.vert_lm[0..3], &[0, 0, 0]);
+        assert_eq!(&plan.vert_lm[3..11], &[-2; 8]);
+        assert_eq!(&plan.vert_lm[11..14], &[0, 0, 0]);
+    }
+
+    #[test]
+    fn entity_lookup_o1_preserves_first_match_and_reset_semantics() {
+        let mut lookup = EntityLookup::default();
+        lookup.sync_frame(0);
+        lookup.sync_sub(0);
+        lookup.record_frame(42, 0);
+        lookup.record_sub(42, 0);
+        // Duplicate entityNumber must preserve first-match index (0), matching iter().find().
+        lookup.record_frame(42, 1);
+        lookup.record_sub(42, 1);
+        // Out-of-range entity numbers use overflow map.
+        lookup.record_frame(-7, 2);
+        lookup.record_sub(-7, 2);
+        lookup.record_frame(2048, 3);
+        lookup.record_sub(2048, 3);
+
+        assert_eq!(lookup.find_frame(42, 4), Some(Some(0)));
+        assert_eq!(lookup.find_sub(42, 4), Some(Some(0)));
+        assert_eq!(lookup.find_frame(-7, 4), Some(Some(2)));
+        assert_eq!(lookup.find_frame(2048, 4), Some(Some(3)));
+        assert_eq!(lookup.find_frame(99, 4), Some(None));
+        // Length mismatch signals out-of-sync fallback (None).
+        assert_eq!(lookup.find_frame(42, 5), None);
+
+        // ClearScene resets sub lookup without disturbing frame lookup.
+        lookup.reset_sub();
+        assert_eq!(lookup.find_sub(42, 0), Some(None));
+        assert_eq!(lookup.find_frame(42, 4), Some(Some(0)));
+
+        // BeginFrame sync with len == 0 resets frame lookup via O(1) generation bump.
+        lookup.sync_frame(0);
+        assert_eq!(lookup.find_frame(42, 0), Some(None));
+    }
+
+    #[test]
+    fn submission_clear_retains_capacities() {
+        let mut sub = Submission::default();
+        sub.polys.push((1, 0..3));
+        sub.poly_verts.extend_from_slice(&[Vertex::default(); 3]);
+        sub.entities.push(0);
+        sub.skinned_passes.push((0, 6, 3));
+        sub.skinned_pass_scratch.push((0..6, 3));
+        sub.bones.push(GpuBone::IDENTITY);
+        sub.morph_weights.push(0.5);
+        sub.lights.push(Light::default());
+        sub.verts = 3;
+        sub.clear();
+        assert!(sub.polys.is_empty());
+        assert!(sub.poly_verts.is_empty());
+        assert!(sub.entities.is_empty());
+        assert!(sub.skinned_passes.is_empty());
+        assert!(sub.skinned_pass_scratch.is_empty());
+        assert!(sub.bones.is_empty());
+        assert!(sub.morph_weights.is_empty());
+        assert!(sub.lights.is_empty());
+        assert_eq!(sub.verts, 0);
+        assert!(sub.polys.capacity() >= 1);
+        assert!(sub.poly_verts.capacity() >= 3);
+        assert!(sub.entities.capacity() >= 1);
+        assert!(sub.skinned_passes.capacity() >= 1);
+        assert!(sub.skinned_pass_scratch.capacity() >= 1);
+        assert!(sub.bones.capacity() >= 1);
+        assert!(sub.morph_weights.capacity() >= 1);
+        assert!(sub.lights.capacity() >= 1);
+    }
+
+    #[test]
+    fn fast_u64_table_handles_insert_lookup_grow_and_o1_reset() {
+        let mut tbl = FastU64Table::default();
+        assert!(!tbl.contains(0));
+        assert!(!tbl.contains(42));
+
+        // Insert 200 keys to exercise multiple power-of-two table growths (64 -> 128 -> 256 -> 512).
+        for k in 0..200u64 {
+            let key = (k << 32) | (k.wrapping_mul(7) & 0xFFFF);
+            let mut created = false;
+            let val = tbl.get_or_insert_with(key, || {
+                created = true;
+                k as u32 + 10
+            });
+            assert!(created);
+            assert_eq!(val, k as u32 + 10);
+        }
+        let cap_after_grow = tbl.slots.len();
+        assert!(cap_after_grow >= 512 && cap_after_grow.is_power_of_two());
+
+        // Re-querying all keys must hit without invoking `make` or growing.
+        for k in 0..200u64 {
+            let key = (k << 32) | (k.wrapping_mul(7) & 0xFFFF);
+            assert!(tbl.contains(key));
+            let val = tbl.get_or_insert_with(key, || panic!("expected cache hit"));
+            assert_eq!(val, k as u32 + 10);
+        }
+        assert!(!tbl.contains(u64::MAX));
+        assert_eq!(tbl.slots.len(), cap_after_grow);
+
+        // O(1) reset invalidates all keys while preserving allocated table storage.
+        tbl.reset();
+        assert_eq!(tbl.slots.len(), cap_after_grow);
+        for k in 0..200u64 {
+            let key = (k << 32) | (k.wrapping_mul(7) & 0xFFFF);
+            assert!(!tbl.contains(key));
+        }
+
+        // Re-inserting with new values succeeds with zero growth.
+        for k in 0..200u64 {
+            let key = (k << 32) | (k.wrapping_mul(7) & 0xFFFF);
+            let val = tbl.get_or_insert_with(key, || k as u32 + 500);
+            assert_eq!(val, k as u32 + 500);
+        }
+        assert_eq!(tbl.slots.len(), cap_after_grow);
+
+        // Generation wraparound resets cleanly to stamp 1.
+        tbl.stamp = u32::MAX;
+        tbl.reset();
+        assert_eq!(tbl.stamp, 1);
+        assert!(!tbl.contains(0));
+        tbl.insert(12345, 77);
+        assert!(tbl.contains(12345));
+        assert_eq!(tbl.get_or_insert_with(12345, || 0), 77);
+    }
+
+    #[test]
+    fn fast_skinned_batch_table_groups_and_resets_without_allocation() {
+        let mut tbl = FastSkinnedBatchTable::default();
+        let make_key = |mesh_id: usize, shader: i32, layer_pass: u8| SkinnedBatchKey {
+            mesh_id,
+            idx_start: 0,
+            idx_end: 36,
+            shader,
+            shader_time_bits: 0.0f32.to_bits(),
+            layer_pass,
+        };
+
+        for i in 0..80usize {
+            let key = make_key(0x1000 + i * 16, (i % 5) as i32, (i % 4) as u8);
+            let idx = tbl.get_or_insert_with(key, || i as u32);
+            assert_eq!(idx, i as u32);
+        }
+        let cap = tbl.slots.len();
+        assert!(cap >= 256 && cap.is_power_of_two());
+
+        // Duplicate keys map to their original batch index; differing layer_pass creates a new key.
+        let k0 = make_key(0x1000, 0, 0);
+        assert_eq!(tbl.get_or_insert_with(k0, || 999), 0);
+        let k0_vm = make_key(0x1000, 0, 2);
+        assert_eq!(tbl.get_or_insert_with(k0_vm, || 80), 80);
+
+        tbl.reset();
+        assert_eq!(tbl.slots.len(), cap);
+        assert_eq!(tbl.get_or_insert_with(k0, || 42), 42);
+        assert_eq!(tbl.slots.len(), cap);
+    }
+
+    #[test]
+    fn bsp_shader_canon_merges_duplicate_opaque_handles_only() {
+        use crate::sky::SurfaceKind::*;
+        let kinds = [
+            Hidden,
+            OpaqueCandidate,
+            Sky,
+            OpaqueCandidate,
+            OpaqueCandidate,
+            OpaqueCandidate,
+        ];
+        let shaders = [0, 10, 10, 20, 10, 20];
+        let canon = build_bsp_shader_canon(&kinds, &shaders);
+        assert_eq!(canon, vec![0, 1, 2, 3, 1, 3]);
+    }
+
+    #[test]
+    fn prop_surface_table_and_hot_placements_build_dense_flat_ids() {
+        let s0 = [
+            StaticSurface {
+                indices: 0..6,
+                mega_indices: 100..106,
+                bounds: Bounds([0.; 3], [1.; 3]),
+                shader: 11,
+            },
+            StaticSurface {
+                indices: 6..6,
+                mega_indices: 106..106,
+                bounds: Bounds([0.; 3], [1.; 3]),
+                shader: 12,
+            },
+            StaticSurface {
+                indices: 6..18,
+                mega_indices: 106..118,
+                bounds: Bounds([0.; 3], [2.; 3]),
+                shader: 13,
+            },
+        ];
+        let s1 = [StaticSurface {
+            indices: 0..12,
+            mega_indices: 200..212,
+            bounds: Bounds([-1.; 3], [1.; 3]),
+            shader: 14,
+        }];
+
+        // Mega-mesh path packs all non-empty surfaces with mega_indices and vertex_base.
+        let (surfs_mega, ranges_mega) = build_prop_surface_entries(
+            true,
+            [(false, 1000, s0.as_slice()), (false, 2000, s1.as_slice())],
+        );
+        assert_eq!(ranges_mega, vec![0..2, 2..3]);
+        assert_eq!(surfs_mega.len(), 3);
+        assert_eq!(surfs_mega[0].indices, 100..106);
+        assert_eq!(surfs_mega[0].vertex_base, 1000);
+        assert_eq!(surfs_mega[1].shader, 13);
+        assert_eq!(surfs_mega[2].indices, 200..212);
+        assert_eq!(surfs_mega[2].vertex_base, 2000);
+
+        // Fallback per-mesh path skips meshes lacking a per-mesh GPU buffer and zeros vertex_base.
+        let (surfs_fb, ranges_fb) = build_prop_surface_entries(
+            false,
+            [(true, 1000, s0.as_slice()), (false, 2000, s1.as_slice())],
+        );
+        assert_eq!(ranges_fb, vec![0..2, 2..2]);
+        assert_eq!(surfs_fb.len(), 2);
+        assert_eq!(surfs_fb[0].indices, 0..6);
+        assert_eq!(surfs_fb[0].vertex_base, 0);
+
+        let placements = [
+            StaticPropPlacement {
+                mesh_id: 0,
+                matrix: translation_matrix([0.; 3]),
+                color_offset: BakedColorTable::NONE,
+            },
+            StaticPropPlacement {
+                mesh_id: 1,
+                matrix: translation_matrix([0.; 3]),
+                color_offset: BakedColorTable::NONE,
+            },
+        ];
+        let bounds = [
+            Bounds([10., 20., 30.], [30., 40., 50.]),
+            Bounds([-4., -6., -8.], [4., 6., 8.]),
+        ];
+        let hot = build_static_prop_hot(&placements, &bounds, &ranges_mega);
+        assert_eq!(hot.len(), 2);
+        assert_eq!((hot[0].surf_start, hot[0].surf_end), (0, 2));
+        assert_eq!(hot[0].center, [20., 30., 40.]);
+        assert_eq!((hot[1].surf_start, hot[1].surf_end), (2, 3));
+        assert_eq!(hot[1].center, [0., 0., 0.]);
+    }
+
+    #[test]
+    fn terrain_cull_blocks_match_scalar_camera_sees() {
+        use crate::sky::SurfaceKind::*;
+        let mut rd: refdef_t = unsafe { std::mem::zeroed() };
+        rd.width = 800;
+        rd.height = 600;
+        rd.fov_x = 90.;
+        rd.viewaxis = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        rd.vieworg = [0., 0., 0.];
+        let cam = Camera::new(&rd, 4.).unwrap();
+
+        let kinds = [OpaqueCandidate, Hidden, Sky];
+        let terrain = [
+            crate::world::Face {
+                indices: 0..3,
+                shader: 0,
+                lightmap: None,
+                bounds: Bounds([100., -10., -10.], [110., 10., 10.]), // visible
+            },
+            crate::world::Face {
+                indices: 3..6,
+                shader: 0,
+                lightmap: None,
+                bounds: Bounds([-110., -10., -10.], [-100., 10., 10.]), // behind camera
+            },
+            crate::world::Face {
+                indices: 6..9,
+                shader: 1, // Hidden
+                lightmap: None,
+                bounds: Bounds([200., -10., -10.], [210., 10., 10.]),
+            },
+            crate::world::Face {
+                indices: 9..9, // empty opaque
+                shader: 0,
+                lightmap: None,
+                bounds: Bounds([300., -10., -10.], [310., 10., 10.]),
+            },
+            crate::world::Face {
+                indices: 9..12,
+                shader: 0,
+                lightmap: None,
+                bounds: Bounds([400., -10., -10.], [410., 10., 10.]), // visible (block 1)
+            },
+            crate::world::Face {
+                indices: 12..15,
+                shader: 0,
+                lightmap: None,
+                bounds: Bounds([10., 5000., -10.], [20., 5010., 10.]), // outside frustum
+            },
+            crate::world::Face {
+                indices: 15..15,
+                shader: 2, // Sky
+                lightmap: None,
+                bounds: Bounds([500., -10., -10.], [510., 10., 10.]), // visible sky
+            },
+        ];
+
+        let blocks = build_terrain_cull_blocks(&terrain, &kinds);
+        assert_eq!(blocks.len(), 2);
+        let mut simd_visible = Vec::new();
+        for (block_idx, blk) in blocks.iter().enumerate() {
+            let mut mask =
+                cam.sees_4(blk.cx, blk.cy, blk.cz, blk.ex, blk.ey, blk.ez) & blk.valid_mask;
+            let base = block_idx * 4;
+            while mask != 0 {
+                let lane = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                simd_visible.push(base + lane);
+            }
+        }
+        assert_eq!(simd_visible, vec![0, 4, 6]);
+    }
+
+    #[test]
+    fn dist_sq_key_and_transform_bounds_fast_match_reference() {
+        let eye = [10., -20., 5.];
+        let pts = [
+            eye,
+            [10.001, -20., 5.],
+            [11., -20., 5.],
+            [25., 40., -10.],
+            [5000., -3000., 1200.],
+        ];
+        let keys: Vec<u32> = pts.iter().map(|&p| dist_sq_key(p, eye)).collect();
+        for w in keys.windows(2) {
+            assert!(w[0] < w[1]);
+        }
+        let b = Bounds([8., -24., 1.], [14., -16., 9.]); // center = [11., -20., 5.]
+        assert_eq!(bounds_dist_sq_key(b, eye), dist_sq_key([11., -20., 5.], eye));
+
+        // Compare `transform_bounds_fast` against 8-corner `tiki::transform_bounds`.
+        let m = placement_matrix([123.5, -45.25, 67.0], [23.0, 145.0, -37.0], 1.75);
+        let local = Bounds([-12.5, 3.0, -8.0], [24.0, 19.5, 42.0]);
+        let fast = transform_bounds_fast(local, m);
+        let ref_b = transform_bounds(local, m);
+        for k in 0..3 {
+            assert!((fast.0[k] - ref_b.0[k]).abs() < 1e-4);
+            assert!((fast.1[k] - ref_b.1[k]).abs() < 1e-4);
+        }
+        // Degenerate empty bounds pass through identically.
+        let empty = Bounds([5., 0., 0.], [1., 10., 10.]);
+        assert_eq!(transform_bounds_fast(empty, m), transform_bounds(empty, m));
+    }
+
+    #[test]
+    fn inline_model_bounds_pack_skies_and_cap_hint_behave_cleanly() {
+        use crate::sky::SurfaceKind::*;
+        let bsp = World {
+            version: 19,
+            shaders: vec!["solid".into(), "hidden".into()],
+            shader_flags: vec![0, 0],
+            shader_contents: vec![0, 0],
+            vertices: Vec::new(),
+            indices: vec![0, 1, 2, 0, 1, 2, 0, 1, 2],
+            faces: vec![
+                crate::world::Face {
+                    indices: 0..3,
+                    shader: 0,
+                    lightmap: None,
+                    bounds: Bounds([-10., -5., 0.], [10., 5., 20.]),
+                },
+                crate::world::Face {
+                    indices: 3..6,
+                    shader: 0,
+                    lightmap: None,
+                    bounds: Bounds([5., -20., -4.], [30., 15., 10.]),
+                },
+                crate::world::Face {
+                    indices: 6..9,
+                    shader: 1, // Hidden
+                    lightmap: None,
+                    bounds: Bounds([-999.; 3], [999.; 3]),
+                },
+            ],
+            terrain: Vec::new(),
+            maps: Vec::new(),
+            models: vec![0..3, 2..3, 0..0],
+            model_bounds: Vec::new(),
+            planes: Vec::new(),
+            nodes: Vec::new(),
+            leaves: Vec::new(),
+            marks: Vec::new(),
+            vis: Vec::new(),
+            row_bytes: 0,
+            lighting: crate::lighting::MapLights::parse(&[], &[]),
+            grid: None,
+        };
+        let kinds = [OpaqueCandidate, Hidden];
+        let im_bounds = build_inline_model_bounds(&bsp, &kinds);
+        assert_eq!(
+            im_bounds,
+            vec![
+                Some(Bounds([-10., -20., -4.], [30., 15., 20.])),
+                None,
+                None,
+            ]
+        );
+
+        let (skies, sky_for_shader) = pack_skies(
+            5,
+            [(
+                3,
+                super::Sky {
+                    faces: [None; 6],
+                    clouds: None,
+                },
+            )],
+        );
+        assert_eq!(skies.len(), 1);
+        assert_eq!(
+            sky_for_shader,
+            vec![u32::MAX, u32::MAX, u32::MAX, 0, u32::MAX]
+        );
+
+        // Capacity hint grows with 6.25% headroom and decays smoothly when shrinking/unused.
+        assert_eq!(update_cap_hint(0, 0), 0);
+        assert_eq!(update_cap_hint(0, 160), 170);
+        assert_eq!(update_cap_hint(170, 160), 169);
+        assert_eq!(update_cap_hint(16, 0), 14);
     }
 }

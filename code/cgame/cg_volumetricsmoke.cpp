@@ -45,6 +45,12 @@ const char *cg_vsstypes[] = {
 #define MAX_VSS_SORTS 16384
 
 cvssource_t *vss_sorttable[MAX_VSS_SORTS];
+static unsigned short vss_touched_buckets[MAX_VSS_SORTS];
+static int            vss_num_touched = 0;
+
+static qhandle_t s_vssModel            = 0;
+static qhandle_t s_vssModel2           = 0;
+static qboolean  s_vssModelsRegistered = qfalse;
 
 static int             lastVSSFrameTime;
 static constexpr float MAX_VSS_COORDS            = 8096.0;
@@ -212,6 +218,13 @@ void ClientGameCommandManager::ResetVSSSources(Event *ev)
     ResetVSSSources();
 }
 
+void CG_ResetVSSModels(void)
+{
+    s_vssModel            = 0;
+    s_vssModel2           = 0;
+    s_vssModelsRegistered = qfalse;
+}
+
 void CG_ResetVSSSources()
 {
     commandManager.ResetVSSSources();
@@ -244,7 +257,7 @@ void ClientGameCommandManager::InitializeVSSSources()
     }
 
     m_vsssources = (cvssource_t *)cgi.Malloc(sizeof(cvssource_t) * m_iAllocatedvsssources);
-    memset(m_vsssources, 0, sizeof(sizeof(cvssource_t) * m_iAllocatedvsssources));
+    memset(m_vsssources, 0, sizeof(cvssource_t) * m_iAllocatedvsssources);
 
     m_active_vsssources.next = &m_active_vsssources;
     m_active_vsssources.prev = &m_active_vsssources;
@@ -296,7 +309,9 @@ qboolean VSS_SourcePhysics(cvssource_t *pSource, float ftime)
     pSource->lastOrigin = pSource->newOrigin;
 
     if (pSource->flags & T_COLLISION) {
-        trace.allsolid = qfalse;
+        memset(&trace, 0, sizeof(trace));
+        trace.fraction  = 1.0f;
+        trace.entityNum = ENTITYNUM_NONE;
         CG_ClipMoveToEntities(
             pSource->newOrigin, vec3_origin, vec3_origin, pSource->newOrigin, -1, MASK_VOLUMETRIC_SMOKE, &trace, qfalse
         );
@@ -656,7 +671,7 @@ qboolean VSS_LerpSource(cvssource_t *pCurrent, cvssourcestate_t *pState, float f
         }
     }
 
-    if (vss_lighting_fps->integer) {
+    if (vss_lighting_fps->integer > 0) {
         for (i = 0; i < 3; ++i) {
             pState->color[i] =
                 ((pCurrent->newLighting[i] - pCurrent->lastLighting[i]) * fLightingFrac + pCurrent->lastLighting[i])
@@ -909,15 +924,16 @@ void VSS_CalcRepulsionForces(cvssource_t *pActiveSources)
         return;
     }
 
-    memset(vss_sorttable, 0, sizeof(vss_sorttable));
-
     for (pCurrent = pActiveSources->prev; pCurrent != pActiveSources; pCurrent = pCurrent->prev) {
         VectorClear(pCurrent->repulsion);
 
-        iIndex = ((int)floor(pCurrent->newOrigin[0] + 8192.0 + 0.5) / 96) % 32;
-        iIndex |= (((int)floor(pCurrent->newOrigin[1] + 8192.0 + 0.5) / 96) % 32) << 5;
-        iIndex |= (((int)floor(pCurrent->newOrigin[2] + 8192.0 + 0.5) / 96) % 16) << 10;
+        iIndex = ((int)floor(pCurrent->newOrigin[0] + 8192.0 + 0.5) / 96) & 31;
+        iIndex |= (((int)floor(pCurrent->newOrigin[1] + 8192.0 + 0.5) / 96) & 31) << 5;
+        iIndex |= (((int)floor(pCurrent->newOrigin[2] + 8192.0 + 0.5) / 96) & 15) << 10;
 
+        if (!vss_sorttable[iIndex]) {
+            vss_touched_buckets[vss_num_touched++] = (unsigned short)iIndex;
+        }
         pCurrent->stnext      = vss_sorttable[iIndex];
         vss_sorttable[iIndex] = pCurrent;
         pCurrent->stindex     = iIndex;
@@ -941,18 +957,18 @@ void VSS_CalcRepulsionForces(cvssource_t *pActiveSources)
             }
         }
 
-        iX = ((int)floor(pCurrent->newOrigin[0] + 8192.0 + 0.5) / 96) % 32;
-        iY = (((int)floor(pCurrent->newOrigin[1] + 8192.0 + 0.5) / 96) % 32) << 5;
-        iZ = (((int)floor(pCurrent->newOrigin[2] + 8192.0 + 0.5) / 96) % 16) << 10;
+        iX = ((int)floor(pCurrent->newOrigin[0] + 8192.0 + 0.5) / 96) & 31;
+        iY = (((int)floor(pCurrent->newOrigin[1] + 8192.0 + 0.5) / 96) & 31) << 5;
+        iZ = (((int)floor(pCurrent->newOrigin[2] + 8192.0 + 0.5) / 96) & 15) << 10;
 
         fOfs  = pCurrent->newRadius + 1.49 + 48.0;
-        iMaxX = ((int)floor(pCurrent->newOrigin[0] + fOfs + 8192.0 + 0.5) / 96) % 32;
-        iMaxY = (((int)floor(pCurrent->newOrigin[1] + fOfs + 8192.0 + 0.5) / 96) % 32) << 5;
-        iMaxZ = (((int)floor(pCurrent->newOrigin[2] + fOfs + 8192.0 + 0.5) / 96) % 16) << 10;
+        iMaxX = ((int)floor(pCurrent->newOrigin[0] + fOfs + 8192.0 + 0.5) / 96) & 31;
+        iMaxY = (((int)floor(pCurrent->newOrigin[1] + fOfs + 8192.0 + 0.5) / 96) & 31) << 5;
+        iMaxZ = (((int)floor(pCurrent->newOrigin[2] + fOfs + 8192.0 + 0.5) / 96) & 15) << 10;
 
-        iMinX = ((int)floor(pCurrent->newOrigin[0] - fOfs + 8192.0 + 0.5) / 96) % 32;
-        iMinY = (((int)floor(pCurrent->newOrigin[1] - fOfs + 8192.0 + 0.5) / 96) % 32) << 5;
-        iMinZ = (((int)floor(pCurrent->newOrigin[2] - fOfs + 8192.0 + 0.5) / 96) % 16) << 10;
+        iMinX = ((int)floor(pCurrent->newOrigin[0] - fOfs + 8192.0 + 0.5) / 96) & 31;
+        iMinY = (((int)floor(pCurrent->newOrigin[1] - fOfs + 8192.0 + 0.5) / 96) & 31) << 5;
+        iMinZ = (((int)floor(pCurrent->newOrigin[2] - fOfs + 8192.0 + 0.5) / 96) & 15) << 10;
 
         bXUp   = (iMaxX | (pCurrent->stindex & 0xFFFFFFE0)) != pCurrent->stindex;
         bXDown = (iMinX | (pCurrent->stindex & 0xFFFFFFE0)) != pCurrent->stindex;
@@ -1138,6 +1154,11 @@ void VSS_CalcRepulsionForces(cvssource_t *pActiveSources)
             pSTLatch->stnext = pCurrent->stnext;
         }
     }
+
+    for (i = 0; i < vss_num_touched; i++) {
+        vss_sorttable[vss_touched_buckets[i]] = NULL;
+    }
+    vss_num_touched = 0;
 }
 
 void CG_AddVSSSources()
@@ -1152,25 +1173,41 @@ void ClientGameCommandManager::AddVSSSources()
     int              physics_rate, lighting_rate;
     int              mstime;
     float            fLerpFrac, fLightingFrac;
-    vec3_t           vAng;
     cvssource_t     *pCurrent;
     cvssource_t     *pComp;
     cvssourcestate_t state;
-    int              hModel, hModel2;
+    qhandle_t        hModel, hModel2;
     refEntity_t      newEnt;
+
+    if (m_active_vsssources.prev == &m_active_vsssources) {
+        if (paused->integer) {
+            lastVSSFrameTime        = 0;
+            m_iLastVSSRepulsionTime = 0;
+        } else {
+            lastVSSFrameTime        = cg.time;
+            m_iLastVSSRepulsionTime = cg.time;
+        }
+        if (vss_showsources->integer == 2) {
+            cgi.DPrintf("VSS Sources In Use: 0\n");
+        }
+        return;
+    }
 
     hModel  = 0;
     hModel2 = 0;
 
     if (vss_showsources->integer) {
-        // load sources
-        hModel  = cgi.R_RegisterModel("VSSSource.spr");
-        hModel2 = cgi.R_RegisterModel("VSSSource2.spr");
+        // load sources lazily once per refresh/init
+        if (!s_vssModelsRegistered) {
+            s_vssModel            = cgi.R_RegisterModel("VSSSource.spr");
+            s_vssModel2           = cgi.R_RegisterModel("VSSSource2.spr");
+            s_vssModelsRegistered = qtrue;
+        }
+        hModel  = s_vssModel;
+        hModel2 = s_vssModel2;
 
         memset(&newEnt, 0, sizeof(newEnt));
-        memset(vAng, 0, sizeof(vAng));
-
-        AnglesToAxis(vAng, newEnt.axis);
+        AxisClear(newEnt.axis);
 
         newEnt.renderfx            = 0;
         newEnt.reType              = RT_SPRITE;
@@ -1206,7 +1243,8 @@ void ClientGameCommandManager::AddVSSSources()
 
     if (lastVSSFrameTime) {
         if (cg.time >= m_iLastVSSRepulsionTime && cg.time - m_iLastVSSRepulsionTime <= 500) {
-            if (cg.time - m_iLastVSSRepulsionTime >= 1000 / vss_repulsion_fps->integer) {
+            if (vss_repulsion_fps->integer > 0
+                && cg.time - m_iLastVSSRepulsionTime >= 1000 / vss_repulsion_fps->integer) {
                 VSS_CalcRepulsionForces(&m_active_vsssources);
                 m_iLastVSSRepulsionTime = cg.time;
             }
@@ -1217,8 +1255,11 @@ void ClientGameCommandManager::AddVSSSources()
         m_iLastVSSRepulsionTime = 0;
     }
 
-    physics_rate  = (int)(1000.0 / (float)vss_physics_fps->integer);
-    lighting_rate = (int)(1000.0 / (float)vss_lighting_fps->integer);
+    physics_rate = (vss_physics_fps->integer > 0) ? (int)(1000.0 / (float)vss_physics_fps->integer) : 1000;
+    if (physics_rate < 1) {
+        physics_rate = 1;
+    }
+    lighting_rate = (vss_lighting_fps->integer > 0) ? (int)(1000.0 / (float)vss_lighting_fps->integer) : 0;
     for (pCurrent = this->m_active_vsssources.prev; pCurrent != &this->m_active_vsssources; pCurrent = pComp) {
         pComp = pCurrent->prev;
 
@@ -1248,7 +1289,7 @@ void ClientGameCommandManager::AddVSSSources()
             }
         }
 
-        if (pCurrent->lastLightingTime) {
+        if (lighting_rate > 0 && pCurrent->lastLightingTime) {
             mstime = cg.time - pCurrent->lastLightingTime;
             if (mstime > 2 * lighting_rate) {
                 mstime = lighting_rate;
@@ -1266,8 +1307,12 @@ void ClientGameCommandManager::AddVSSSources()
         fLerpFrac = (float)(cg.time - pCurrent->lastPhysicsTime) / (float)physics_rate;
         fLerpFrac = Q_clamp_float(fLerpFrac, 0, 1);
 
-        fLightingFrac = (float)(cg.time - pCurrent->lastLightingTime) / (float)lighting_rate;
-        fLightingFrac = Q_clamp_float(fLightingFrac, 0, 1);
+        if (lighting_rate > 0) {
+            fLightingFrac = (float)(cg.time - pCurrent->lastLightingTime) / (float)lighting_rate;
+            fLightingFrac = Q_clamp_float(fLightingFrac, 0, 1);
+        } else {
+            fLightingFrac = 1.0f;
+        }
 
         if (lastVSSFrameTime) {
             pCurrent->lifeTime += frameTime;
@@ -1279,10 +1324,12 @@ void ClientGameCommandManager::AddVSSSources()
                 continue;
             }
 
-            pCurrent->lastLighting[0] = pCurrent->newLighting[0];
-            pCurrent->lastLighting[1] = pCurrent->newLighting[1];
-            pCurrent->lastLighting[2] = pCurrent->newLighting[2];
-            cgi.R_GetLightingForSmoke(pCurrent->newLighting, pCurrent->newOrigin);
+            if (lighting_rate > 0) {
+                pCurrent->lastLighting[0] = pCurrent->newLighting[0];
+                pCurrent->lastLighting[1] = pCurrent->newLighting[1];
+                pCurrent->lastLighting[2] = pCurrent->newLighting[2];
+                cgi.R_GetLightingForSmoke(pCurrent->newLighting, pCurrent->newOrigin);
+            }
 
             fLerpFrac     = 0.0;
             fLightingFrac = 0.0;

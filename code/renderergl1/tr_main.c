@@ -50,53 +50,58 @@ Returns CULL_IN, CULL_CLIP, or CULL_OUT
 =================
 */
 int R_CullLocalBoxOffset(const vec3_t offset, vec3_t bounds[2]) {
-	int		i, j;
-	vec3_t	transformed[8];
-	float	dists[8];
-	vec3_t	v;
-	cplane_t	*frust;
+	int			i;
+	const int	numPlanes = tr.viewParms.fog.extrafrustums + 4;
+	vec3_t		localCenter;
+	vec3_t		worldCenter;
+	vec3_t		ax0, ax1, ax2;
+	float		hx, hy, hz;
 	int			anyBack;
-	int			front, back;
 
 	if ( r_nocull->integer ) {
 		return CULL_CLIP;
 	}
 
-	// transform into world space
-	for (i = 0 ; i < 8 ; i++) {
-		v[0] = bounds[i&1][0];
-		v[1] = bounds[(i>>1)&1][1];
-		v[2] = bounds[(i>>2)&1][2];
+	localCenter[0] = 0.5f * (bounds[0][0] + bounds[1][0]);
+	localCenter[1] = 0.5f * (bounds[0][1] + bounds[1][1]);
+	localCenter[2] = 0.5f * (bounds[0][2] + bounds[1][2]);
 
-		VectorCopy( tr.ori.origin, transformed[i] );
-		VectorAdd(transformed[i], offset, transformed[i]);
-		VectorMA( transformed[i], v[0], tr.ori.axis[0], transformed[i] );
-		VectorMA( transformed[i], v[1], tr.ori.axis[1], transformed[i] );
-		VectorMA( transformed[i], v[2], tr.ori.axis[2], transformed[i] );
-	}
+	hx = fabsf(0.5f * (bounds[1][0] - bounds[0][0]));
+	hy = fabsf(0.5f * (bounds[1][1] - bounds[0][1]));
+	hz = fabsf(0.5f * (bounds[1][2] - bounds[0][2]));
 
-	// check against frustum planes
+	worldCenter[0] = tr.ori.origin[0] + offset[0]
+		+ localCenter[0] * tr.ori.axis[0][0]
+		+ localCenter[1] * tr.ori.axis[1][0]
+		+ localCenter[2] * tr.ori.axis[2][0];
+	worldCenter[1] = tr.ori.origin[1] + offset[1]
+		+ localCenter[0] * tr.ori.axis[0][1]
+		+ localCenter[1] * tr.ori.axis[1][1]
+		+ localCenter[2] * tr.ori.axis[2][1];
+	worldCenter[2] = tr.ori.origin[2] + offset[2]
+		+ localCenter[0] * tr.ori.axis[0][2]
+		+ localCenter[1] * tr.ori.axis[1][2]
+		+ localCenter[2] * tr.ori.axis[2][2];
+
+	VectorScale(tr.ori.axis[0], hx, ax0);
+	VectorScale(tr.ori.axis[1], hy, ax1);
+	VectorScale(tr.ori.axis[2], hz, ax2);
+
+	// Separating-axis test against frustum planes (exact equivalent of 8-corner test)
 	anyBack = 0;
-	for (i = 0 ; i < tr.viewParms.fog.extrafrustums + 4 ; i++) {
-		frust = &tr.viewParms.frustum[i];
+	for (i = 0 ; i < numPlanes ; i++) {
+		const cplane_t *frust = &tr.viewParms.frustum[i];
+		const float centerDist = DotProduct(worldCenter, frust->normal) - frust->dist;
+		const float projRadius = fabsf(DotProduct(ax0, frust->normal))
+			+ fabsf(DotProduct(ax1, frust->normal))
+			+ fabsf(DotProduct(ax2, frust->normal));
 
-		front = back = 0;
-		for (j = 0 ; j < 8 ; j++) {
-			dists[j] = DotProduct(transformed[j], frust->normal);
-			if ( dists[j] > frust->dist ) {
-				front = 1;
-				if ( back ) {
-					break;		// a point is in front
-				}
-			} else {
-				back = 1;
-			}
-		}
-		if ( !front ) {
-			// all points were behind one of the planes
+		if ( centerDist + projRadius <= 0.0f ) {
 			return CULL_OUT;
 		}
-		anyBack |= back;
+		if ( centerDist - projRadius <= 0.0f ) {
+			anyBack = 1;
+		}
 	}
 
 	if ( !anyBack ) {
@@ -326,9 +331,11 @@ Called by both the front end and the back end
 */
 void R_RotateForEntity( const trRefEntity_t *ent, const viewParms_t *viewParms,
 					   orientationr_t *ori ) {
-	float	glMatrix[16];
+	const float *b = viewParms->world.modelMatrix;
+	float	*out = ori->modelMatrix;
 	vec3_t	delta;
 	float	axisLength;
+	int		j;
 
 	if ( ent->e.reType != RT_MODEL ) {
 		*ori = viewParms->world;
@@ -341,27 +348,12 @@ void R_RotateForEntity( const trRefEntity_t *ent, const viewParms_t *viewParms,
 	VectorCopy( ent->e.axis[1], ori->axis[1] );
 	VectorCopy( ent->e.axis[2], ori->axis[2] );
 
-	glMatrix[0] = ori->axis[0][0];
-	glMatrix[4] = ori->axis[1][0];
-	glMatrix[8] = ori->axis[2][0];
-	glMatrix[12] = ori->origin[0];
-
-	glMatrix[1] = ori->axis[0][1];
-	glMatrix[5] = ori->axis[1][1];
-	glMatrix[9] = ori->axis[2][1];
-	glMatrix[13] = ori->origin[1];
-
-	glMatrix[2] = ori->axis[0][2];
-	glMatrix[6] = ori->axis[1][2];
-	glMatrix[10] = ori->axis[2][2];
-	glMatrix[14] = ori->origin[2];
-
-	glMatrix[3] = 0;
-	glMatrix[7] = 0;
-	glMatrix[11] = 0;
-	glMatrix[15] = 1;
-
-	myGlMultMatrix( glMatrix, viewParms->world.modelMatrix, ori->modelMatrix );
+	for ( j = 0; j < 4; j++ ) {
+		out[ 0 + j] = ori->axis[0][0] * b[0 + j] + ori->axis[0][1] * b[4 + j] + ori->axis[0][2] * b[8 + j];
+		out[ 4 + j] = ori->axis[1][0] * b[0 + j] + ori->axis[1][1] * b[4 + j] + ori->axis[1][2] * b[8 + j];
+		out[ 8 + j] = ori->axis[2][0] * b[0 + j] + ori->axis[2][1] * b[4 + j] + ori->axis[2][2] * b[8 + j];
+		out[12 + j] = ori->origin[0]  * b[0 + j] + ori->origin[1]  * b[4 + j] + ori->origin[2]  * b[8 + j] + b[12 + j];
+	}
 
 	// calculate the viewer origin in the model's space
 	// needed for fog, specular, and environment mapping
@@ -393,9 +385,12 @@ Generates an orientation for a static model and viewParms
 */
 void R_RotateForStaticModel( cStaticModelUnpacked_t *SM, const viewParms_t *viewParms,
 					   orientationr_t *ori ) {
-	float	glMatrix[16];
+	const float *b = viewParms->world.modelMatrix;
+	float	*out = ori->modelMatrix;
 	vec3_t	delta;
 	float	tiki_scale;
+	float	a00, a01, a02, a10, a11, a12, a20, a21, a22;
+	int		j;
 
 	tiki_scale = SM->tiki->load_scale * SM->scale;
 
@@ -405,27 +400,16 @@ void R_RotateForStaticModel( cStaticModelUnpacked_t *SM, const viewParms_t *view
 	VectorCopy( SM->axis[1], ori->axis[1] );
 	VectorCopy( SM->axis[2], ori->axis[2] );
 
-	glMatrix[0]  = ori->axis[0][0] * tiki_scale;
-	glMatrix[4]  = ori->axis[1][0] * tiki_scale;
-	glMatrix[8]  = ori->axis[2][0] * tiki_scale;
-	glMatrix[12] = ori->origin[0];
+	a00 = ori->axis[0][0] * tiki_scale; a01 = ori->axis[0][1] * tiki_scale; a02 = ori->axis[0][2] * tiki_scale;
+	a10 = ori->axis[1][0] * tiki_scale; a11 = ori->axis[1][1] * tiki_scale; a12 = ori->axis[1][2] * tiki_scale;
+	a20 = ori->axis[2][0] * tiki_scale; a21 = ori->axis[2][1] * tiki_scale; a22 = ori->axis[2][2] * tiki_scale;
 
-	glMatrix[1]  = ori->axis[0][1] * tiki_scale;
-	glMatrix[5]  = ori->axis[1][1] * tiki_scale;
-	glMatrix[9]  = ori->axis[2][1] * tiki_scale;
-	glMatrix[13] = ori->origin[1];
-
-	glMatrix[2]  = ori->axis[0][2] * tiki_scale;
-	glMatrix[6]  = ori->axis[1][2] * tiki_scale;
-	glMatrix[10] = ori->axis[2][2] * tiki_scale;
-	glMatrix[14] = ori->origin[2];
-
-	glMatrix[3]  = 0;
-	glMatrix[7]  = 0;
-	glMatrix[11] = 0;
-	glMatrix[15] = 1;
-
-	myGlMultMatrix( glMatrix, viewParms->world.modelMatrix, ori->modelMatrix );
+	for ( j = 0; j < 4; j++ ) {
+		out[ 0 + j] = a00 * b[0 + j] + a01 * b[4 + j] + a02 * b[8 + j];
+		out[ 4 + j] = a10 * b[0 + j] + a11 * b[4 + j] + a12 * b[8 + j];
+		out[ 8 + j] = a20 * b[0 + j] + a21 * b[4 + j] + a22 * b[8 + j];
+		out[12 + j] = ori->origin[0] * b[0 + j] + ori->origin[1] * b[4 + j] + ori->origin[2] * b[8 + j] + b[12 + j];
+	}
 
 	// calculate the viewer origin in the model's space
 	// needed for fog, specular, and environment mapping
@@ -490,8 +474,8 @@ void R_RotateForViewer (void)
 */
 static void SetFarClip( void )
 {
-	float	farthestCornerDistance = 0;
-	int		i;
+	float dx0, dx1, dy0, dy1, dz0, dz1;
+	float dx, dy, dz;
 
 	// if not rendering the world (icons, menus, etc)
 	// set a 2k far clip plane
@@ -500,53 +484,19 @@ static void SetFarClip( void )
 		return;
 	}
 
-	//
-	// set far clipping planes dynamically
-	//
-	farthestCornerDistance = 0;
-	for ( i = 0; i < 8; i++ )
-	{
-		vec3_t v;
-		vec3_t vecTo;
-		float distance;
+	// set far clipping planes dynamically: farthest corner of visBounds AABB
+	dx0 = fabsf(tr.viewParms.visBounds[0][0] - tr.viewParms.ori.origin[0]);
+	dx1 = fabsf(tr.viewParms.visBounds[1][0] - tr.viewParms.ori.origin[0]);
+	dy0 = fabsf(tr.viewParms.visBounds[0][1] - tr.viewParms.ori.origin[1]);
+	dy1 = fabsf(tr.viewParms.visBounds[1][1] - tr.viewParms.ori.origin[1]);
+	dz0 = fabsf(tr.viewParms.visBounds[0][2] - tr.viewParms.ori.origin[2]);
+	dz1 = fabsf(tr.viewParms.visBounds[1][2] - tr.viewParms.ori.origin[2]);
 
-		if ( i & 1 )
-		{
-			v[0] = tr.viewParms.visBounds[0][0];
-		}
-		else
-		{
-			v[0] = tr.viewParms.visBounds[1][0];
-		}
+	dx = (dx0 > dx1) ? dx0 : dx1;
+	dy = (dy0 > dy1) ? dy0 : dy1;
+	dz = (dz0 > dz1) ? dz0 : dz1;
 
-		if ( i & 2 )
-		{
-			v[1] = tr.viewParms.visBounds[0][1];
-		}
-		else
-		{
-			v[1] = tr.viewParms.visBounds[1][1];
-		}
-
-		if ( i & 4 )
-		{
-			v[2] = tr.viewParms.visBounds[0][2];
-		}
-		else
-		{
-			v[2] = tr.viewParms.visBounds[1][2];
-		}
-
-		VectorSubtract( v, tr.viewParms.ori.origin, vecTo );
-
-		distance = vecTo[0] * vecTo[0] + vecTo[1] * vecTo[1] + vecTo[2] * vecTo[2];
-
-		if ( distance > farthestCornerDistance )
-		{
-			farthestCornerDistance = distance;
-		}
-	}
-	tr.viewParms.zFar = sqrt( farthestCornerDistance );
+	tr.viewParms.zFar = sqrtf( dx * dx + dy * dy + dz * dz );
 }
 
 
@@ -607,6 +557,36 @@ R_SetupFrustum
 Setup that culling frustum planes for the current view
 =================
 */
+static void R_GetFarplaneColor( vec3_t outColor ) {
+	static vec3_t cachedColor = { 0.5f, 0.5f, 0.5f };
+	static int cachedCount = 0;
+	static int cachedModCount = -1;
+	static qboolean initialized = qfalse;
+
+	if ( !initialized || r_farplane_color->modified || cachedModCount != r_farplane_color->modificationCount ) {
+		cachedCount = sscanf(
+			r_farplane_color->string,
+			"%f %f %f",
+			&cachedColor[0],
+			&cachedColor[1],
+			&cachedColor[2]
+		);
+		r_farplane_color->modified = qfalse;
+		cachedModCount = r_farplane_color->modificationCount;
+		initialized = qtrue;
+	}
+
+	if ( cachedCount >= 1 ) {
+		outColor[0] = cachedColor[0];
+	}
+	if ( cachedCount >= 2 ) {
+		outColor[1] = cachedColor[1];
+	}
+	if ( cachedCount >= 3 ) {
+		outColor[2] = cachedColor[2];
+	}
+}
+
 void R_SetupFrustum (void) {
 	int		i;
 	float	xs, xc;
@@ -644,13 +624,7 @@ void R_SetupFrustum (void) {
 		if (r_skybox_farplane->integer) {
 			tr.viewParms.farplane_distance = r_skybox_farplane->value;
 
-            sscanf(
-                r_farplane_color->string,
-                "%f %f %f",
-                &tr.viewParms.farplane_color[0],
-                &tr.viewParms.farplane_color[1],
-                &tr.viewParms.farplane_color[2]
-			);
+			R_GetFarplaneColor(tr.viewParms.farplane_color);
 
 			if (r_farplane_nocull->integer > 0) {
 				tr.viewParms.farplane_cull = FARPLANE_CULL_NONE;
@@ -666,12 +640,7 @@ void R_SetupFrustum (void) {
 		tr.viewParms.farplane_distance = r_farplane->value;
 		tr.viewParms.farplane_bias = r_farplane_bias->value;
 
-		sscanf(
-			r_farplane_color->string,
-			"%f %f %f",
-			&tr.viewParms.farplane_color[0],
-			&tr.viewParms.farplane_color[1],
-			&tr.viewParms.farplane_color[2]);
+		R_GetFarplaneColor(tr.viewParms.farplane_color);
 
 			if (r_farplane_nocull->integer > 0) {
 				tr.viewParms.farplane_cull = FARPLANE_CULL_NONE;
@@ -1142,53 +1111,84 @@ DRAWSURF SORTING
 
 /*
 ===============
-R_Radix
-===============
-*/
-static ID_INLINE void R_Radix( int offset, int size, drawSurf_t *source, drawSurf_t *dest )
-{
-  int           count[ 256 ] = { 0 };
-  int           index[ 256 ];
-  int           i;
-  unsigned char *sortKey = NULL;
-  unsigned char *end = NULL;
-
-  sortKey = ( (unsigned char *)&source[ 0 ].sort ) + offset;
-  end = sortKey + ( size * sizeof( drawSurf_t ) );
-  for( ; sortKey < end; sortKey += sizeof( drawSurf_t ) )
-    ++count[ *sortKey ];
-
-  index[ 0 ] = 0;
-
-  for( i = 1; i < 256; ++i )
-    index[ i ] = index[ i - 1 ] + count[ i - 1 ];
-
-  sortKey = ( (unsigned char *)&source[ 0 ].sort ) + offset;
-  for( i = 0; i < size; ++i, sortKey += sizeof( drawSurf_t ) )
-    dest[ index[ *sortKey ]++ ] = source[ i ];
-}
-
-/*
-===============
 R_RadixSort
 
-Radix sort with 4 byte size buckets
+Stable LSD radix sort on 32-bit unsigned drawSurf_t::sort.
+Uses insertion sort for tiny inputs, computes all 4 byte histograms in one pass,
+and skips any byte pass whose bucket is constant across all inputs.
 ===============
 */
 static void R_RadixSort( drawSurf_t *source, int size )
 {
   static drawSurf_t scratch[ MAX_DRAWSURFS ];
-#ifdef Q3_LITTLE_ENDIAN
-  R_Radix( 0, size, source, scratch );
-  R_Radix( 1, size, scratch, source );
-  R_Radix( 2, size, source, scratch );
-  R_Radix( 3, size, scratch, source );
-#else
-  R_Radix( 3, size, source, scratch );
-  R_Radix( 2, size, scratch, source );
-  R_Radix( 1, size, source, scratch );
-  R_Radix( 0, size, scratch, source );
-#endif //Q3_LITTLE_ENDIAN
+  int               count[ 4 ][ 256 ];
+  int               offset[ 256 ];
+  int               i, pass;
+  unsigned int      firstKey;
+  drawSurf_t       *src;
+  drawSurf_t       *dst;
+
+  if ( size <= 1 ) {
+    return;
+  }
+
+  if ( size <= 32 ) {
+    for ( i = 1; i < size; ++i ) {
+      drawSurf_t key = source[ i ];
+      int j = i - 1;
+      while ( j >= 0 && source[ j ].sort > key.sort ) {
+        source[ j + 1 ] = source[ j ];
+        --j;
+      }
+      source[ j + 1 ] = key;
+    }
+    return;
+  }
+
+  Com_Memset( count, 0, sizeof( count ) );
+  firstKey = source[ 0 ].sort;
+  for ( i = 0; i < size; ++i ) {
+    const unsigned int k = source[ i ].sort;
+    ++count[ 0 ][ k & 0xffu ];
+    ++count[ 1 ][ ( k >> 8 ) & 0xffu ];
+    ++count[ 2 ][ ( k >> 16 ) & 0xffu ];
+    ++count[ 3 ][ k >> 24 ];
+  }
+
+  src = source;
+  dst = scratch;
+
+  for ( pass = 0; pass < 4; ++pass ) {
+    const int shift = pass * 8;
+    const int *hist = count[ pass ];
+    int sum;
+
+    // Skip constant byte lanes (e.g. dlightMap==0 or world-only entity byte)
+    if ( hist[ ( firstKey >> shift ) & 0xffu ] == size ) {
+      continue;
+    }
+
+    sum = 0;
+    for ( i = 0; i < 256; ++i ) {
+      offset[ i ] = sum;
+      sum += hist[ i ];
+    }
+
+    for ( i = 0; i < size; ++i ) {
+      const unsigned int bucket = ( src[ i ].sort >> shift ) & 0xffu;
+      dst[ offset[ bucket ]++ ] = src[ i ];
+    }
+
+    {
+      drawSurf_t *tmp = src;
+      src = dst;
+      dst = tmp;
+    }
+  }
+
+  if ( src != source ) {
+    Com_Memcpy( source, src, (size_t)size * sizeof( drawSurf_t ) );
+  }
 }
 
 //==========================================================================================
@@ -1274,7 +1274,9 @@ void R_SortDrawSurfs( drawSurf_t *drawSurfs, int numDrawSurfs, drawSurf_t *sprit
 
 	// sort the drawsurfs by sort type, then orientation, then shader
 	R_RadixSort (drawSurfs, numDrawSurfs );
-	R_RadixSort (spriteSurfs, numSpriteSurfs );
+	if (numSpriteSurfs > 1) {
+		R_RadixSort (spriteSurfs, numSpriteSurfs );
+	}
 
 	R_Sky_Render();
 
@@ -1306,7 +1308,9 @@ void R_SortDrawSurfs( drawSurf_t *drawSurfs, int numDrawSurfs, drawSurf_t *sprit
 	}
 
     R_AddDrawSurfCmd(drawSurfs, numDrawSurfs);
-    R_AddSpriteSurfCmd(spriteSurfs, numSpriteSurfs);
+    if (numSpriteSurfs > 0) {
+        R_AddSpriteSurfCmd(spriteSurfs, numSpriteSurfs);
+    }
 }
 
 /*
@@ -1497,11 +1501,13 @@ R_DebugPolygon
 void R_DebugPolygon( int color, int numPoints, float *points ) {
 	int		i;
 
+	GL_DisableMultitexture();
 	GL_State( GLS_DEPTHMASK_TRUE | GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE );
 
 	// draw solid shade
 
 	qglColor3f( color&1, (color>>1)&1, (color>>2)&1 );
+	glState.colorIsWhite = qfalse;
 	qglBegin( GL_POLYGON );
 	for ( i = 0 ; i < numPoints ; i++ ) {
 		qglVertex3fv( points + i * 3 );
@@ -1510,14 +1516,15 @@ void R_DebugPolygon( int color, int numPoints, float *points ) {
 
 	// draw wireframe outline
 	GL_State( GLS_POLYMODE_LINE | GLS_DEPTHMASK_TRUE | GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE );
-	qglDepthRange( 0, 0 );
+	GL_DepthRange( 0.0, 0.0 );
 	qglColor3f( 1, 1, 1 );
+	glState.colorIsWhite = qtrue;
 	qglBegin( GL_POLYGON );
 	for ( i = 0 ; i < numPoints ; i++ ) {
 		qglVertex3fv( points + i * 3 );
 	}
 	qglEnd();
-	qglDepthRange( 0, 1 );
+	GL_DepthRange( 0.0, 1.0 );
 }
 
 /*
@@ -1660,15 +1667,16 @@ void R_DrawDebugLines(void) {
 	}
 
 	R_IssuePendingRenderCommands();
-    GL_Bind(tr.whiteImage);
+	GL_DisableMultitexture();
+    GL_BindUnit(0, tr.whiteImage);
 	if (r_debuglines_depthmask->integer) {
 		GL_State(GLS_POLYMODE_LINE | GLS_DEPTHMASK_TRUE);
 	} else {
 		GL_State(GLS_POLYMODE_LINE);
 	}
 
-    qglDisableClientState(GL_COLOR_ARRAY);
-    qglDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    GL_SetColorArrayEnabled(qfalse);
+    GL_SetTexCoordArrayEnabled(0, qfalse);
 
     width = 1.0;
     factor = 4;
@@ -1704,6 +1712,7 @@ void R_DrawDebugLines(void) {
 	}
 
     qglEnd();
+    glState.colorIsWhite = qfalse;
 
     if (r_stipplelines->integer)
     {
@@ -1712,7 +1721,7 @@ void R_DrawDebugLines(void) {
         qglLineWidth(1.0);
     }
 
-    qglDepthRange(0.0, 1.0);
+    GL_DepthRange(0.0, 1.0);
 }
 
 /*

@@ -22,6 +22,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 // tr_models.cpp -- model loading and caching
 
+#include <cmath>
+#include <unordered_map>
+
 #include "tr_local.h"
 #include "../corepp/tiki.h"
 #include "../corepp/vector.h"
@@ -33,6 +36,78 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 qboolean   g_bInfoworldtris = qfalse;
 static int entityNumIndexes[MAX_ENTITIES];
 static int staticModelNumIndexes[4095];
+static std::unordered_map<const dtiki_t *, float> s_tikiOffsetBounds;
+
+static float R_ComputeTikiOffsetBound(const dtiki_t *tiki)
+{
+    if (!tiki || tiki->numMeshes <= 0) {
+        return -1.0f;
+    }
+
+    float maxOffset = 0.0f;
+    for (int mesh = 0; mesh < tiki->numMeshes; ++mesh) {
+        skelHeaderGame_t *header = ri.TIKI_GetSkel(tiki->mesh[mesh]);
+        if (!header) {
+            return -1.0f;
+        }
+
+        const skelSurfaceGame_t *surface = header->pSurfaces;
+        for (int j = 0; j < header->numSurfaces; ++j, surface = surface->pNext) {
+            if (!surface || surface->numVerts < 0) {
+                return -1.0f;
+            }
+            if (surface->numVerts == 0) {
+                continue;
+            }
+            if (!surface->pVerts) {
+                return -1.0f;
+            }
+
+            const byte *base = reinterpret_cast<const byte *>(surface->pVerts);
+            size_t      pos  = 0;
+            for (int v = 0; v < surface->numVerts; ++v) {
+                if (surface->vertexBytes < sizeof(skeletorVertex_t)
+                    || pos > surface->vertexBytes - sizeof(skeletorVertex_t)) {
+                    return -1.0f;
+                }
+                const auto *vert = reinterpret_cast<const skeletorVertex_t *>(base + pos);
+                if (vert->numMorphs != 0 || vert->numWeights < 1 || vert->numWeights > 32) {
+                    return -1.0f;
+                }
+                const size_t weightsBytes = static_cast<size_t>(vert->numWeights) * sizeof(skelWeight_t);
+                pos += sizeof(skeletorVertex_t);
+                if (weightsBytes > surface->vertexBytes - pos) {
+                    return -1.0f;
+                }
+                const auto *weight = reinterpret_cast<const skelWeight_t *>(base + pos);
+                double      wSum   = 0.0;
+                for (int w = 0; w < vert->numWeights; ++w) {
+                    const float bw = weight[w].boneWeight;
+                    const float ox = weight[w].offset[0];
+                    const float oy = weight[w].offset[1];
+                    const float oz = weight[w].offset[2];
+                    if (!std::isfinite(bw) || !std::isfinite(ox) || !std::isfinite(oy) || !std::isfinite(oz)) {
+                        return -1.0f;
+                    }
+                    wSum += std::fabs(static_cast<double>(bw));
+                    const float dist = std::sqrt(ox * ox + oy * oy + oz * oz);
+                    if (!std::isfinite(dist)) {
+                        return -1.0f;
+                    }
+                    if (dist > maxOffset) {
+                        maxOffset = dist;
+                    }
+                }
+                if (!std::isfinite(wSum) || wSum > 1.01) {
+                    return -1.0f;
+                }
+                pos += weightsBytes;
+            }
+        }
+    }
+
+    return maxOffset;
+}
 
 static int R_CullSkelModel(dtiki_t *tiki, refEntity_t *e, skelAnimFrame_t *newFrame, float fScale, float *vLocalOrg);
 
@@ -75,6 +150,7 @@ dtiki_t *R_Model_GetHandle(qhandle_t handle)
 void R_FreeModel(model_t *mod)
 {
     if (mod->type == MOD_TIKI) {
+        s_tikiOffsetBounds.erase(mod->d.tiki);
 #ifdef USE_RUST_CORE
         mohaa_render_model_forget((uintptr_t)mod->d.tiki);
 #endif
@@ -116,6 +192,7 @@ void RE_FreeModels(void)
 {
     int hModel;
 
+    s_tikiOffsetBounds.clear();
 #ifdef USE_RUST_CORE
     // Map teardown can also recycle TIKIs without a renderer model handle.
     mohaa_skeletor_clear_caches();
@@ -162,6 +239,7 @@ void R_RegisterShaders(model_t *mod)
             }
         }
     }
+    s_tikiOffsetBounds[tiki] = R_ComputeTikiOffsetBound(tiki);
 #ifdef USE_RUST_CORE
     // Record ownership once while the model and its native vertex spans are live.
     mohaa_render_model_forget((uintptr_t)tiki);
@@ -345,6 +423,7 @@ void R_ModelInit(void)
     model_t *mod;
     int      i;
 
+    s_tikiOffsetBounds.clear();
 #ifdef USE_RUST_CORE
     mohaa_skeletor_clear_caches();
     mohaa_render_models_reset();
@@ -697,6 +776,7 @@ void RB_DrawSkeletor(trRefEntity_t *ent)
 			glVertex3fv( ori.origin );*/
         }
         qglEnd();
+        glState.colorIsWhite = qfalse;
         qglLineWidth(1);
     } else if (r_showSkeleton->integer == 2) { // draw skeleton with bones
         orientation_t ori;
@@ -740,6 +820,7 @@ void RB_DrawSkeletor(trRefEntity_t *ent)
         }
 
         qglEnd();
+        glState.colorIsWhite = qfalse;
         qglLineWidth(1);
     }
 }
@@ -751,6 +832,135 @@ surfaceType_t skelSurface = SF_TIKI_SKEL;
 R_AddSkelSurfaces
 ==============
 */
+static bool R_PreCullSkelEntity(
+    const refEntity_t *e,
+    const dtiki_t     *tiki,
+    float              radius,
+    float              scale,
+    const vec3_t       localOrigin,
+    int                numTags
+)
+{
+    if (r_nocull->integer || tr.viewParms.isPortal || tr.viewParms.isMirror || tr.viewParms.isPortalSky
+        || e->customShader || r_shadows->integer > 1
+        || (e->renderfx
+            & (RF_FIRST_PERSON | RF_DEPTHHACK | RF_FRAMELERP | RF_SHADOW | RF_SHADOW_PLANE | RF_ALWAYSDRAW
+               | RF_PRECISESHADOW | RF_SHADOW_PRECISE))) {
+        return false;
+    }
+    if (!tiki || !tiki->a) {
+        return false;
+    }
+
+    const float absScale = std::fabs(scale);
+    if (!std::isfinite(absScale) || absScale <= 0.0f || !std::isfinite(radius)) {
+        return false;
+    }
+    // skeletor_c::SetPose defaults m_frameRadius to 2.0f when no animation frames match;
+    // let those entities fall back to exact posed bone culling.
+    if (std::fabs(radius) <= 2.001f * absScale) {
+        return false;
+    }
+
+    const auto it = s_tikiOffsetBounds.find(tiki);
+    if (it == s_tikiOffsetBounds.end() || it->second < 0.0f) {
+        return false;
+    }
+
+    if (!std::isfinite(tr.ori.origin[0]) || !std::isfinite(tr.ori.origin[1]) || !std::isfinite(tr.ori.origin[2])
+        || !std::isfinite(localOrigin[0]) || !std::isfinite(localOrigin[1]) || !std::isfinite(localOrigin[2])) {
+        return false;
+    }
+
+    float maxBoxCoordSq = 0.0f;
+    for (int axis = 0; axis < 3; ++axis) {
+        const float lo = tiki->a->mins[axis];
+        const float hi = tiki->a->maxs[axis];
+        if (!std::isfinite(lo) || !std::isfinite(hi) || lo > hi) {
+            return false;
+        }
+        const float m = std::fmax(std::fabs(lo), std::fabs(hi));
+        maxBoxCoordSq += m * m;
+    }
+    const float boxRadius = std::sqrt(maxBoxCoordSq) * absScale;
+    if (!std::isfinite(boxRadius)) {
+        return false;
+    }
+
+    float animRadius = std::fmax(std::fabs(radius), boxRadius);
+    if (e->bone_tag && e->bone_quat) {
+        for (int k = 0; k < 5; ++k) {
+            const int b = e->bone_tag[k];
+            if (b >= 0 && b < numTags) {
+                const float d = e->bone_quat[k][3] - 1.0f;
+                if (d * d >= 0.0001f) {
+                    animRadius *= 2.0f;
+                    break;
+                }
+            }
+        }
+    }
+
+    const float loadOriginLen = VectorLength(localOrigin);
+    const float localRadius   = animRadius + it->second * absScale + loadOriginLen;
+
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            if (!std::isfinite(tr.ori.axis[i][j])) {
+                return false;
+            }
+        }
+    }
+
+    const float l0 = DotProduct(tr.ori.axis[0], tr.ori.axis[0]);
+    const float l1 = DotProduct(tr.ori.axis[1], tr.ori.axis[1]);
+    const float l2 = DotProduct(tr.ori.axis[2], tr.ori.axis[2]);
+    float       axisScale;
+    if (!e->nonNormalizedAxes && std::fabs(l0 - 1.0f) < 1e-3f && std::fabs(l1 - 1.0f) < 1e-3f
+        && std::fabs(l2 - 1.0f) < 1e-3f && std::fabs(DotProduct(tr.ori.axis[0], tr.ori.axis[1])) < 1e-3f
+        && std::fabs(DotProduct(tr.ori.axis[0], tr.ori.axis[2])) < 1e-3f
+        && std::fabs(DotProduct(tr.ori.axis[1], tr.ori.axis[2])) < 1e-3f) {
+        axisScale = 1.01f;
+    } else {
+        axisScale = std::sqrt(l0 + l1 + l2);
+    }
+
+    const float safeRadius = localRadius * axisScale * 1.02f + 1.0f;
+    if (!std::isfinite(safeRadius)) {
+        return false;
+    }
+
+    bool outside = false;
+    for (int i = 0; i < 4; ++i) {
+        const cplane_t &frust = tr.viewParms.frustum[i];
+        const float     nLen  = VectorLength(frust.normal);
+        if (!std::isfinite(nLen) || nLen <= 0.0f || !std::isfinite(frust.dist)) {
+            continue;
+        }
+        const float dist = DotProduct(tr.ori.origin, frust.normal) - frust.dist;
+        if (std::isfinite(dist) && dist < -safeRadius * nLen) {
+            outside = true;
+            break;
+        }
+    }
+    if (!outside) {
+        return false;
+    }
+
+    // Remaps and shader deforms can move submitted geometry outside the skeleton.
+    for (int i = 0; i < tiki->num_surfaces; ++i) {
+        const dtikisurface_t &surf = tiki->surfaces[i];
+        for (int j = 0; j < Q_max(1, surf.numskins); ++j) {
+            const shader_t *shader = tr.shaders[surf.hShader[j]];
+            if (!shader || shader->remappedShader || shader->numDeforms) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 #ifdef USE_RUST_CORE
 static bool R_PosedModelOutside(refEntity_t *e, float radius, float scale, int bones, skelAnimFrame_t *frame)
 {
@@ -833,11 +1043,6 @@ void R_AddSkelSurfaces(trRefEntity_t *ent)
 
     radius = ri.GetRadiusInternal(tiki, ent->e.entityNumber, ent->e.scale);
 
-    newFrame = (skelAnimFrame_t *)ri.Hunk_AllocateTempMemory(
-        sizeof(skelAnimFrame_t) + num_tags * sizeof(SkelMat4)
-    );
-    ri.GetFrameInternal(tiki, ent->e.entityNumber, newFrame);
-
     if (!lod_tool->integer) {
         iRadiusCull = R_CullPointAndRadius(tiki_worldorigin, radius);
         if (r_showcull->integer & 2) {
@@ -865,13 +1070,29 @@ void R_AddSkelSurfaces(trRefEntity_t *ent)
             tr.pc.c_sphere_cull_md3_out++;
             break;
         }
-#ifdef USE_RUST_CORE
-        if (iRadiusCull == CULL_OUT && R_PosedModelOutside(&ent->e, radius, tiki_scale, num_tags, newFrame)) {
-            ri.Hunk_FreeTempMemory(newFrame);
+
+        if (personalModel && !(ent->e.customShader && (ent->e.renderfx & RF_CUSTOMSHADERPASS))) {
             return;
         }
-#endif
+
+        if (iRadiusCull == CULL_OUT
+            && R_PreCullSkelEntity(&ent->e, tiki, radius, tiki_scale, tiki_localorigin, num_tags)) {
+            return;
+        }
     }
+
+    newFrame = (skelAnimFrame_t *)ri.Hunk_AllocateTempMemory(
+        sizeof(skelAnimFrame_t) + num_tags * sizeof(SkelMat4)
+    );
+    ri.GetFrameInternal(tiki, ent->e.entityNumber, newFrame);
+
+#ifdef USE_RUST_CORE
+    if (!lod_tool->integer && iRadiusCull == CULL_OUT
+        && R_PosedModelOutside(&ent->e, radius, tiki_scale, num_tags, newFrame)) {
+        ri.Hunk_FreeTempMemory(newFrame);
+        return;
+    }
+#endif
 
     if (tiki->a->bIsCharacter) {
         if (tr.viewParms.isPortal) {
@@ -1586,7 +1807,7 @@ void RB_StaticMesh(staticSurface_t *staticSurf)
     }
 
     indexes = surf->numTriangles * 3;
-    RB_CHECKOVERFLOW(render_count, surf->numTriangles);
+    RB_CHECKOVERFLOW(render_count, indexes);
 
     collapse_map = surf->pCollapse;
     triangles    = surf->pTriangles;
@@ -1595,8 +1816,9 @@ void RB_StaticMesh(staticSurface_t *staticSurf)
     tess.numVertexes += render_count;
 
     if (render_count == surf->numVerts) {
+        glIndex_t *dstIndexes = &tess.indexes[baseIndex];
         for (j = 0; j < indexes; j++) {
-            tess.indexes[baseIndex + j] = baseVertex + triangles[j];
+            dstIndexes[j] = baseVertex + triangles[j];
         }
 
         staticModelNumIndexes[backEnd.currentStaticModel - backEnd.refdef.staticModels] += indexes;
@@ -1625,35 +1847,35 @@ void RB_StaticMesh(staticSurface_t *staticSurf)
         tess.numIndexes += j;
     }
 
-    for (j = 0; j < render_count; j++) {
-        Vector4Copy(surf->pStaticXyz[j], tess.xyz[baseVertex + j]);
-        Vector4Copy(surf->pStaticNormal[j], tess.normal[baseVertex + j]);
-        tess.texCoords[baseVertex + j][0][0] = surf->pStaticTexCoords[j][0][0];
-        tess.texCoords[baseVertex + j][0][1] = surf->pStaticTexCoords[j][0][1];
-        tess.texCoords[baseVertex + j][1][0] = surf->pStaticTexCoords[j][1][0];
-        tess.texCoords[baseVertex + j][1][1] = surf->pStaticTexCoords[j][1][1];
-    }
+    static_assert(sizeof(tess.xyz[0]) == sizeof(surf->pStaticXyz[0]));
+    static_assert(sizeof(tess.normal[0]) == sizeof(surf->pStaticNormal[0]));
+    static_assert(sizeof(tess.texCoords[0]) == sizeof(surf->pStaticTexCoords[0]));
+    static_assert(sizeof(tess.vertexColors[0]) == sizeof(color4ub_t));
 
-    if (backEndData->staticModelData) {
-        const size_t offset =
-            backEnd.currentStaticModel->firstVertexData + staticSurf->ofsStaticData * sizeof(color4ub_t);
-        assert(offset < tr.world->numStaticModelData * sizeof(color4ub_t));
-        assert(offset + render_count * sizeof(color4ub_t) <= tr.world->numStaticModelData * sizeof(color4ub_t));
+    if (render_count > 0) {
+        Com_Memcpy(tess.xyz[baseVertex], surf->pStaticXyz, static_cast<size_t>(render_count) * sizeof(tess.xyz[0]));
+        Com_Memcpy(
+            tess.normal[baseVertex], surf->pStaticNormal, static_cast<size_t>(render_count) * sizeof(tess.normal[0])
+        );
+        Com_Memcpy(
+            tess.texCoords[baseVertex],
+            surf->pStaticTexCoords,
+            static_cast<size_t>(render_count) * sizeof(tess.texCoords[0])
+        );
 
-        const color4ub_t *in = (const color4ub_t *)&backEndData->staticModelData[offset];
+        if (backEndData->staticModelData) {
+            const size_t offset =
+                backEnd.currentStaticModel->firstVertexData + staticSurf->ofsStaticData * sizeof(color4ub_t);
+            assert(offset < tr.world->numStaticModelData * sizeof(color4ub_t));
+            assert(offset + render_count * sizeof(color4ub_t) <= tr.world->numStaticModelData * sizeof(color4ub_t));
 
-        for (i = 0; i < render_count; i++) {
-            tess.vertexColors[baseVertex + i][0] = in[i][0];
-            tess.vertexColors[baseVertex + i][1] = in[i][1];
-            tess.vertexColors[baseVertex + i][2] = in[i][2];
-            tess.vertexColors[baseVertex + i][3] = in[i][3];
-        }
-    } else {
-        for (i = 0; i < render_count; i++) {
-            tess.vertexColors[baseVertex + i][0] = 0xFF;
-            tess.vertexColors[baseVertex + i][1] = 0xFF;
-            tess.vertexColors[baseVertex + i][2] = 0xFF;
-            tess.vertexColors[baseVertex + i][3] = 0xFF;
+            Com_Memcpy(
+                tess.vertexColors[baseVertex],
+                &backEndData->staticModelData[offset],
+                static_cast<size_t>(render_count) * sizeof(color4ub_t)
+            );
+        } else {
+            Com_Memset(tess.vertexColors[baseVertex], 0xFF, static_cast<size_t>(render_count) * sizeof(color4ub_t));
         }
     }
 
@@ -1839,11 +2061,12 @@ void R_DebugSkeleton(void)
 
     R_IssuePendingRenderCommands();
 
-    GL_Bind(tr.whiteImage);
+    GL_DisableMultitexture();
+    GL_BindUnit(0, tr.whiteImage);
     GL_State(GLS_POLYMODE_LINE);
 
-    qglDisableClientState(GL_COLOR_ARRAY);
-    qglDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    GL_SetColorArrayEnabled(qfalse);
+    GL_SetTexCoordArrayEnabled(0, qfalse);
 
     for (i = 0; i < tr.refdef.num_entities; i++) {
         ent = &tr.refdef.entities[i];

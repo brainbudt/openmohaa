@@ -1,6 +1,6 @@
 use std::ptr;
 
-use mohaa_cm::{CollisionMap, FenceMask, TraceResult, Vec3};
+use mohaa_cm::{Capsule, CollisionMap, FenceMask, TraceResult, Vec3};
 
 use crate::{Result, Status, borrow, drop_handle, ffi, ffi_value, input, output, write_handle};
 
@@ -178,6 +178,81 @@ pub unsafe extern "C" fn mohaa_cm_sight_trace(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn mohaa_cm_oriented_capsule_trace(
+    map: *const CollisionMap,
+    start: *const Vec3,
+    end: *const Vec3,
+    mins: *const Vec3,
+    maxs: *const Vec3,
+    model: usize,
+    brushmask: i32,
+    radius: f32,
+    capsule_offset: *const Vec3,
+    out_trace: *mut CmTrace,
+) -> Status {
+    ffi(|| {
+        let map = unsafe { borrow(map)? };
+        let out = unsafe { output(out_trace)? };
+        let start = unsafe { vector(start)? };
+        let end = unsafe { vector(end)? };
+        let (mins, maxs) = unsafe { bounds(mins, maxs)? };
+        if !radius.is_finite() || radius < 0.0 {
+            return Err(Status::InvalidArg);
+        }
+        let offset = unsafe { vector(capsule_offset)? };
+        out.write(
+            map.oriented_capsule_trace(
+                start,
+                end,
+                mins,
+                maxs,
+                model,
+                brushmask,
+                Capsule { radius, offset },
+            )
+            .into(),
+        );
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn mohaa_cm_oriented_capsule_sight_trace(
+    map: *const CollisionMap,
+    start: *const Vec3,
+    end: *const Vec3,
+    mins: *const Vec3,
+    maxs: *const Vec3,
+    model: usize,
+    brushmask: i32,
+    radius: f32,
+    capsule_offset: *const Vec3,
+    out_visible: *mut i32,
+) -> Status {
+    ffi(|| {
+        let map = unsafe { borrow(map)? };
+        let out = unsafe { output(out_visible)? };
+        let start = unsafe { vector(start)? };
+        let end = unsafe { vector(end)? };
+        let (mins, maxs) = unsafe { bounds(mins, maxs)? };
+        if !radius.is_finite() || radius < 0.0 {
+            return Err(Status::InvalidArg);
+        }
+        let offset = unsafe { vector(capsule_offset)? };
+        out.write(i32::from(map.oriented_capsule_sight_trace(
+            start,
+            end,
+            mins,
+            maxs,
+            model,
+            brushmask,
+            Capsule { radius, offset },
+        )));
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn mohaa_cm_cluster_pvs(
     map: *const CollisionMap,
     cluster: i32,
@@ -240,4 +315,152 @@ pub unsafe extern "C" fn mohaa_cm_patch_bounds_reject(
             *patch
         }))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_bsp() -> Vec<u8> {
+        let ints = |values: &[i32]| -> Vec<u8> {
+            values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let floats = |values: &[f32]| -> Vec<u8> {
+            values.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+        let mut lumps = [const { Vec::new() }; 16];
+        lumps[0] = vec![0; 140];
+        lumps[0][64..72].copy_from_slice(&ints(&[1024, 1]));
+        for axis in 0..3 {
+            for sign in [-1.0, 1.0] {
+                let mut plane = [0.0, 0.0, 0.0, 10.0];
+                plane[axis] = sign;
+                lumps[1].extend(floats(&plane));
+            }
+        }
+        lumps[1].extend(floats(&[1.0, 0.0, 0.0, 0.0]));
+        lumps[6] = ints(&[0, 0]);
+        let mut leaf = vec![0; 16];
+        leaf[11] = 1;
+        lumps[8].extend(ints(&leaf));
+        leaf[0] = 1;
+        leaf[1] = 1;
+        leaf[10] = 1;
+        lumps[8].extend(ints(&leaf));
+        lumps[9] = ints(&[6, -1, -2, -10, -10, -10, 10, 10, 10]);
+        for plane in 0..6 {
+            lumps[11].extend(ints(&[plane, 0, 0]));
+        }
+        lumps[12] = ints(&[0, 6, 0]);
+        for _ in 0..2 {
+            lumps[13].extend(floats(&[-10.0, -10.0, -10.0, 10.0, 10.0, 10.0]));
+            lumps[13].extend(ints(&[0, 0, 0, 1]));
+        }
+        lumps[14] = b"{\n\"classname\" \"worldspawn\"\n}\n\0".to_vec();
+        lumps[15] = [ints(&[2, 1]), vec![1, 3]].concat();
+
+        let mut bsp = vec![0; 12 + 28 * 8];
+        bsp[..4].copy_from_slice(b"2015");
+        bsp[4..8].copy_from_slice(&19_i32.to_le_bytes());
+        for index in 0..16 {
+            let offset = bsp.len();
+            let length = lumps[index].len();
+            bsp[12 + index * 8..20 + index * 8]
+                .copy_from_slice(&ints(&[offset as i32, length as i32]));
+            bsp.extend_from_slice(&lumps[index]);
+        }
+        bsp
+    }
+
+    #[test]
+    fn oriented_capsule_ffi_matches_rust_and_validates_args() {
+        let bytes = test_bsp();
+        let mut map = ptr::null_mut();
+        assert!(matches!(
+            unsafe { mohaa_cm_load_bsp(bytes.as_ptr(), bytes.len(), &mut map) },
+            Status::Ok
+        ));
+        let start = [30.0_f32, 0.0, 0.0];
+        let end = [0.0_f32; 3];
+        let mins = [-1.0_f32, -1.0, -6.0];
+        let maxs = [1.0_f32, 1.0, 6.0];
+        let offset = [-5.0_f32, 0.0, 0.0];
+        let mut trace = std::mem::MaybeUninit::<CmTrace>::uninit();
+        assert!(matches!(
+            unsafe {
+                mohaa_cm_oriented_capsule_trace(
+                    map,
+                    &start,
+                    &end,
+                    &mins,
+                    &maxs,
+                    1,
+                    1,
+                    1.0,
+                    &offset,
+                    trace.as_mut_ptr(),
+                )
+            },
+            Status::Ok
+        ));
+        let trace = unsafe { trace.assume_init() };
+        assert_eq!(trace.fraction, 13.875 / 30.0);
+
+        let inside = [15.0_f32, 0.0, 0.0];
+        let mut visible = -1;
+        assert!(matches!(
+            unsafe {
+                mohaa_cm_oriented_capsule_sight_trace(
+                    map,
+                    &inside,
+                    &start,
+                    &mins,
+                    &maxs,
+                    1,
+                    1,
+                    1.0,
+                    &offset,
+                    &mut visible,
+                )
+            },
+            Status::Ok
+        ));
+        assert_eq!(visible, 0);
+
+        assert!(matches!(
+            unsafe {
+                mohaa_cm_oriented_capsule_trace(
+                    map,
+                    &start,
+                    &end,
+                    &mins,
+                    &maxs,
+                    1,
+                    1,
+                    -1.0,
+                    &offset,
+                    &mut CmTrace::from(TraceResult::default()),
+                )
+            },
+            Status::InvalidArg
+        ));
+        assert!(matches!(
+            unsafe {
+                mohaa_cm_oriented_capsule_sight_trace(
+                    map,
+                    &start,
+                    &end,
+                    &mins,
+                    &maxs,
+                    1,
+                    1,
+                    f32::NAN,
+                    &offset,
+                    &mut visible,
+                )
+            },
+            Status::InvalidArg
+        ));
+        assert!(matches!(unsafe { mohaa_cm_free(map) }, Status::Ok));
+    }
 }

@@ -288,6 +288,33 @@ pub fn cloud_layer(vieworg: V3, parms: &SkyParms) -> (Vec<Vertex>, Vec<u32>) {
     (vertices, indices)
 }
 
+/// Alias matching cloud-layer callers that refer to `CloudParms`.
+#[allow(dead_code)]
+pub type CloudParms = SkyParms;
+
+/// Static origin-centered skybox mesh (`vieworg = [0.; 3]`), computed once at map load.
+/// Contains 24 vertices (4 per face in `box_images` order) and 36 indices (`face * 6..face * 6 + 6`).
+/// Draw with a per-frame translation matrix by `rd.vieworg`.
+#[allow(dead_code)]
+pub fn static_skybox() -> (Vec<Vertex>, Vec<u32>) {
+    let faces = skybox([0.; 3]);
+    let mut vertices = Vec::with_capacity(24);
+    let mut indices = Vec::with_capacity(36);
+    for (face, quad) in faces.into_iter().enumerate() {
+        let base = (face as u32) * 4;
+        vertices.extend_from_slice(&quad);
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    (vertices, indices)
+}
+
+/// Static origin-centered cloud hemisphere mesh (`vieworg = [0.; 3]`), computed once at map
+/// load with zero per-frame `acos`/`sqrt` calls. Draw with a per-frame translation by `rd.vieworg`.
+#[allow(dead_code)]
+pub fn static_cloud_layer(parms: &CloudParms) -> (Vec<Vertex>, Vec<u32>) {
+    cloud_layer([0.; 3], parms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,5 +414,54 @@ mod tests {
         }
         assert_eq!(shared[&[0, 0, 1024]], [std::f32::consts::FRAC_PI_2; 2]);
         assert!(!shared.contains_key(&[0, 0, -1024]));
+    }
+
+    #[test]
+    fn static_skybox_and_cloud_layer_are_origin_centered_and_match_dynamic() {
+        let (sb_verts, sb_indices) = static_skybox();
+        assert_eq!(sb_verts.len(), 24);
+        assert_eq!(sb_indices.len(), 36);
+        let eye = [123., -45., 67.];
+        let dyn_faces = skybox(eye);
+        for (face, quad) in dyn_faces.iter().enumerate() {
+            let base = face * 4;
+            for k in 0..4 {
+                let sv = sb_verts[base + k];
+                let dv = quad[k];
+                assert_eq!(sv.uv, dv.uv);
+                assert_eq!(sv.color, dv.color);
+                for (axis, &e) in eye.iter().enumerate() {
+                    assert_eq!(sv.xyz[axis] + e, dv.xyz[axis]);
+                }
+            }
+            assert_eq!(
+                &sb_indices[face * 6..(face + 1) * 6],
+                &[
+                    base as u32,
+                    base as u32 + 1,
+                    base as u32 + 2,
+                    base as u32,
+                    base as u32 + 2,
+                    base as u32 + 3,
+                ]
+            );
+        }
+
+        let parms = CloudParms {
+            farbox: None,
+            cloud_height: 256.,
+            nearbox: None,
+        };
+        let (sc_verts, sc_indices) = static_cloud_layer(&parms);
+        let (dc_verts, dc_indices) = cloud_layer(eye, &parms);
+        assert_eq!(sc_indices, dc_indices);
+        assert_eq!(sc_verts.len(), dc_verts.len());
+        for (sv, dv) in sc_verts.iter().zip(&dc_verts) {
+            assert_eq!(sv.uv, dv.uv);
+            assert_eq!(sv.color, dv.color);
+            for (axis, &e) in eye.iter().enumerate() {
+                assert_eq!(sv.xyz[axis] + e, dv.xyz[axis]);
+            }
+        }
     }
 }

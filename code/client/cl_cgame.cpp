@@ -1145,6 +1145,7 @@ void CL_FirstSnapshot( void ) {
 }
 
 static int lastSnapFlags;
+int64_t cl_timeDemoStartUs = 0;
 /*
 ==================
 CL_UpdateSnapFlags
@@ -1266,16 +1267,21 @@ void CL_SetCGameTime( void ) {
 	// while a normal demo may have different time samples
 	// each time it is played back
 	if ( cl_timedemo->integer ) {
+		int64_t nowUs = Sys_Microseconds( );
 		int now = Sys_Milliseconds( );
 		int frameDuration;
 
-		if (!clc.timeDemoStart) {
+		if (!clc.timeDemoStart && !cl_timeDemoStartUs) {
 			clc.timeDemoStart = clc.timeDemoLastFrame = now;
+			cl_timeDemoStartUs = nowUs;
 			clc.timeDemoMinDuration = INT_MAX;
 			clc.timeDemoMaxDuration = 0;
 		}
 
 		frameDuration = now - clc.timeDemoLastFrame;
+		if (frameDuration < 0) {
+			frameDuration = 0;
+		}
 		clc.timeDemoLastFrame = now;
 
 		// Ignore the first measurement as it'll always be 0

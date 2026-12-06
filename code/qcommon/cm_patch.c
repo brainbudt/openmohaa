@@ -21,9 +21,6 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 */
 
 #include "cm_local.h"
-#ifdef USE_RUST_CORE
-#include "mohaa_rust.h"
-#endif
 #include "cm_patch.h"
 
 /*
@@ -1390,9 +1387,14 @@ void CM_TraceThroughPatchCollide( traceWork_t *tw, const struct patchCollide_s *
 	static cvar_t *cv;
 #endif //BSPC
 
-#ifdef USE_RUST_CORE
-	if (mohaa_cm_patch_bounds_reject(tw->bounds, pc->bounds)) return;
-#endif
+	if ( tw->bounds[0][0] > pc->bounds[1][0] + (float)SURFACE_CLIP_EPSILON
+		|| tw->bounds[1][0] < pc->bounds[0][0] - (float)SURFACE_CLIP_EPSILON
+		|| tw->bounds[0][1] > pc->bounds[1][1] + (float)SURFACE_CLIP_EPSILON
+		|| tw->bounds[1][1] < pc->bounds[0][1] - (float)SURFACE_CLIP_EPSILON
+		|| tw->bounds[0][2] > pc->bounds[1][2] + (float)SURFACE_CLIP_EPSILON
+		|| tw->bounds[1][2] < pc->bounds[0][2] - (float)SURFACE_CLIP_EPSILON ) {
+		return;
+	}
 	if (tw->isPoint) {
 		CM_TracePointThroughPatchCollide( tw, pc );
 		return;

@@ -33,12 +33,13 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include <winsock.h>
 #endif
 
-// FPS
-#ifdef __cplusplus
-#  include <chrono>
-#endif
-
 #include <time.h>
+
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <emmintrin.h>
+#elif defined(_M_ARM64) && defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 #include "../corepp/tiki.h"
 
@@ -177,20 +178,12 @@ static void	(*rd_flush)( char *buffer );
 
 #define MAX_FPS_TIMES 16
 
-#ifdef __cplusplus
-using fps_clock_t = std::chrono::high_resolution_clock;
-using fps_time_t = fps_clock_t::time_point;
-using fps_delta_t = fps_clock_t::duration;
-#else
-typedef unsigned long long fps_clock_t;
-typedef unsigned long long fps_time_t;
-typedef unsigned long long fps_delta_t;
-#endif
-
 static int fpsindex;
-static fps_delta_t fpstimes[MAX_FPS_TIMES];
-static fps_delta_t fpstotal;
-static fps_time_t fpslasttime;
+static int fpscount;
+static qboolean fpsinitialized;
+static int64_t fpstimes[MAX_FPS_TIMES];
+static int64_t fpstotal;
+static int64_t fpslasttime;
 float currentfps;
 
 void Com_BeginRedirect (char *buffer, int buffersize, void (*flush)( char *) )
@@ -1213,6 +1206,7 @@ sysEvent_t Com_GetSystemEvent(void)
 {
 	sysEvent_t  ev;
 	char        *s;
+	int         nowMs;
 
 	// return if we have data
 	if ( eventHead > eventTail )
@@ -1221,17 +1215,31 @@ sysEvent_t Com_GetSystemEvent(void)
 		return eventQueue[ ( eventTail - 1 ) & MASK_QUEUED_EVENTS ];
 	}
 
-	// check for console commands
-	s = Sys_ConsoleInput();
-	if ( s )
-	{
-		char  *b;
-		int   len;
+	nowMs = Sys_Milliseconds();
 
-		len = strlen( s ) + 1;
-		b = Z_Malloc( len );
-		strcpy( b, s );
-		Com_QueueEvent( 0, SE_CONSOLE, 0, 0, len, b );
+	// check for console commands (rate-limited to avoid per-frame stdin syscalls at high FPS)
+	{
+		static int lastConsolePollMs = 0;
+		static qboolean consolePolled = qfalse;
+
+		if ( !consolePolled || (unsigned)( nowMs - lastConsolePollMs ) >= 4 )
+		{
+			consolePolled = qtrue;
+			lastConsolePollMs = nowMs;
+			s = Sys_ConsoleInput();
+			if ( s )
+			{
+				char  *b;
+				int   len;
+
+				len = strlen( s ) + 1;
+				b = Z_Malloc( len );
+				strcpy( b, s );
+				Com_QueueEvent( nowMs, SE_CONSOLE, 0, 0, len, b );
+				// Drain bursts immediately when stdin has queued lines
+				consolePolled = qfalse;
+			}
+		}
 	}
 
 	// return if we have data
@@ -1243,7 +1251,7 @@ sysEvent_t Com_GetSystemEvent(void)
 
 	// create an empty event to return
 	memset( &ev, 0, sizeof( ev ) );
-	ev.evTime = Sys_Milliseconds();
+	ev.evTime = nowMs;
 
 	return ev;
 }
@@ -1379,6 +1387,56 @@ void Com_RunAndTimeServerPacket( netadr_t *evFrom, msg_t *buf ) {
 
 /*
 =================
+Com_DrainLoopbackPackets
+
+Keep the 48 KB MAX_MSGLEN buffer out of Com_EventLoop's stack frame so idle
+frames avoid stack probing and MSG_Init when no loopback packets are pending.
+=================
+*/
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((noinline)) void Com_DrainLoopbackPackets( void )
+#elif defined(_MSC_VER)
+static __declspec(noinline) void Com_DrainLoopbackPackets( void )
+#else
+static void Com_DrainLoopbackPackets( void )
+#endif
+{
+	netadr_t	evFrom;
+	byte		bufData[MAX_MSGLEN];
+	msg_t		buf;
+	int			pass;
+
+	MSG_Init( &buf, bufData, sizeof( bufData ) );
+
+	// manually send packet events for the loopback channel;
+	// drain bounded passes so client<->server loopback replies
+	// complete without sleeping across frames
+	for ( pass = 0; pass < 8; pass++ ) {
+		qboolean hadPacket = qfalse;
+
+		while ( NET_GetLoopPacket( NS_CLIENT, &evFrom, &buf ) ) {
+			hadPacket = qtrue;
+			CL_PacketEvent( evFrom, &buf );
+		}
+
+		while ( NET_GetLoopPacket( NS_SERVER, &evFrom, &buf ) ) {
+			hadPacket = qtrue;
+			// if the server just shut down, flush the events
+			if ( com_sv_running->integer ) {
+				Com_RunAndTimeServerPacket( &evFrom, &buf );
+			}
+		}
+
+		if ( !hadPacket ) {
+			break;
+		}
+	}
+}
+
+static qboolean com_sawKeyEvent = qfalse;
+
+/*
+=================
 Com_EventLoop
 
 Returns last event time
@@ -1386,41 +1444,14 @@ Returns last event time
 */
 int Com_EventLoop( void ) {
 	sysEvent_t	ev;
-	netadr_t	evFrom;
-	byte		bufData[MAX_MSGLEN];
-	msg_t		buf;
-
-	MSG_Init( &buf, bufData, sizeof( bufData ) );
 
 	while ( 1 ) {
 		ev = Com_GetEvent();
 
 		// if no more events are available
 		if ( ev.evType == SE_NONE ) {
-			int pass;
-
-			// manually send packet events for the loopback channel;
-			// drain bounded passes so client<->server loopback replies
-			// complete without sleeping across frames
-			for ( pass = 0; pass < 8; pass++ ) {
-				qboolean hadPacket = qfalse;
-
-				while ( NET_GetLoopPacket( NS_CLIENT, &evFrom, &buf ) ) {
-					hadPacket = qtrue;
-					CL_PacketEvent( evFrom, &buf );
-				}
-
-				while ( NET_GetLoopPacket( NS_SERVER, &evFrom, &buf ) ) {
-					hadPacket = qtrue;
-					// if the server just shut down, flush the events
-					if ( com_sv_running->integer ) {
-						Com_RunAndTimeServerPacket( &evFrom, &buf );
-					}
-				}
-
-				if ( !hadPacket ) {
-					break;
-				}
+			if ( NET_HasPendingLoopback() ) {
+				Com_DrainLoopbackPackets();
 			}
 
 			return ev.evTime;
@@ -1430,6 +1461,7 @@ int Com_EventLoop( void ) {
 		switch(ev.evType)
 		{
 			case SE_KEY:
+				com_sawKeyEvent = qtrue;
 				CL_KeyEvent( ev.evValue, ev.evValue2, ev.evTime );
 			break;
 			case SE_CHAR:
@@ -2138,35 +2170,48 @@ void Com_Init( char *commandLine ) {
 
 /*
 ===============
-Com_ReadFromPipe
+Com_ReadFromPipeAt
 
-Read whatever is in com_pipefile, if anything, and execute it
+Read whatever is in com_pipefile, if anything, and execute it.
+Idle polling is rate-limited to 1000 us to avoid per-frame FIFO read syscalls
+at high FPS while draining bursts immediately whenever bytes arrive.
 ===============
 */
-void Com_ReadFromPipe( void )
+static void Com_ReadFromPipeAt( int64_t nowUs )
 {
 	static char buf[MAX_STRING_CHARS];
 	static int accu = 0;
-	int read;
+	static int64_t lastPipePollUs = 0;
+	static qboolean pipePolled = qfalse;
+	int bytesRead;
+	qboolean hadData = qfalse;
 
 	if( !pipefile )
 		return;
 
-	while( ( read = FS_Read( buf + accu, sizeof( buf ) - accu - 1, pipefile ) ) > 0 )
+	if( pipePolled && (uint64_t)( nowUs - lastPipePollUs ) < 1000 )
+		return;
+
+	pipePolled = qtrue;
+	lastPipePollUs = nowUs;
+
+	while( ( bytesRead = FS_Read( buf + accu, sizeof( buf ) - accu - 1, pipefile ) ) > 0 )
 	{
 		char *brk = NULL;
 		int i;
 
-		for( i = accu; i < accu + read; ++i )
+		hadData = qtrue;
+
+		for( i = accu; i < accu + bytesRead; ++i )
 		{
 			if( buf[ i ] == '\0' )
 				buf[ i ] = '\n';
 			if( buf[ i ] == '\n' || buf[ i ] == '\r' )
 				brk = &buf[ i + 1 ];
 		}
-		buf[ accu + read ] = '\0';
+		buf[ accu + bytesRead ] = '\0';
 
-		accu += read;
+		accu += bytesRead;
 
 		if( brk )
 		{
@@ -2184,6 +2229,17 @@ void Com_ReadFromPipe( void )
 			accu = 0;
 		}
 	}
+
+	if( hadData )
+		pipePolled = qfalse;
+}
+
+void Com_ReadFromPipe( void )
+{
+	if( !pipefile )
+		return;
+
+	Com_ReadFromPipeAt( Sys_Microseconds() );
 }
 
 
@@ -2279,21 +2335,37 @@ void Com_WriteConfig_f( void ) {
 Com_ModifyMsec
 ================
 */
-int Com_ModifyMsec( int msec ) {
+static double com_fracMsec = 0.0;
+
+static int Com_ModifyMsecDouble( double deltaMsec ) {
+	int		msec;
 	int		clampTime;
+
+	if ( deltaMsec < 0.0 ) {
+		deltaMsec = 0.0;
+	}
 
 	//
 	// modify time for debugging values
 	//
 	if ( com_fixedtime->integer ) {
+		com_fracMsec = 0.0;
 		msec = com_fixedtime->integer;
-	} else if ( com_timescale->value ) {
-		msec *= com_timescale->value;
-	}
+	} else {
+		double scaled = deltaMsec;
 
-	// don't let it scale below 1 msec
-	if ( msec < 1 && com_timescale->value) {
-		msec = 1;
+		if ( !com_timedemo->integer && !( paused && paused->integer ) && com_timescale->value > 0.0f ) {
+			scaled *= (double)com_timescale->value;
+		}
+
+		com_fracMsec += scaled;
+		if ( com_fracMsec >= (double)INT_MAX ) {
+			msec = INT_MAX;
+			com_fracMsec = 0.0;
+		} else {
+			msec = (int)com_fracMsec;
+			com_fracMsec -= (double)msec;
+		}
 	}
 
 	if ( com_dedicated->integer ) {
@@ -2318,9 +2390,29 @@ int Com_ModifyMsec( int msec ) {
 
 	if ( msec > clampTime ) {
 		msec = clampTime;
+		com_fracMsec = 0.0;
 	}
 
 	return msec;
+}
+
+int Com_ModifyMsec( int msec ) {
+	return Com_ModifyMsecDouble( (double)msec );
+}
+
+static inline void Com_CpuRelax(void)
+{
+#if defined(__aarch64__) || defined(_M_ARM64)
+#  if defined(_MSC_VER)
+	__yield();
+#  else
+	__asm__ __volatile__("yield" ::: "memory");
+#  endif
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+	_mm_pause();
+#elif defined(__arm__)
+	__asm__ __volatile__("yield" ::: "memory");
+#endif
 }
 
 /*
@@ -2333,23 +2425,16 @@ static void Com_WaitForFrame(void)
 	static double deadline;
 	static int previousFps;
 	static int64_t lastFrameStart;
+	static int64_t lastNetPollUs;
+	static qboolean hasNetPoll;
+	static cvar_t *com_net_enabled;
 	int64_t now = Sys_Microseconds();
 	int fpsLimit = 0;
 #ifndef DEDICATED
-	qboolean fastHandshake = (!com_dedicated->integer && com_sv_running->integer && CL_IsLocalHandshake()) ? qtrue : qfalse;
+	qboolean fastHandshake = (!com_dedicated->integer && com_sv_running && com_sv_running->integer && CL_IsLocalHandshake()) ? qtrue : qfalse;
 #else
 	qboolean fastHandshake = qfalse;
 #endif
-
-	if (NET_HasPendingLoopback() || fastHandshake) {
-		if (com_sv_running->integer) {
-			SV_SendQueuedPackets();
-		}
-		now = Sys_Microseconds();
-		deadline = now;
-		lastFrameStart = now;
-		return;
-	}
 
 	if (!com_timedemo->integer && !com_dedicated->integer) {
 		if (com_minimized->integer && com_maxfpsMinimized->integer > 0)
@@ -2358,6 +2443,41 @@ static void Com_WaitForFrame(void)
 			fpsLimit = com_maxfpsUnfocused->integer;
 		else
 			fpsLimit = com_maxfps->integer;
+	}
+
+	if (fastHandshake || (com_dedicated->integer && NET_HasPendingLoopback())) {
+		if (com_sv_running && com_sv_running->integer) {
+			if (SV_SendQueuedPackets() != INT_MAX) {
+				now = Sys_Microseconds();
+			}
+		}
+		deadline = now;
+		lastFrameStart = now;
+		previousFps = fpsLimit;
+		return;
+	}
+
+	if (com_timedemo->integer || (!com_dedicated->integer && fpsLimit <= 0)) {
+		if (com_sv_running && com_sv_running->integer) {
+			if (SV_SendQueuedPackets() != INT_MAX) {
+				now = Sys_Microseconds();
+			}
+		}
+		if (!com_timedemo->integer && (!hasNetPoll || now - lastNetPollUs >= 1000)) {
+			if (!com_net_enabled) {
+				com_net_enabled = Cvar_FindVar("net_enabled");
+			}
+			if (!com_net_enabled || com_net_enabled->integer) {
+				NET_Sleep(0);
+				now = Sys_Microseconds();
+			}
+			lastNetPollUs = now;
+			hasNetPoll = qtrue;
+		}
+		deadline = now;
+		lastFrameStart = now;
+		previousFps = fpsLimit;
+		return;
 	}
 
 	if (fpsLimit > 0) {
@@ -2369,23 +2489,72 @@ static void Com_WaitForFrame(void)
 		if (deadline + period <= now)
 			deadline = now;
 	} else {
-		int interval = !com_timedemo->integer && com_dedicated->integer ? SV_FrameMsec() : 1;
+		int interval = SV_FrameMsec();
 		deadline = lastFrameStart + (int64_t)interval * 1000;
 	}
 	previousFps = fpsLimit;
 
 	for (;;) {
-		int packetWait = com_sv_running->integer ? SV_SendQueuedPackets() : INT_MAX;
-		if (NET_HasPendingLoopback()) {
+		int packetWait = (com_sv_running && com_sv_running->integer) ? SV_SendQueuedPackets() : INT_MAX;
+		if (com_dedicated->integer && NET_HasPendingLoopback()) {
 			now = Sys_Microseconds();
 			deadline = now;
 			break;
 		}
-		now = Sys_Microseconds();
+		if (packetWait != INT_MAX) {
+			now = Sys_Microseconds();
+		}
+		if (com_busyWait->integer && !com_dedicated->integer) {
+			if (!hasNetPoll || now - lastNetPollUs >= 1000) {
+				if (!com_net_enabled) {
+					com_net_enabled = Cvar_FindVar("net_enabled");
+				}
+				if (!com_net_enabled || com_net_enabled->integer) {
+					NET_Sleep(0);
+					now = Sys_Microseconds();
+				}
+				lastNetPollUs = now;
+				hasNetPoll = qtrue;
+			}
+			while (now < deadline) {
+				Com_CpuRelax();
+				now = Sys_Microseconds();
+				if (now - lastNetPollUs >= 1000) {
+					if (com_sv_running && com_sv_running->integer) {
+						SV_SendQueuedPackets();
+					}
+					if (!com_net_enabled) {
+						com_net_enabled = Cvar_FindVar("net_enabled");
+					}
+					if (!com_net_enabled || com_net_enabled->integer) {
+						NET_Sleep(0);
+						now = Sys_Microseconds();
+					}
+					lastNetPollUs = now;
+				}
+			}
+			break;
+		}
 		double remaining = deadline - now;
-		int wait = remaining > 0 ? (int)ceil(remaining / 1000.0) : 0;
-		NET_Sleep(com_busyWait->integer ? 0 : Q_min(wait, packetWait));
+		if (remaining <= 0) {
+			if (com_dedicated->integer || !hasNetPoll || now - lastNetPollUs >= 1000) {
+				if (!com_net_enabled) {
+					com_net_enabled = Cvar_FindVar("net_enabled");
+				}
+				if (!com_net_enabled || com_net_enabled->integer) {
+					NET_Sleep(0);
+					now = Sys_Microseconds();
+				}
+				lastNetPollUs = now;
+				hasNetPoll = qtrue;
+			}
+			break;
+		}
+		int wait = (int)ceil(remaining / 1000.0);
+		NET_Sleep(Q_min(wait, packetWait));
 		now = Sys_Microseconds();
+		lastNetPollUs = now;
+		hasNetPoll = qtrue;
 		if (now >= deadline)
 			break;
 	}
@@ -2398,6 +2567,10 @@ Com_Frame
 =================
 */
 void Com_Frame( void ) {
+	static int64_t	com_lastFrameUs = 0;
+	static qboolean	com_lastFrameUsValid = qfalse;
+	int64_t			frameNowUs;
+	double			deltaMsec;
 
 	int		msec, lastTime;
  
@@ -2433,7 +2606,9 @@ void Com_Frame( void ) {
 	timeAfter = 0;
 
 	// write config file if anything changed
-	Com_WriteConfiguration();
+	if ( cvar_modifiedFlags & CVAR_ARCHIVE ) {
+		Com_WriteConfiguration();
+	}
 
 #ifndef DEDICATED
     if (com_viewlog->modified) {
@@ -2457,12 +2632,24 @@ void Com_Frame( void ) {
     IN_Frame();
 
     lastTime = com_frameTime;
+    com_sawKeyEvent = qfalse;
     com_frameTime = Com_EventLoop();
-    if (com_cl_running && com_cl_running->integer) {
+    if (com_sawKeyEvent && com_cl_running && com_cl_running->integer) {
         CL_FlushUIEvents();
     }
 
-    msec = com_frameTime - lastTime;
+    frameNowUs = Sys_Microseconds();
+    if (com_journal->integer == 2 || !com_lastFrameUsValid) {
+        deltaMsec = (double)(com_frameTime - lastTime);
+    } else {
+        int64_t deltaUs = frameNowUs - com_lastFrameUs;
+        if (deltaUs < 0) {
+            deltaUs = 0;
+        }
+        deltaMsec = (double)deltaUs / 1000.0;
+    }
+    com_lastFrameUs = frameNowUs;
+    com_lastFrameUsValid = qtrue;
 
 #ifndef DEDICATED
 	if (com_dedicated->integer || CL_FinishedIntro())
@@ -2474,11 +2661,12 @@ void Com_Frame( void ) {
 	// Fixed in OPM
 	//   On dedicated servers, the client part that runs buffered commands is never run.
 	//   Therefore, the delta time has to be specified here for wait commands to work
+	msec = com_frameTime - lastTime;
 	Cbuf_Execute(msec);
 #endif
 
     // mess with msec if needed
-    msec = Com_ModifyMsec(msec);
+    msec = Com_ModifyMsecDouble(deltaMsec);
 
     //
     // server side
@@ -2519,7 +2707,13 @@ void Com_Frame( void ) {
 	if ( com_speeds->integer ) {
 		timeBeforeEvents = Sys_Milliseconds ();
 	}
-	Com_EventLoop();
+	if ( com_journal->integer
+		|| com_pushedEventsHead > com_pushedEventsTail
+		|| eventHead > eventTail
+		|| NET_HasPendingLoopback() )
+	{
+		Com_EventLoop();
+	}
 	if (CL_FinishedIntro()) {
 		Cbuf_Execute(msec);
 	}
@@ -2566,35 +2760,37 @@ void Com_Frame( void ) {
 	}
 
 	if (fps->integer) {
-		fps_time_t fpstime;
-		fps_delta_t delta;
+		int64_t fpstime = Sys_Microseconds();
 
-#ifdef __cplusplus
-		fpstime = fps_clock_t::now();
-#else
-		fpstime = Sys_Milliseconds();
-#endif
-
-		delta = fpstime - fpslasttime;
-
-		fpstotal = (fpstime - fpslasttime) + (fpstotal - fpstimes[fpsindex]);
-		fpstimes[fpsindex] = fpstime - fpslasttime;
-		fpsindex = (fpsindex + 1) % MAX_FPS_TIMES;
-		fpslasttime = fpstime;
-
-#ifdef __cplusplus
-		if (fpstotal.count()) {
-			currentfps = MAX_FPS_TIMES / std::chrono::duration<long double>(fpstotal).count();
+		if (!fpsinitialized) {
+			fpslasttime = fpstime;
+			fpsinitialized = qtrue;
 		} else {
-			currentfps = 0.0;
+			int64_t delta = fpstime - fpslasttime;
+			if (delta < 0) {
+				delta = 0;
+			}
+
+			fpstotal = delta + (fpstotal - fpstimes[fpsindex]);
+			fpstimes[fpsindex] = delta;
+			fpsindex = (fpsindex + 1) % MAX_FPS_TIMES;
+			if (fpscount < MAX_FPS_TIMES) {
+				fpscount++;
+			}
+			fpslasttime = fpstime;
+
+			if (fpstotal > 0 && fpscount > 0) {
+				currentfps = (float)((double)fpscount * 1000000.0 / (double)fpstotal);
+			} else {
+				currentfps = 0.0f;
+			}
 		}
-#else
-		if (fpstotal) {
-			currentfps = MAX_FPS_TIMES / (fpstotal / 1000.0);
-		} else {
-			currentfps = 0.0;
-		}
-#endif
+	} else if (fpsinitialized) {
+		fpsinitialized = qfalse;
+		fpsindex = 0;
+		fpscount = 0;
+		fpstotal = 0;
+		Com_Memset(fpstimes, 0, sizeof(fpstimes));
 	}
 
 	//
@@ -2614,9 +2810,20 @@ void Com_Frame( void ) {
 		c_pointcontents = 0;
 	}
 
-	Com_ReadFromPipe();
+	if ( pipefile ) {
+		Com_ReadFromPipeAt( frameNowUs );
+	}
 
-    Sys_ProcessBackgroundTasks();
+	{
+		static int64_t lastBgTasksUs = 0;
+		static qboolean bgTasksPolled = qfalse;
+
+		if ( !bgTasksPolled || (uint64_t)( frameNowUs - lastBgTasksUs ) >= 50000 ) {
+			bgTasksPolled = qtrue;
+			lastBgTasksUs = frameNowUs;
+			Sys_ProcessBackgroundTasks();
+		}
+	}
 
 	com_frameNumber++;
 }

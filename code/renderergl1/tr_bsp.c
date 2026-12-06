@@ -1760,6 +1760,7 @@ static	void R_LoadNodesAndLeafs(gamelump_t* nodeLump, gamelump_t* leafLump) {
         out->plane = s_worldData.planes + p;
 
         out->contents = CONTENTS_NODE;	// differentiate from leafs
+        out->cluster = -1;
 
         for (j = 0; j < 2; j++)
         {
@@ -1842,6 +1843,7 @@ static	void R_LoadNodesAndLeafsOld(gamelump_t* nodeLump, gamelump_t* leafLump) {
         out->plane = s_worldData.planes + p;
 
         out->contents = CONTENTS_NODE;	// differentiate from leafs
+        out->cluster = -1;
 
         for (j = 0; j < 2; j++)
         {

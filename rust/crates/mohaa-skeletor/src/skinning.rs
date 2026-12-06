@@ -11,6 +11,7 @@ pub struct Bone {
     pub matrix: [[f32; 4]; 3],
 }
 
+#[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct Weight {
     pub bone: u32,
@@ -87,10 +88,40 @@ fn prepared_vertex_scalar(
     (xyz.map(|v| v * pose.scale), rotate(normal, bone))
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn load_weight_factor_offset_neon(w: &Weight) -> std::arch::aarch64::float32x4_t {
+    const _: () = assert!(std::mem::offset_of!(Weight, factor) + 16 <= size_of::<Weight>());
+    // SAFETY: Derive from the enclosing `Weight` pointer (20 bytes) so the 16-byte load
+    // over `[factor, offset[0..3]]` stays within `Weight`'s provenance.
+    unsafe {
+        let ptr = (w as *const Weight)
+            .cast::<u8>()
+            .add(std::mem::offset_of!(Weight, factor))
+            .cast::<f32>();
+        std::arch::aarch64::vld1q_f32(ptr)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn load_vertex_normal_neon(v: &Vertex) -> std::arch::aarch64::float32x4_t {
+    const _: () = assert!(std::mem::offset_of!(Vertex, normal) + 16 <= size_of::<Vertex>());
+    // SAFETY: Derive from the enclosing `Vertex` pointer (32 bytes) so the 16-byte load
+    // over `[normal[0..3], uv[0]]` stays within `Vertex`'s provenance.
+    unsafe {
+        let ptr = (v as *const Vertex)
+            .cast::<u8>()
+            .add(std::mem::offset_of!(Vertex, normal))
+            .cast::<f32>();
+        std::arch::aarch64::vld1q_f32(ptr)
+    }
+}
+
 // Bone rows contain four initialized lanes. The fourth lane is padding and is never emitted.
 // Separate mul + add (not FMA) and left-to-right weight accumulation preserve bit-exact
 // IEEE-754 parity with `skin_raw` (enforced by `tests/cache.rs` and `tests/assets.rs`).
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(test, target_arch = "aarch64"))]
 #[inline]
 fn prepared_vertex_neon(
     first_point: Vec3,
@@ -100,32 +131,52 @@ fn prepared_vertex_neon(
     pose: Pose<'_>,
 ) -> (Vec3, Vec3) {
     use std::arch::aarch64::*;
-    // Advanced SIMD is baseline on AArch64. vld1q_f32 accepts unaligned rows.
+    // Advanced SIMD is baseline on AArch64. vld1q_f32 accepts 4-byte-aligned rows.
     unsafe {
-        let rotate = |p: Vec3, b: &Bone| {
-            let x = vmulq_n_f32(vld1q_f32(b.matrix[0].as_ptr()), p[0]);
-            let y = vmulq_n_f32(vld1q_f32(b.matrix[1].as_ptr()), p[1]);
-            let z = vmulq_n_f32(vld1q_f32(b.matrix[2].as_ptr()), p[2]);
-            vaddq_f32(vaddq_f32(x, y), z)
-        };
-        let weighted = |p, w: &Weight| {
-            let bone = &pose.bones[w.bone as usize];
-            vmulq_n_f32(
-                vaddq_f32(rotate(p, bone), vld1q_f32(bone.offset.as_ptr())),
-                w.factor,
-            )
-        };
-        let mut sum = vaddq_f32(vdupq_n_f32(0.), weighted(first_point, first));
+        let first_bone = &pose.bones[first.bone as usize];
+        let m0 = vld1q_f32(first_bone.matrix[0].as_ptr());
+        let m1 = vld1q_f32(first_bone.matrix[1].as_ptr());
+        let m2 = vld1q_f32(first_bone.matrix[2].as_ptr());
+        let off = vld1q_f32(first_bone.offset.as_ptr());
+
+        let fp_arr = [first_point[0], first_point[1], first_point[2], first.factor];
+        let nv_arr = [normal[0], normal[1], normal[2], pose.scale];
+        let fp = vld1q_f32(fp_arr.as_ptr());
+        let nv = vld1q_f32(nv_arr.as_ptr());
+
+        let px = vmulq_laneq_f32::<0>(m0, fp);
+        let nx = vmulq_laneq_f32::<0>(m0, nv);
+        let py = vmulq_laneq_f32::<1>(m1, fp);
+        let ny = vmulq_laneq_f32::<1>(m1, nv);
+        let pz = vmulq_laneq_f32::<2>(m2, fp);
+        let nz = vmulq_laneq_f32::<2>(m2, nv);
+
+        let prot = vaddq_f32(vaddq_f32(px, py), pz);
+        let nrot = vaddq_f32(vaddq_f32(nx, ny), nz);
+
+        let first_contrib = vmulq_laneq_f32::<3>(vaddq_f32(prot, off), fp);
+        let mut sum = vaddq_f32(vdupq_n_f32(0.0), first_contrib);
+
         for w in rest {
-            sum = vaddq_f32(sum, weighted(w.offset, w));
+            let bone = &pose.bones[w.bone as usize];
+            // Weight is #[repr(C)]: [factor, offset[0], offset[1], offset[2]] are contiguous.
+            let wf = load_weight_factor_offset_neon(w);
+            let bm0 = vld1q_f32(bone.matrix[0].as_ptr());
+            let bm1 = vld1q_f32(bone.matrix[1].as_ptr());
+            let bm2 = vld1q_f32(bone.matrix[2].as_ptr());
+            let boff = vld1q_f32(bone.offset.as_ptr());
+            let rx = vmulq_laneq_f32::<1>(bm0, wf);
+            let ry = vmulq_laneq_f32::<2>(bm1, wf);
+            let rz = vmulq_laneq_f32::<3>(bm2, wf);
+            let rot = vaddq_f32(vaddq_f32(rx, ry), rz);
+            let contrib = vmulq_laneq_f32::<0>(vaddq_f32(rot, boff), wf);
+            sum = vaddq_f32(sum, contrib);
         }
-        let mut xyz = [0.; 4];
-        let mut n = [0.; 4];
-        vst1q_f32(xyz.as_mut_ptr(), vmulq_n_f32(sum, pose.scale));
-        vst1q_f32(
-            n.as_mut_ptr(),
-            rotate(normal, &pose.bones[first.bone as usize]),
-        );
+
+        let mut xyz = [0.0_f32; 4];
+        let mut n = [0.0_f32; 4];
+        vst1q_f32(xyz.as_mut_ptr(), vmulq_laneq_f32::<3>(sum, nv));
+        vst1q_f32(n.as_mut_ptr(), nrot);
         ([xyz[0], xyz[1], xyz[2]], [n[0], n[1], n[2]])
     }
 }
@@ -305,7 +356,7 @@ mod x86_simd {
     }
 }
 
-#[cfg(any(test, not(any(target_arch = "x86", target_arch = "x86_64"))))]
+#[cfg(test)]
 #[inline]
 fn prepared_vertex(
     first_point: Vec3,
@@ -353,10 +404,44 @@ fn remap(id: u32, map: Option<&[u32]>) -> Result<u32> {
         None => Ok(id),
     }
 }
-/// R_VaoPackNormal from GL2. GL1 consumes the three float components directly.
-pub fn pack_normal(n: Vec3) -> [i16; 4] {
+#[cfg(any(test, not(target_arch = "aarch64")))]
+#[inline]
+fn pack_normal_scalar(n: Vec3) -> [i16; 4] {
     let [x, y, z] = n.map(|v| (v * 32767.0 + if v > 0.0 { 0.5 } else { -0.5 }) as i16);
     [x, y, z, 0]
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn pack_normal_neon(n: Vec3) -> [i16; 4] {
+    use std::arch::aarch64::*;
+    let input = [n[0], n[1], n[2], 0.0_f32];
+    // SAFETY: NEON is baseline on AArch64; separate mul+add and saturating FCVTZS+SQXTN
+    // match Rust's `as i16` conversion bit-for-bit across all floats (including NaN/Inf).
+    unsafe {
+        let v = vld1q_f32(input.as_ptr());
+        let scaled = vmulq_f32(v, vdupq_n_f32(32767.0));
+        let gt_zero = vcgtq_f32(v, vdupq_n_f32(0.0));
+        let bias = vbslq_f32(gt_zero, vdupq_n_f32(0.5), vdupq_n_f32(-0.5));
+        let sum = vaddq_f32(scaled, bias);
+        let packed = vset_lane_s16::<3>(0, vqmovn_s32(vcvtq_s32_f32(sum)));
+        let mut out = [0_i16; 4];
+        vst1_s16(out.as_mut_ptr(), packed);
+        out
+    }
+}
+
+/// R_VaoPackNormal from GL2. GL1 consumes the three float components directly.
+#[inline]
+pub fn pack_normal(n: Vec3) -> [i16; 4] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        pack_normal_neon(n)
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        pack_normal_scalar(n)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -416,28 +501,47 @@ pub fn skin_raw(
     Ok(())
 }
 
-#[derive(Debug, Clone)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
 struct Vertex {
-    max_bone: Option<u32>,
-    max_morph: Option<u32>,
     weight_start: u32,
-    weight_count: u32,
     morph_start: u32,
-    morph_count: u32,
+    weight_count: u16,
+    morph_count: u16,
     normal: Vec3,
     uv: [f32; 2],
+}
+
+const _: () = {
+    assert!(size_of::<Vertex>() == 32);
+    assert!(std::mem::offset_of!(Vertex, normal) == 12);
+    assert!(std::mem::offset_of!(Vertex, uv) == 24);
+    assert!(size_of::<Weight>() == 20);
+    assert!(std::mem::offset_of!(Weight, factor) == 4);
+    assert!(std::mem::offset_of!(Weight, offset) == 8);
+};
+
+#[derive(Debug, Default, Clone, Copy)]
+struct PrefixBound {
+    max_bone: Option<u32>,
+    max_morph: Option<u32>,
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct PreparedSurface {
     parsed_bytes: usize,
     vertices: Vec<Vertex>,
+    prefix_bounds: Vec<PrefixBound>,
     weights: Vec<Weight>,
     morphs: Vec<Morph>,
 }
 fn index(n: usize) -> Result<u32> {
     n.try_into()
         .map_err(|_| Error("surface exceeds 32-bit offsets"))
+}
+fn count16(n: usize) -> Result<u16> {
+    n.try_into()
+        .map_err(|_| Error("vertex exceeds 16-bit weight or morph count"))
 }
 
 impl PreparedSurface {
@@ -477,14 +581,14 @@ impl PreparedSurface {
         morph_map: Option<&[u32]>,
     ) -> Result<()> {
         let mut rest = &bytes[self.parsed_bytes..];
-        let mut max_bone = self.vertices.last().and_then(|v| v.max_bone);
-        let mut max_morph = self.vertices.last().and_then(|v| v.max_morph);
+        let mut max_bone = self.prefix_bounds.last().and_then(|b| b.max_bone);
+        let mut max_morph = self.prefix_bounds.last().and_then(|b| b.max_morph);
         for _ in self.vertices.len()..count {
             let v = RawVertex::read(&mut rest)?;
             let weight_start = index(self.weights.len())?;
             let morph_start = index(self.morphs.len())?;
-            let weight_count = index(v.weights().len())?;
-            let morph_count = index(v.morphs().len())?;
+            let weight_count = count16(v.weights().len())?;
+            let morph_count = count16(v.morphs().len())?;
             for mut w in v.weights() {
                 // A missing remap in a later LOD must not invalidate an earlier prefix.
                 w.bone = remap(w.bone, map).unwrap_or(u32::MAX);
@@ -496,12 +600,14 @@ impl PreparedSurface {
                 max_morph = max_morph.max(Some(m.index));
                 self.morphs.push(m);
             }
-            self.vertices.push(Vertex {
-                weight_start,
-                weight_count,
-                morph_start,
+            self.prefix_bounds.push(PrefixBound {
                 max_bone,
                 max_morph,
+            });
+            self.vertices.push(Vertex {
+                weight_start,
+                morph_start,
+                weight_count,
                 morph_count,
                 normal: v.normal,
                 uv: v.uv,
@@ -537,9 +643,10 @@ impl PreparedSurface {
             .vertices
             .get(..render_count)
             .ok_or(Error("invalid LOD count"))?;
-        let Some(last) = verts.last() else {
+        if verts.is_empty() {
             return Ok(());
-        };
+        }
+        let last = self.prefix_bounds[render_count - 1];
         if last
             .max_bone
             .is_some_and(|b| b == u32::MAX || b as usize >= pose.bones.len())
@@ -547,9 +654,16 @@ impl PreparedSurface {
             return Err(Error("missing bone"));
         }
         if let Some(cache) = pose.morphs
-            && last.max_morph.is_some_and(|m| m as usize >= cache.len())
+            && last
+                .max_morph
+                .is_some_and(|m| m == u32::MAX || m as usize >= cache.len())
         {
             return Err(Error("missing morph"));
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: NEON is baseline on AArch64; bone and morph bounds validated above.
+            unsafe { self.skin_loop_neon(verts, pose, emit) };
         }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         {
@@ -563,25 +677,14 @@ impl PreparedSurface {
                 self.skin_loop_scalar(verts, pose, emit);
             }
         }
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")))]
         {
-            let mut emit = emit;
-            for (i, v) in verts.iter().enumerate() {
-                let start = v.weight_start as usize;
-                let Some((first, rest)) =
-                    self.weights[start..start + v.weight_count as usize].split_first()
-                else {
-                    emit(i, [0.; 3], v.normal, v.uv);
-                    continue;
-                };
-                let point = self.morphed_first_point(v, first, pose.morphs);
-                let (xyz, normal) = prepared_vertex(point, v.normal, first, rest, pose);
-                emit(i, xyz, normal, v.uv);
-            }
+            self.skin_loop_scalar(verts, pose, emit);
         }
         Ok(())
     }
 
+    #[cfg(not(target_arch = "aarch64"))]
     #[inline]
     fn morphed_first_point(&self, v: &Vertex, first: &Weight, cache: Option<&[i32]>) -> Vec3 {
         let mut point = first.offset;
@@ -594,6 +697,178 @@ impl PreparedSurface {
             point = std::array::from_fn(|j| total[j] + point[j]);
         }
         point
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn skin_loop_neon(
+        &self,
+        verts: &[Vertex],
+        pose: Pose<'_>,
+        mut emit: impl FnMut(usize, Vec3, Vec3, [f32; 2]),
+    ) {
+        use std::arch::aarch64::*;
+        let bones = pose.bones;
+        let weights = &self.weights;
+        // SAFETY: Caller verified all bone and morph indices in `verts` are in bounds,
+        // `Vertex` and `Weight` layouts are statically asserted, and NEON is baseline on AArch64.
+        unsafe {
+            let zero = vdupq_n_f32(0.0);
+            let scale_v = vdupq_n_f32(pose.scale);
+
+            if let Some(cache) = pose.morphs {
+                for (i, v) in verts.iter().enumerate() {
+                    let wc = v.weight_count as usize;
+                    if wc == 0 {
+                        emit(i, [0.0; 3], v.normal, v.uv);
+                        continue;
+                    }
+                    let start = v.weight_start as usize;
+                    let first = weights.get_unchecked(start);
+                    let mut total = [0.0_f32; 3];
+                    let mc = v.morph_count as usize;
+                    if mc != 0 {
+                        let mstart = v.morph_start as usize;
+                        for &m in weights_or_morphs_slice(&self.morphs, mstart, mc) {
+                            morph_sum(&mut total, m, *cache.get_unchecked(m.index as usize));
+                        }
+                    }
+                    let fp_arr = [
+                        total[0] + first.offset[0],
+                        total[1] + first.offset[1],
+                        total[2] + first.offset[2],
+                        first.factor,
+                    ];
+                    let fp = vld1q_f32(fp_arr.as_ptr());
+                    let nv = load_vertex_normal_neon(v);
+
+                    let first_bone = bones.get_unchecked(first.bone as usize);
+                    let m0 = vld1q_f32(first_bone.matrix[0].as_ptr());
+                    let m1 = vld1q_f32(first_bone.matrix[1].as_ptr());
+                    let m2 = vld1q_f32(first_bone.matrix[2].as_ptr());
+                    let off = vld1q_f32(first_bone.offset.as_ptr());
+
+                    let px = vmulq_laneq_f32::<0>(m0, fp);
+                    let nx = vmulq_laneq_f32::<0>(m0, nv);
+                    let py = vmulq_laneq_f32::<1>(m1, fp);
+                    let ny = vmulq_laneq_f32::<1>(m1, nv);
+                    let pz = vmulq_laneq_f32::<2>(m2, fp);
+                    let nz = vmulq_laneq_f32::<2>(m2, nv);
+
+                    let prot = vaddq_f32(vaddq_f32(px, py), pz);
+                    let nrot = vaddq_f32(vaddq_f32(nx, ny), nz);
+
+                    let first_contrib = vmulq_laneq_f32::<3>(vaddq_f32(prot, off), fp);
+                    let mut sum = vaddq_f32(zero, first_contrib);
+
+                    for k in 1..wc {
+                        let w = weights.get_unchecked(start + k);
+                        let bone = bones.get_unchecked(w.bone as usize);
+                        let wf = load_weight_factor_offset_neon(w);
+                        let bm0 = vld1q_f32(bone.matrix[0].as_ptr());
+                        let bm1 = vld1q_f32(bone.matrix[1].as_ptr());
+                        let bm2 = vld1q_f32(bone.matrix[2].as_ptr());
+                        let boff = vld1q_f32(bone.offset.as_ptr());
+                        let rx = vmulq_laneq_f32::<1>(bm0, wf);
+                        let ry = vmulq_laneq_f32::<2>(bm1, wf);
+                        let rz = vmulq_laneq_f32::<3>(bm2, wf);
+                        let rot = vaddq_f32(vaddq_f32(rx, ry), rz);
+                        let contrib = vmulq_laneq_f32::<0>(vaddq_f32(rot, boff), wf);
+                        sum = vaddq_f32(sum, contrib);
+                    }
+
+                    let mut xyz = [0.0_f32; 4];
+                    let mut n = [0.0_f32; 4];
+                    vst1q_f32(xyz.as_mut_ptr(), vmulq_f32(sum, scale_v));
+                    vst1q_f32(n.as_mut_ptr(), nrot);
+                    emit(i, [xyz[0], xyz[1], xyz[2]], [n[0], n[1], n[2]], v.uv);
+                }
+            } else {
+                // Hoisted no-morph loop with dedicated 1-weight fast path.
+                for (i, v) in verts.iter().enumerate() {
+                    let wc = v.weight_count as usize;
+                    let start = v.weight_start as usize;
+                    if wc == 1 {
+                        let w = weights.get_unchecked(start);
+                        let bone = bones.get_unchecked(w.bone as usize);
+                        let wf = load_weight_factor_offset_neon(w);
+                        let nv = load_vertex_normal_neon(v);
+
+                        let m0 = vld1q_f32(bone.matrix[0].as_ptr());
+                        let m1 = vld1q_f32(bone.matrix[1].as_ptr());
+                        let m2 = vld1q_f32(bone.matrix[2].as_ptr());
+                        let off = vld1q_f32(bone.offset.as_ptr());
+
+                        let px = vmulq_laneq_f32::<1>(m0, wf);
+                        let nx = vmulq_laneq_f32::<0>(m0, nv);
+                        let py = vmulq_laneq_f32::<2>(m1, wf);
+                        let ny = vmulq_laneq_f32::<1>(m1, nv);
+                        let pz = vmulq_laneq_f32::<3>(m2, wf);
+                        let nz = vmulq_laneq_f32::<2>(m2, nv);
+
+                        let prot = vaddq_f32(vaddq_f32(px, py), pz);
+                        let nrot = vaddq_f32(vaddq_f32(nx, ny), nz);
+
+                        let contrib = vmulq_laneq_f32::<0>(vaddq_f32(prot, off), wf);
+                        let pos = vmulq_f32(vaddq_f32(zero, contrib), scale_v);
+
+                        let mut xyz = [0.0_f32; 4];
+                        let mut n = [0.0_f32; 4];
+                        vst1q_f32(xyz.as_mut_ptr(), pos);
+                        vst1q_f32(n.as_mut_ptr(), nrot);
+                        emit(i, [xyz[0], xyz[1], xyz[2]], [n[0], n[1], n[2]], v.uv);
+                        continue;
+                    }
+                    if wc == 0 {
+                        emit(i, [0.0; 3], v.normal, v.uv);
+                        continue;
+                    }
+                    let first = weights.get_unchecked(start);
+                    let first_bone = bones.get_unchecked(first.bone as usize);
+                    let wf0 = load_weight_factor_offset_neon(first);
+                    let nv = load_vertex_normal_neon(v);
+
+                    let m0 = vld1q_f32(first_bone.matrix[0].as_ptr());
+                    let m1 = vld1q_f32(first_bone.matrix[1].as_ptr());
+                    let m2 = vld1q_f32(first_bone.matrix[2].as_ptr());
+                    let off = vld1q_f32(first_bone.offset.as_ptr());
+
+                    let px = vmulq_laneq_f32::<1>(m0, wf0);
+                    let nx = vmulq_laneq_f32::<0>(m0, nv);
+                    let py = vmulq_laneq_f32::<2>(m1, wf0);
+                    let ny = vmulq_laneq_f32::<1>(m1, nv);
+                    let pz = vmulq_laneq_f32::<3>(m2, wf0);
+                    let nz = vmulq_laneq_f32::<2>(m2, nv);
+
+                    let prot = vaddq_f32(vaddq_f32(px, py), pz);
+                    let nrot = vaddq_f32(vaddq_f32(nx, ny), nz);
+
+                    let first_contrib = vmulq_laneq_f32::<0>(vaddq_f32(prot, off), wf0);
+                    let mut sum = vaddq_f32(zero, first_contrib);
+
+                    for k in 1..wc {
+                        let w = weights.get_unchecked(start + k);
+                        let bone = bones.get_unchecked(w.bone as usize);
+                        let wf = load_weight_factor_offset_neon(w);
+                        let bm0 = vld1q_f32(bone.matrix[0].as_ptr());
+                        let bm1 = vld1q_f32(bone.matrix[1].as_ptr());
+                        let bm2 = vld1q_f32(bone.matrix[2].as_ptr());
+                        let boff = vld1q_f32(bone.offset.as_ptr());
+                        let rx = vmulq_laneq_f32::<1>(bm0, wf);
+                        let ry = vmulq_laneq_f32::<2>(bm1, wf);
+                        let rz = vmulq_laneq_f32::<3>(bm2, wf);
+                        let rot = vaddq_f32(vaddq_f32(rx, ry), rz);
+                        let contrib = vmulq_laneq_f32::<0>(vaddq_f32(rot, boff), wf);
+                        sum = vaddq_f32(sum, contrib);
+                    }
+
+                    let mut xyz = [0.0_f32; 4];
+                    let mut n = [0.0_f32; 4];
+                    vst1q_f32(xyz.as_mut_ptr(), vmulq_f32(sum, scale_v));
+                    vst1q_f32(n.as_mut_ptr(), nrot);
+                    emit(i, [xyz[0], xyz[1], xyz[2]], [n[0], n[1], n[2]], v.uv);
+                }
+            }
+        }
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -644,26 +919,46 @@ impl PreparedSurface {
         }
     }
 
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[cfg(not(target_arch = "aarch64"))]
     fn skin_loop_scalar(
         &self,
         verts: &[Vertex],
         pose: Pose<'_>,
         mut emit: impl FnMut(usize, Vec3, Vec3, [f32; 2]),
     ) {
-        for (i, v) in verts.iter().enumerate() {
-            let start = v.weight_start as usize;
-            let Some((first, rest)) =
-                self.weights[start..start + v.weight_count as usize].split_first()
-            else {
-                emit(i, [0.; 3], v.normal, v.uv);
-                continue;
-            };
-            let point = self.morphed_first_point(v, first, pose.morphs);
-            let (xyz, normal) = prepared_vertex_scalar(point, v.normal, first, rest, pose);
-            emit(i, xyz, normal, v.uv);
+        if pose.morphs.is_some() {
+            for (i, v) in verts.iter().enumerate() {
+                let start = v.weight_start as usize;
+                let Some((first, rest)) =
+                    self.weights[start..start + v.weight_count as usize].split_first()
+                else {
+                    emit(i, [0.; 3], v.normal, v.uv);
+                    continue;
+                };
+                let point = self.morphed_first_point(v, first, pose.morphs);
+                let (xyz, normal) = prepared_vertex_scalar(point, v.normal, first, rest, pose);
+                emit(i, xyz, normal, v.uv);
+            }
+        } else {
+            for (i, v) in verts.iter().enumerate() {
+                let start = v.weight_start as usize;
+                let Some((first, rest)) =
+                    self.weights[start..start + v.weight_count as usize].split_first()
+                else {
+                    emit(i, [0.; 3], v.normal, v.uv);
+                    continue;
+                };
+                let (xyz, normal) = prepared_vertex_scalar(first.offset, v.normal, first, rest, pose);
+                emit(i, xyz, normal, v.uv);
+            }
         }
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn weights_or_morphs_slice<T>(slice: &[T], start: usize, len: usize) -> &[T] {
+    unsafe { slice.get_unchecked(start..start + len) }
 }
 
 #[cfg(test)]
@@ -988,6 +1283,23 @@ mod neon_tests {
             let (p, n) = prepared_vertex(point, normal, &weights[0], &weights[1..count], pose);
             assert_eq!(p, expected.map(|x| x * pose.scale));
             assert_eq!(n, rotate(normal, &bones[0]));
+        }
+    }
+
+    #[test]
+    fn neon_pack_normal_matches_scalar_including_extremes() {
+        let cases = [
+            [0.0, 0.0, 0.0],
+            [-0.0, 0.0, -0.0],
+            [1.0, -1.0, 0.5],
+            [0.3, -0.8, 0.64],
+            [1e-7, -1e-7, std::f32::consts::FRAC_1_SQRT_2],
+            [2.0, -2.0, 1e20],
+            [-1e20, f32::INFINITY, f32::NEG_INFINITY],
+            [f32::NAN, 0.999999, -0.999999],
+        ];
+        for n in cases {
+            assert_eq!(pack_normal_neon(n), pack_normal_scalar(n), "normal {n:?}");
         }
     }
 }

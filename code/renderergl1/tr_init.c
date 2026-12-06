@@ -1041,6 +1041,7 @@ void GL_SetDefaultState( void )
 	qglCullFace(GL_FRONT);
 
 	qglColor4f (1,1,1,1);
+	glState.colorIsWhite = qtrue;
 
 	// initialize downstream texture unit if we're running
 	// in a multitexture environment
@@ -1049,19 +1050,40 @@ void GL_SetDefaultState( void )
 		GL_TextureMode( r_textureMode->string );
 		GL_TexEnv( GL_MODULATE );
 		qglDisable( GL_TEXTURE_2D );
+		qglDisableClientState( GL_TEXTURE_COORD_ARRAY );
 		GL_SelectTexture( 0 );
 	}
 
 	qglEnable(GL_TEXTURE_2D);
+	qglDisableClientState( GL_TEXTURE_COORD_ARRAY );
 	GL_TextureMode( r_textureMode->string );
 	GL_TexEnv( GL_MODULATE );
 
 	qglShadeModel( GL_SMOOTH );
 	qglDepthFunc( GL_LEQUAL );
+	qglDepthRange( 0.0, 1.0 );
 
 	// the vertex array is always enabled, but the color and texture
-	// arrays are enabled and disabled around the compiled vertex array call
+	// arrays are tracked via glState
 	qglEnableClientState (GL_VERTEX_ARRAY);
+	qglDisableClientState (GL_COLOR_ARRAY);
+
+	glState.colorArrayEnabled = qfalse;
+	glState.texCoordArrayEnabled[0] = qfalse;
+	glState.texCoordArrayEnabled[1] = qfalse;
+	glState.texture2DEnabled[0] = qtrue;
+	glState.texture2DEnabled[1] = qfalse;
+	glState.vertexPtr = NULL;
+	glState.vertexSize = 0;
+	glState.vertexStride = 0;
+	glState.colorPtr = NULL;
+	glState.texCoordPtr[0] = NULL;
+	glState.texCoordPtr[1] = NULL;
+	glState.texCoordStride[0] = 0;
+	glState.texCoordStride[1] = 0;
+	glState.tmu1Active = qfalse;
+	glState.depthRangeNear = 0.0;
+	glState.depthRangeFar = 1.0;
 
 	//
 	// make sure our GL state vector is set correctly
@@ -1202,16 +1224,12 @@ void BuildGfxInfo(char* dest, size_t destsize) {
 		PrintAndAppendString( dest, destsize, "rendering primitives: " );
 		primitives = r_primitives->integer;
 		if ( primitives == 0 ) {
-			if ( qglLockArraysEXT ) {
-				primitives = 2;
-			} else {
-				primitives = 1;
-			}
+			primitives = 2;
 		}
 		if ( primitives == -1 ) {
 			PrintAndAppendString( dest, destsize, "none\n" );
 		} else if ( primitives == 2 ) {
-			PrintAndAppendString( dest, destsize, "single glDrawElements\n" );
+			PrintAndAppendString( dest, destsize, "%s\n", qglDrawRangeElements ? "single glDrawRangeElements" : "single glDrawElements" );
 		} else if ( primitives == 1 ) {
 			PrintAndAppendString( dest, destsize, "multiple glArrayElement\n" );
 		} else if ( primitives == 3 ) {

@@ -174,10 +174,19 @@ void Cbuf_ExecuteText (int exec_when, const char *text)
 
 /*
 ============
-Cbuf_Execute
+Cbuf_ExecuteBuffered
+
+Keep the 8 KB line buffer out of Cbuf_Execute's stack frame so empty-buffer
+frames avoid stack probing on every tick.
 ============
 */
-void Cbuf_Execute (int msec)
+#if defined(__GNUC__) || defined(__clang__)
+static __attribute__((noinline)) void Cbuf_ExecuteBuffered (int msec)
+#elif defined(_MSC_VER)
+static __declspec(noinline) void Cbuf_ExecuteBuffered (int msec)
+#else
+static void Cbuf_ExecuteBuffered (int msec)
+#endif
 {
 	int		i;
 	char	*text;
@@ -185,7 +194,7 @@ void Cbuf_Execute (int msec)
 	int		quotes;
 
 	alias_count = 0;
-	
+
 	// This will keep // style comments all on one line by not breaking on
 	// a semicolon.  It will keep /* ... */ style comments all on one line by not
 	// breaking it for semicolon or newline.
@@ -261,6 +270,38 @@ void Cbuf_Execute (int msec)
 
 		Cmd_ExecuteString (line);		
 	}
+}
+
+/*
+============
+Cbuf_Execute
+============
+*/
+void Cbuf_Execute (int msec)
+{
+	if ( !cmd_text.cursize ) {
+		if ( alias_count ) {
+			alias_count = 0;
+		}
+		return;
+	}
+
+	if ( cmd_wait ) {
+		if ( alias_count ) {
+			alias_count = 0;
+		}
+		if ( cmd_wait == 1 ) {
+			cmd_wait = 0;
+			return;
+		}
+		cmd_wait -= msec;
+		if ( cmd_wait > 0 ) {
+			return;
+		}
+		cmd_wait = 0;
+	}
+
+	Cbuf_ExecuteBuffered( msec );
 }
 
 

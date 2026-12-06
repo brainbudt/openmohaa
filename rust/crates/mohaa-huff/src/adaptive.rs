@@ -32,6 +32,13 @@ impl Tree {
         tree
     }
 
+    fn reset(&mut self) {
+        self.nodes.clear();
+        self.order.clear();
+        self.leaves.fill(NONE);
+        self.leaf(NYT, NONE, 0);
+    }
+
     fn leaf(&mut self, symbol: usize, parent: usize, weight: usize) -> usize {
         let id = self.nodes.len();
         self.leaves[symbol] = id;
@@ -121,24 +128,30 @@ fn get_bit(wire: &[u8], at: &mut usize) -> Result<usize, HuffError> {
     Ok(usize::from(value))
 }
 
+thread_local! {
+    static TREE: std::cell::RefCell<Tree> = std::cell::RefCell::new(Tree::new());
+}
+
 /// Encode one packet body including the legacy byte-aligned padding.
 pub fn encode(plain: &[u8]) -> Result<Vec<u8>, HuffError> {
     let count = u16::try_from(plain.len()).map_err(|_| HuffError::OutputTooSmall)?;
     let mut wire = count.to_be_bytes().to_vec();
     let mut bit = 16;
-    let mut tree = Tree::new();
-    for &byte in plain {
-        let leaf = tree.leaves[usize::from(byte)];
-        if leaf == NONE {
-            tree.write_path(tree.leaves[NYT], &mut wire, &mut bit);
-            for shift in (0..8).rev() {
-                put_bit(&mut wire, &mut bit, (byte >> shift) & 1);
+    TREE.with_borrow_mut(|tree| {
+        tree.reset();
+        for &byte in plain {
+            let leaf = tree.leaves[usize::from(byte)];
+            if leaf == NONE {
+                tree.write_path(tree.leaves[NYT], &mut wire, &mut bit);
+                for shift in (0..8).rev() {
+                    put_bit(&mut wire, &mut bit, (byte >> shift) & 1);
+                }
+            } else {
+                tree.write_path(leaf, &mut wire, &mut bit);
             }
-        } else {
-            tree.write_path(leaf, &mut wire, &mut bit);
+            tree.observe(byte);
         }
-        tree.observe(byte);
-    }
+    });
     if bit % 8 == 0 {
         wire.push(0);
     }
@@ -155,25 +168,28 @@ pub fn decode(wire: &[u8], capacity: usize) -> Result<Vec<u8>, HuffError> {
     }
     let mut plain = Vec::with_capacity(count);
     let mut bit = 16;
-    let mut tree = Tree::new();
-    for _ in 0..count {
-        let mut id = 0;
-        while tree.nodes[id].symbol == INTERNAL {
-            id = tree.nodes[id].children[get_bit(wire, &mut bit)?];
-        }
-        let mut symbol = tree.nodes[id].symbol;
-        if symbol == NYT {
-            symbol = 0;
-            for _ in 0..8 {
-                symbol = (symbol << 1) | get_bit(wire, &mut bit)?;
+    TREE.with_borrow_mut(|tree| -> Result<(), HuffError> {
+        tree.reset();
+        for _ in 0..count {
+            let mut id = 0;
+            while tree.nodes[id].symbol == INTERNAL {
+                id = tree.nodes[id].children[get_bit(wire, &mut bit)?];
             }
-            if tree.leaves[symbol] != NONE {
-                return Err(HuffError::InvalidCode);
+            let mut symbol = tree.nodes[id].symbol;
+            if symbol == NYT {
+                symbol = 0;
+                for _ in 0..8 {
+                    symbol = (symbol << 1) | get_bit(wire, &mut bit)?;
+                }
+                if tree.leaves[symbol] != NONE {
+                    return Err(HuffError::InvalidCode);
+                }
             }
+            plain.push(symbol as u8);
+            tree.observe(symbol as u8);
         }
-        plain.push(symbol as u8);
-        tree.observe(symbol as u8);
-    }
+        Ok(())
+    })?;
     Ok(plain)
 }
 

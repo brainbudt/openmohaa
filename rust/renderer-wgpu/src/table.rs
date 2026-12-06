@@ -78,7 +78,7 @@ pub static EXPORTS: RefExport = RefExport {
     ForceUpdatePose: Some(crate::scene::ForceUpdatePose),
     TIKI_Orientation: Some(crate::scene::TIKI_Orientation),
     TIKI_IsOnGround: Some(crate::scene::TIKI_IsOnGround),
-    SetFrameNumber: Some(stubs::SetFrameNumber),
+    SetFrameNumber: Some(crate::tiki::SetFrameNumber),
     ImageExists: Some(crate::ImageExists),
     CountTextureMemory: Some(crate::CountTextureMemory),
     LoadRawImage: Some(crate::LoadRawImage),

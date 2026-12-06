@@ -321,11 +321,10 @@ void View3D::PrintSound(int channel, const char *name, float vol, int rvol, floa
 
 void View3D::DrawSoundOverlay(void)
 {
-    setFont("verdana-14");
-    m_font->setColor(UWhite);
-
     // FIXME: Unimplemented
     if (sound_overlay->integer) {
+        setFont("verdana-14");
+        m_font->setColor(UWhite);
         Com_Printf("sound_overlay isn't supported with OpenAL/SDL right now.\n");
         Cvar_Set("sound_overlay", "0");
     }
@@ -812,15 +811,15 @@ void View3D::InitSubtitle(void)
 
 void View3D::DrawSubtitleOverlay(void)
 {
-    cvar_t *subAlpha;
-    int     i;
-    float   minX, maxX;
-    int     line;
+    static cvar_t *subAlpha = NULL;
+    int            i;
+    float          minX, maxX;
+    int            line;
+    bool           hasActiveSubtitle = false;
 
-    subAlpha = Cvar_Get("subAlpha", "0.5", 0);
-
-    setFont("facfont-20");
-    m_font->setColor(URed);
+    if (!subAlpha) {
+        subAlpha = Cvar_Get("subAlpha", "0.5", 0);
+    }
 
     for (i = 0; i < MAX_SUBTITLES; i++) {
         if (strcmp(oldStrings[i], subs[i]->string)) {
@@ -847,7 +846,18 @@ void View3D::DrawSubtitleOverlay(void)
                 Cvar_Set(va("subtitle%d", i), "");
             }
         }
+
+        if (fadeTime[i] > 0) {
+            hasActiveSubtitle = true;
+        }
     }
+
+    if (!hasActiveSubtitle) {
+        return;
+    }
+
+    setFont("facfont-20");
+    m_font->setColor(URed);
 
     minX = m_screenframe.size.height - m_font->getHeight(getHighResScale()) * 10;
     maxX = ((m_frame.pos.x + m_frame.size.width) - (m_frame.pos.x + m_frame.size.width) * 0.2f) / getHighResScale()[0];

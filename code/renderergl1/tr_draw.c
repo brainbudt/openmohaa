@@ -25,6 +25,149 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 vec4_t r_colorWhite = { 1.0, 1.0, 1.0, 1.0 };
 
+#define MAX_BATCH_2D_BOXES 256
+
+typedef struct {
+	float		x0, y0, x1, y1;
+	color4ub_t	rgba;
+} box2D_t;
+
+typedef struct {
+	box2D_t			boxes[MAX_BATCH_2D_BOXES];
+	int				numBoxes;
+	unsigned long	stateBits;
+} boxBatch2D_t;
+
+static boxBatch2D_t s_boxBatch2D;
+
+static void R_FlushPendingCommandsIfNeeded(void) {
+	if (tr.registered && backEndData && backEndData->commands.used > 0) {
+		R_IssuePendingRenderCommands();
+	}
+}
+
+/*
+================
+RB_Flush2DBoxes
+================
+*/
+void RB_Flush2DBoxes(void) {
+	int				i;
+	int				numBoxes;
+	unsigned long	stateBits;
+	byte			lastColor[4];
+
+	if (!s_boxBatch2D.numBoxes) {
+		return;
+	}
+
+	numBoxes = s_boxBatch2D.numBoxes;
+	stateBits = s_boxBatch2D.stateBits;
+	s_boxBatch2D.numBoxes = 0;
+
+	GL_DisableMultitexture();
+	GL_SetTexture2DEnabled(0, qfalse);
+	GL_State(stateBits);
+
+	// Use batched immediate-mode quads rather than switching glVertexPointer format
+	// to 2-float client arrays, which thrashes Metal-GL pipeline state when boxes
+	// are interleaved with 2D pics and text.
+	qglBegin(GL_QUADS);
+	for (i = 0; i < numBoxes; i++) {
+		const box2D_t *box = &s_boxBatch2D.boxes[i];
+		if (i == 0 ||
+			box->rgba[0] != lastColor[0] || box->rgba[1] != lastColor[1] ||
+			box->rgba[2] != lastColor[2] || box->rgba[3] != lastColor[3]) {
+			qglColor4ubv(box->rgba);
+			lastColor[0] = box->rgba[0];
+			lastColor[1] = box->rgba[1];
+			lastColor[2] = box->rgba[2];
+			lastColor[3] = box->rgba[3];
+		}
+		qglVertex2f(box->x0, box->y0);
+		qglVertex2f(box->x1, box->y0);
+		qglVertex2f(box->x1, box->y1);
+		qglVertex2f(box->x0, box->y1);
+	}
+	qglEnd();
+
+	glState.colorIsWhite = (lastColor[0] == 255 && lastColor[1] == 255 &&
+		lastColor[2] == 255 && lastColor[3] == 255);
+	GL_SetTexture2DEnabled(0, qtrue);
+}
+
+static void R_Queue2DBox(float x, float y, float w, float h, unsigned long stateBits) {
+	box2D_t *box;
+
+	R_FlushPendingCommandsIfNeeded();
+
+	if (s_boxBatch2D.numBoxes > 0 &&
+		(s_boxBatch2D.stateBits != stateBits || s_boxBatch2D.numBoxes >= MAX_BATCH_2D_BOXES)) {
+		RB_Flush2DBoxes();
+	}
+
+	if (!s_boxBatch2D.numBoxes) {
+		s_boxBatch2D.stateBits = stateBits;
+	}
+
+	box = &s_boxBatch2D.boxes[s_boxBatch2D.numBoxes++];
+	box->x0 = x;
+	box->y0 = y;
+	box->x1 = x + w;
+	box->y1 = y + h;
+	box->rgba[0] = backEnd.color2D[0];
+	box->rgba[1] = backEnd.color2D[1];
+	box->rgba[2] = backEnd.color2D[2];
+	box->rgba[3] = backEnd.color2D[3];
+
+	if (!tr.registered || (r_skipBackEnd && r_skipBackEnd->integer)) {
+		RB_Flush2DBoxes();
+	}
+}
+
+static ID_INLINE void R_Draw2DQuad(shader_t *shader, float x0, float y0, float x1, float y1,
+	float s1, float t1, float s2, float t2)
+{
+	color4ub_t vcol;
+	unsigned int packedCol;
+
+	vcol[0] = (byte)((float)backEnd.color2D[0] * tr.identityLightByte);
+	vcol[1] = (byte)((float)backEnd.color2D[1] * tr.identityLightByte);
+	vcol[2] = (byte)((float)backEnd.color2D[2] * tr.identityLightByte);
+	vcol[3] = (byte)((float)backEnd.color2D[3] * 255.0f);
+	Com_Memcpy(&packedCol, vcol, sizeof(packedCol));
+
+	RB_BeginSurface(shader);
+
+	tess.xyz[0][0] = x0; tess.xyz[0][1] = y0; tess.xyz[0][2] = 0.0f;
+	tess.xyz[1][0] = x1; tess.xyz[1][1] = y0; tess.xyz[1][2] = 0.0f;
+	tess.xyz[2][0] = x0; tess.xyz[2][1] = y1; tess.xyz[2][2] = 0.0f;
+	tess.xyz[3][0] = x1; tess.xyz[3][1] = y1; tess.xyz[3][2] = 0.0f;
+
+	tess.texCoords[0][0][0] = s1; tess.texCoords[0][0][1] = t1;
+	tess.texCoords[1][0][0] = s2; tess.texCoords[1][0][1] = t1;
+	tess.texCoords[2][0][0] = s1; tess.texCoords[2][0][1] = t2;
+	tess.texCoords[3][0][0] = s2; tess.texCoords[3][0][1] = t2;
+
+	Com_Memcpy(tess.vertexColors[0], &packedCol, sizeof(packedCol));
+	Com_Memcpy(tess.vertexColors[1], &packedCol, sizeof(packedCol));
+	Com_Memcpy(tess.vertexColors[2], &packedCol, sizeof(packedCol));
+	Com_Memcpy(tess.vertexColors[3], &packedCol, sizeof(packedCol));
+
+	tess.indexes[0] = 0;
+	tess.indexes[1] = 1;
+	tess.indexes[2] = 2;
+	tess.indexes[3] = 2;
+	tess.indexes[4] = 1;
+	tess.indexes[5] = 3;
+
+	tess.vertexColorValid = qtrue;
+	tess.numVertexes = 4;
+	tess.numIndexes = 6;
+
+	RB_EndSurface();
+}
+
 /*
 ================
 Draw_SetColor
@@ -40,7 +183,6 @@ void Draw_SetColor(const vec4_t rgba) {
 	backEnd.color2D[1] = (byte)(rgba[1] * tr.identityLightByte);
 	backEnd.color2D[2] = (byte)(rgba[2] * tr.identityLightByte);
 	backEnd.color2D[3] = (byte)(rgba[3] * 255.0);
-	qglColor4ubv(backEnd.color2D);
 #else
 	RE_SetColor(rgba);
 #endif
@@ -55,7 +197,8 @@ void Draw_StretchPic(float x, float y, float w, float h, float s1, float t1, flo
 #if 1
 	shader_t* shader;
 
-	R_IssuePendingRenderCommands();
+	RB_Flush2DBoxes();
+	R_FlushPendingCommandsIfNeeded();
 
 	if (hShader) {
 		shader = R_GetShaderByHandle(hShader);
@@ -69,23 +212,7 @@ void Draw_StretchPic(float x, float y, float w, float h, float s1, float t1, flo
 		h = shader->unfoggedStages[0]->bundle[0].image[0]->height;
 	}
 
-	// draw the pic
-	RB_Color4f(backEnd.color2D[0], backEnd.color2D[1], backEnd.color2D[2], backEnd.color2D[3]);
-	RB_BeginSurface(shader);
-
-	RB_Texcoord2f(s1, t1);
-	RB_Vertex2f(x, y);
-
-	RB_Texcoord2f(s2, t1);
-	RB_Vertex2f(x + w, y);
-
-	RB_Texcoord2f(s1, t2);
-	RB_Vertex2f(x, y + h);
-
-	RB_Texcoord2f(s2, t2);
-	RB_Vertex2f(x + w, y + h);
-
-	RB_StreamEnd();
+	R_Draw2DQuad(shader, x, y, x + w, y + h, s1, t1, s2, t2);
 #else
 	RE_StretchPic(x, y, w, h, s1, t1, s2, t2, hShader);
 #endif
@@ -102,7 +229,8 @@ void Draw_StretchPic2(float x, float y, float w, float h, float s1, float t1, fl
 	float scaledWidth1, scaledHeight1;
 	float scaledWidth2, scaledHeight2;
 
-	R_IssuePendingRenderCommands();
+	RB_Flush2DBoxes();
+	R_FlushPendingCommandsIfNeeded();
 
 	if (hShader) {
 		shader = R_GetShaderByHandle(hShader);
@@ -152,7 +280,8 @@ void Draw_TilePic(float x, float y, float w, float h, qhandle_t hShader) {
 	shader_t* shader;
 	float		picw, pich;
 
-	R_IssuePendingRenderCommands();
+	RB_Flush2DBoxes();
+	R_FlushPendingCommandsIfNeeded();
 
 	if (hShader) {
 		shader = R_GetShaderByHandle(hShader);
@@ -169,24 +298,7 @@ void Draw_TilePic(float x, float y, float w, float h, qhandle_t hShader) {
 	picw = shader->unfoggedStages[0]->bundle[0].image[0]->uploadWidth;
 	pich = shader->unfoggedStages[0]->bundle[0].image[0]->uploadHeight;
 
-	// draw the pic
-	RB_Color4f(backEnd.color2D[0], backEnd.color2D[1], backEnd.color2D[2], backEnd.color2D[3]);
-
-	RB_StreamBegin(shader);
-
-	RB_Texcoord2f(x / picw, y / pich);
-	RB_Vertex2f(x, y);
-
-	RB_Texcoord2f((x + w) / picw, y / pich);
-	RB_Vertex2f(x + w, y);
-
-	RB_Texcoord2f(x / picw, (y + h) / pich);
-	RB_Vertex2f(x, y + h);
-
-	RB_Texcoord2f((x + w) / picw, (y + h) / pich);
-	RB_Vertex2f(x + w, y + h);
-
-	RB_StreamEnd();
+	R_Draw2DQuad(shader, x, y, x + w, y + h, x / picw, y / pich, (x + w) / picw, (y + h) / pich);
 }
 
 /*
@@ -198,7 +310,8 @@ void Draw_TilePicOffset(float x, float y, float w, float h, qhandle_t hShader, i
 	shader_t* shader;
 	float		picw, pich;
 
-	R_IssuePendingRenderCommands();
+	RB_Flush2DBoxes();
+	R_FlushPendingCommandsIfNeeded();
 
 	if (hShader) {
 		shader = R_GetShaderByHandle(hShader);
@@ -215,24 +328,8 @@ void Draw_TilePicOffset(float x, float y, float w, float h, qhandle_t hShader, i
 	picw = shader->unfoggedStages[0]->bundle[0].image[0]->uploadWidth;
 	pich = shader->unfoggedStages[0]->bundle[0].image[0]->uploadHeight;
 
-	// draw the pic
-	RB_Color4f(backEnd.color2D[0], backEnd.color2D[1], backEnd.color2D[2], backEnd.color2D[3]);
-
-	RB_StreamBegin(shader);
-
-	RB_Texcoord2f(x / picw, y / pich);
-	RB_Vertex2f(x + offsetX, y + offsetY);
-
-	RB_Texcoord2f((x + w) / picw, y / pich);
-	RB_Vertex2f(x + offsetX + w, y + offsetY);
-
-	RB_Texcoord2f(x / picw, (y + h) / pich);
-	RB_Vertex2f(x + offsetX, y + offsetY + h);
-
-	RB_Texcoord2f((x + w) / picw, (y + h) / pich);
-	RB_Vertex2f(x + offsetX + w, y + offsetY + h);
-
-	RB_StreamEnd();
+	R_Draw2DQuad(shader, x + offsetX, y + offsetY, x + offsetX + w, y + offsetY + h,
+		x / picw, y / pich, (x + w) / picw, (y + h) / pich);
 }
 
 /*
@@ -244,7 +341,8 @@ void Draw_TrianglePic(const vec2_t vPoints[3], const vec2_t vTexCoords[3], qhand
 	int			i;
 	shader_t* shader;
 
-	R_IssuePendingRenderCommands();
+	RB_Flush2DBoxes();
+	R_FlushPendingCommandsIfNeeded();
 
 	if (hShader) {
 		shader = R_GetShaderByHandle(hShader);
@@ -278,7 +376,8 @@ void RE_DrawBackground_TexSubImage(int cols, int rows, int bgr, byte* data) {
 	w = glConfig.vidWidth;
 	h = glConfig.vidHeight;
 
-	R_IssuePendingRenderCommands();
+	RB_Flush2DBoxes();
+	R_FlushPendingCommandsIfNeeded();
 	qglFinish();
 
 	if (bgr) {
@@ -288,7 +387,8 @@ void RE_DrawBackground_TexSubImage(int cols, int rows, int bgr, byte* data) {
 		format = GL_RGB;
 	}
 
-	GL_Bind(tr.scratchImage);
+	GL_DisableMultitexture();
+	GL_BindUnit(0, tr.scratchImage);
 
 	if (cols == tr.scratchImage->width && rows == tr.scratchImage->height && format == tr.scratchImage->internalFormat)
 	{
@@ -304,9 +404,11 @@ void RE_DrawBackground_TexSubImage(int cols, int rows, int bgr, byte* data) {
 		qglTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, 9729.0);
 	}
 
-	qglDisable(GL_CULL_FACE);
-	qglDisable(GL_DEPTH_TEST);
-	qglEnable(GL_TEXTURE_2D);
+	GL_Cull(CT_TWO_SIDED);
+	GL_State(GLS_DEPTHTEST_DISABLE);
+	GL_SetTexture2DEnabled(0, qtrue);
+	qglColor4ubv(backEnd.color2D);
+	glState.colorIsWhite = qfalse;
 
 	qglBegin(GL_QUADS);
 
@@ -331,10 +433,12 @@ RE_DrawBackground_DrawPixels
 ================
 */
 void RE_DrawBackground_DrawPixels(int cols, int rows, int bgr, byte* data) {
-	R_IssuePendingRenderCommands();
+	RB_Flush2DBoxes();
+	R_FlushPendingCommandsIfNeeded();
 
+	GL_DisableMultitexture();
 	GL_State(0);
-	qglDisable(GL_TEXTURE_2D);
+	GL_SetTexture2DEnabled(0, qfalse);
 
 	qglPixelZoom(glConfig.vidWidth / rows, glConfig.vidHeight / cols);
 
@@ -346,7 +450,7 @@ void RE_DrawBackground_DrawPixels(int cols, int rows, int bgr, byte* data) {
 
 	qglPixelZoom(1.0, 1.0);
 
-	qglEnable(GL_TEXTURE_2D);
+	GL_SetTexture2DEnabled(0, qtrue);
 }
 
 /*
@@ -355,22 +459,7 @@ AddBox
 ================
 */
 void AddBox(float x, float y, float w, float h) {
-	R_IssuePendingRenderCommands();
-
-	qglColor4ubv(backEnd.color2D);
-	qglDisable(GL_TEXTURE_2D);
-	GL_State(GLS_DEPTHTEST_DISABLE | GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE);
-
-	qglBegin(GL_QUADS);
-
-	qglVertex2f(x, y);
-	qglVertex2f(x + w, y);
-	qglVertex2f(x + w, y + h);
-	qglVertex2f(x, y + h);
-
-	qglEnd();
-
-	qglEnable(GL_TEXTURE_2D);
+	R_Queue2DBox(x, y, w, h, GLS_DEPTHTEST_DISABLE | GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE);
 }
 
 /*
@@ -379,22 +468,7 @@ DrawBox
 ================
 */
 void DrawBox(float x, float y, float w, float h) {
-	R_IssuePendingRenderCommands();
-
-	qglColor4ubv(backEnd.color2D);
-	qglDisable(GL_TEXTURE_2D);
-	GL_State(GLS_DEPTHTEST_DISABLE | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA | GLS_SRCBLEND_SRC_ALPHA);
-
-	qglBegin(GL_QUADS);
-
-	qglVertex2f(x, y);
-	qglVertex2f(x + w, y);
-	qglVertex2f(x + w, y + h);
-	qglVertex2f(x, y + h);
-
-	qglEnd();
-
-	qglEnable(GL_TEXTURE_2D);
+	R_Queue2DBox(x, y, w, h, GLS_DEPTHTEST_DISABLE | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA | GLS_SRCBLEND_SRC_ALPHA);
 }
 
 /*
@@ -405,9 +479,13 @@ DrawLineLoop
 void DrawLineLoop(const vec2_t* points, int count, int stipple_factor, int stipple_mask) {
 	int		i;
 
-	R_IssuePendingRenderCommands();
+	RB_Flush2DBoxes();
+	R_FlushPendingCommandsIfNeeded();
 
-	qglDisable(GL_TEXTURE_2D);
+	GL_DisableMultitexture();
+	GL_SetTexture2DEnabled(0, qfalse);
+	qglColor4ubv(backEnd.color2D);
+	glState.colorIsWhite = qfalse;
 
 	if (stipple_factor) {
 		qglEnable(GL_LINE_STIPPLE);
@@ -422,7 +500,7 @@ void DrawLineLoop(const vec2_t* points, int count, int stipple_factor, int stipp
 
 	qglEnd();
 
-	qglEnable(GL_TEXTURE_2D);
+	GL_SetTexture2DEnabled(0, qtrue);
 
 	if (stipple_factor) {
 		qglDisable(GL_LINE_STIPPLE);
@@ -435,7 +513,9 @@ Set2DWindow
 ================
 */
 void Set2DWindow(int x, int y, int w, int h, float left, float right, float bottom, float top, float n, float f) {
-	R_IssuePendingRenderCommands();
+	RB_Flush2DBoxes();
+	R_FlushPendingCommandsIfNeeded();
+	GL_DisableMultitexture();
 	qglViewport(x, y, w, h);
 	qglScissor(x, y, w, h);
 	qglMatrixMode(GL_PROJECTION);
@@ -445,15 +525,14 @@ void Set2DWindow(int x, int y, int w, int h, float left, float right, float bott
 
 	qglLoadIdentity();
 	GL_State(GLS_DEPTHTEST_DISABLE | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA | GLS_SRCBLEND_SRC_ALPHA);
-	qglEnable(GL_BLEND);
-	qglDisable(GL_CULL_FACE);
+	GL_Cull(CT_TWO_SIDED);
 	qglDisable(GL_CLIP_PLANE0);
 	// Make sure to disable the fog to avoid messing up with the UI
 	qglDisable(GL_FOG);
 	qglFogf(GL_FOG_START, 0);
 
 	if (r_reset_tc_array->integer) {
-		qglDisableClientState(GL_TEXTURE_COORD_ARRAY);
+		GL_SetTexCoordArrayEnabled(0, qfalse);
 	}
 
 	if (!backEnd.in2D)
@@ -471,6 +550,7 @@ RE_Scissor
 ================
 */
 void RE_Scissor(int x, int y, int width, int height) {
+	RB_Flush2DBoxes();
 	qglEnable(GL_SCISSOR_TEST);
 	qglScissor(x, y, width, height);
 }

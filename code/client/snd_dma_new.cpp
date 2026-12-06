@@ -160,6 +160,7 @@ void S_Init(qboolean full_startup)
     s_show           = Cvar_Get("s_show", "0", CVAR_CHEAT);
     s_testsound      = Cvar_Get("s_testsound", "0", CVAR_CHEAT);
     s_dialogscale    = Cvar_Get("s_dialogscale", "1", CVAR_ARCHIVE);
+    s_show_sounds    = Cvar_Get("s_show_sounds", "0", 0);
     s_bLastInitSound = false;
 
     cv = Cvar_Get("s_initsound", "1", 0);
@@ -582,7 +583,7 @@ S_GetSoundTime
 */
 float S_GetSoundTime(sfxHandle_t handle)
 {
-    if (handle <= 0 || handle >= s_numSfx) {
+    if (!s_bSoundStarted || handle <= 0 || handle >= s_numSfx) {
         return 0.0f;
     }
 
@@ -634,6 +635,10 @@ S_UpdateEntity
 */
 void S_UpdateEntity(int entityNum, const vec3_t origin, const vec3_t vel, qboolean use_listener)
 {
+    if (!s_bSoundStarted) {
+        return;
+    }
+
     if (entityNum < 0 || entityNum >= MAX_GENTITIES) {
         Com_Error(ERR_DROP, "S_UpdateEntityPosition: bad entitynum %i", entityNum);
     }
@@ -671,19 +676,21 @@ void S_StartSound(
     int          streamed
 )
 {
-    if (s_show_sounds->integer > 0 && sfxHandle > 0 && sfxHandle < s_numSfx) {
+    const bool showSounds = (s_show_sounds && s_show_sounds->integer > 0);
+
+    if (showSounds && sfxHandle > 0 && sfxHandle < s_numSfx) {
         Com_DPrintf("S_StartSound: %s\n", s_knownSfx[sfxHandle].name);
     }
 
     if (!s_bSoundStarted) {
-        if (s_show_sounds->integer > 0) {
+        if (showSounds) {
             Com_DPrintf("^~^~^ sound system not yet started\n");
         }
         return;
     }
 
     if (server_loading) {
-        if (s_show_sounds->integer > 0) {
+        if (showSounds) {
             Com_DPrintf("^~^~^ cannot start sounds while loading a server\n");
         }
         return;
@@ -694,7 +701,7 @@ void S_StartSound(
     }
 
     if (!sfxHandle) {
-        if (s_show_sounds->integer > 0) {
+        if (showSounds) {
             Com_DPrintf("^~^~^ null handle\n");
         }
         return;
@@ -996,6 +1003,10 @@ S_GetMusicFilename
 */
 const char* S_GetMusicFilename()
 {
+    if (!s_bSoundStarted) {
+        return "";
+    }
+
     return S_Driver_GetMusicFilename();
 }
 
@@ -1006,6 +1017,10 @@ S_GetMusicLoopCount
 */
 int S_GetMusicLoopCount()
 {
+    if (!s_bSoundStarted) {
+        return 0;
+    }
+
     return S_Driver_GetMusicLoopCount();
 }
 
@@ -1016,5 +1031,9 @@ S_GetMusicOffset
 */
 unsigned int S_GetMusicOffset()
 {
+    if (!s_bSoundStarted) {
+        return 0;
+    }
+
     return S_Driver_GetMusicOffset();
 }

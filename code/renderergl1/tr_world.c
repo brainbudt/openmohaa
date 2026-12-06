@@ -24,6 +24,56 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "mohaa_rust_render.h"
 #endif
 
+typedef struct {
+	int visCount;
+	int viewCount;
+	int nocull;
+	int drawbrushes;
+	int drawterrain;
+	int drawstaticdecals;
+	int drawstaticmodels;
+	int checkFarplane;
+	int numDlights;
+} worldWalk_t;
+
+static worldWalk_t s_worldWalk;
+
+static ID_INLINE int R_BoxOnPlaneSide( const vec3_t emins, const vec3_t emaxs, const cplane_t *p ) {
+	float dist1, dist2;
+	int sides;
+
+	if ( p->type < 3 ) {
+		if ( p->dist <= emins[p->type] ) {
+			return 1;
+		}
+		if ( p->dist >= emaxs[p->type] ) {
+			return 2;
+		}
+		return 3;
+	}
+
+	{
+		const int sb = p->signbits;
+		const float x1 = (sb & 1) ? emins[0] : emaxs[0];
+		const float x2 = (sb & 1) ? emaxs[0] : emins[0];
+		const float y1 = (sb & 2) ? emins[1] : emaxs[1];
+		const float y2 = (sb & 2) ? emaxs[1] : emins[1];
+		const float z1 = (sb & 4) ? emins[2] : emaxs[2];
+		const float z2 = (sb & 4) ? emaxs[2] : emins[2];
+		dist1 = p->normal[0] * x1 + p->normal[1] * y1 + p->normal[2] * z1;
+		dist2 = p->normal[0] * x2 + p->normal[1] * y2 + p->normal[2] * z2;
+	}
+
+	sides = 0;
+	if ( dist1 >= p->dist ) {
+		sides = 1;
+	}
+	if ( dist2 < p->dist ) {
+		sides |= 2;
+	}
+	return sides;
+}
+
 
 
 /*
@@ -119,48 +169,55 @@ This will also allow mirrors on both sides of a model without recursion.
 ================
 */
 static qboolean	R_CullSurface( surfaceType_t *surface, shader_t *shader ) {
-	srfSurfaceFace_t *sface;
-	float			d;
+	surfaceType_t	surfType;
 
 	if ( r_nocull->integer ) {
 		return qfalse;
 	}
 
-	if ( *surface == SF_GRID ) {
+	surfType = *surface;
+	if ( surfType == SF_FACE ) {
+		srfSurfaceFace_t *sface;
+		float d;
+
+		if ( shader->cullType == CT_TWO_SIDED ) {
+			return qfalse;
+		}
+
+		// face culling
+		if ( !r_facePlaneCull->integer ) {
+			return qfalse;
+		}
+
+		sface = ( srfSurfaceFace_t * ) surface;
+		if ( sface->plane.type < 3 ) {
+			d = tr.ori.viewOrigin[sface->plane.type];
+		} else {
+			d = DotProduct (tr.ori.viewOrigin, sface->plane.normal);
+		}
+
+		// don't cull exactly on the plane, because there are levels of rounding
+		// through the BSP, ICD, and hardware that may cause pixel gaps if an
+		// epsilon isn't allowed here 
+		if ( shader->cullType == CT_FRONT_SIDED ) {
+			if ( d < sface->plane.dist - 8 ) {
+				return qtrue;
+			}
+		} else {
+			if ( d > sface->plane.dist + 8 ) {
+				return qtrue;
+			}
+		}
+
+		return qfalse;
+	}
+
+	if ( surfType == SF_GRID ) {
 		return R_CullGrid( (srfGridMesh_t *)surface );
 	}
 
-	if ( *surface == SF_TRIANGLES ) {
+	if ( surfType == SF_TRIANGLES ) {
 		return R_CullTriSurf( (srfTriangles_t *)surface );
-	}
-
-	if ( *surface != SF_FACE ) {
-		return qfalse;
-	}
-
-	if ( shader->cullType == CT_TWO_SIDED ) {
-		return qfalse;
-	}
-
-	// face culling
-	if ( !r_facePlaneCull->integer ) {
-		return qfalse;
-	}
-
-	sface = ( srfSurfaceFace_t * ) surface;
-	d = DotProduct (tr.ori.viewOrigin, sface->plane.normal);
-
-	// don't cull exactly on the plane, because there are levels of rounding
-	// through the BSP, ICD, and hardware that may cause pixel gaps if an
-	// epsilon isn't allowed here 
-	if ( shader->cullType == CT_FRONT_SIDED ) {
-		if ( d < sface->plane.dist - 8 ) {
-			return qtrue;
-		}
-	} else {
-		if ( d > sface->plane.dist + 8 ) {
-			return qtrue;
-		}
 	}
 
 	return qfalse;
@@ -408,13 +465,19 @@ static int R_CheckDlightSurface(msurface_t* surf, int dlightBits)
 	{
 		if (*surf->data == SF_FACE)
 		{
-			((srfSurfaceFace_t*)surf->data)->dlightMap[tr.smpFrame] = 0;
-			((srfSurfaceFace_t*)surf->data)->dlightBits[tr.smpFrame] = 0;
+			srfSurfaceFace_t *face = (srfSurfaceFace_t*)surf->data;
+			if (face->dlightMap[tr.smpFrame] || face->dlightBits[tr.smpFrame]) {
+				face->dlightMap[tr.smpFrame] = 0;
+				face->dlightBits[tr.smpFrame] = 0;
+			}
 		}
 		else if (*surf->data == SF_GRID)
 		{
-			((srfGridMesh_t*)surf->data)->dlightMap[tr.smpFrame] = 0;
-			((srfGridMesh_t*)surf->data)->dlightBits[tr.smpFrame] = 0;
+			srfGridMesh_t *grid = (srfGridMesh_t*)surf->data;
+			if (grid->dlightMap[tr.smpFrame] || grid->dlightBits[tr.smpFrame]) {
+				grid->dlightMap[tr.smpFrame] = 0;
+				grid->dlightBits[tr.smpFrame] = 0;
+			}
 		}
 	}
 
@@ -559,18 +622,17 @@ static void R_RecursiveWorldNode( mnode_t *node, int planeBits, int dlightBits )
 
 	do {
 		// if the node wasn't marked as potentially visible, exit
-		if (node->visframe != tr.visCount) {
+		if (node->visframe != s_worldWalk.visCount) {
 			return;
 		}
 
 		// if the bounding volume is outside the frustum, nothing
-		// inside can be visible OPTIMIZE: don't do this all the way to leafs?
-
-		if ( !r_nocull->integer ) {
+		// inside can be visible
+		if ( planeBits && !s_worldWalk.nocull ) {
 			int		r;
 
 			if (planeBits & 1) {
-				r = BoxOnPlaneSide(node->mins, node->maxs, &tr.viewParms.frustum[0]);
+				r = R_BoxOnPlaneSide(node->mins, node->maxs, &tr.viewParms.frustum[0]);
 				if (r == 2) {
 					return;						// culled
 				}
@@ -580,7 +642,7 @@ static void R_RecursiveWorldNode( mnode_t *node, int planeBits, int dlightBits )
 			}
 
 			if (planeBits & 2) {
-				r = BoxOnPlaneSide(node->mins, node->maxs, &tr.viewParms.frustum[1]);
+				r = R_BoxOnPlaneSide(node->mins, node->maxs, &tr.viewParms.frustum[1]);
 				if (r == 2) {
 					return;						// culled
 				}
@@ -590,7 +652,7 @@ static void R_RecursiveWorldNode( mnode_t *node, int planeBits, int dlightBits )
 			}
 
 			if (planeBits & 4) {
-				r = BoxOnPlaneSide(node->mins, node->maxs, &tr.viewParms.frustum[2]);
+				r = R_BoxOnPlaneSide(node->mins, node->maxs, &tr.viewParms.frustum[2]);
 				if (r == 2) {
 					return;						// culled
 				}
@@ -600,7 +662,7 @@ static void R_RecursiveWorldNode( mnode_t *node, int planeBits, int dlightBits )
 			}
 
 			if (planeBits & 8) {
-				r = BoxOnPlaneSide(node->mins, node->maxs, &tr.viewParms.frustum[3]);
+				r = R_BoxOnPlaneSide(node->mins, node->maxs, &tr.viewParms.frustum[3]);
 				if (r == 2) {
 					return;						// culled
 				}
@@ -611,8 +673,8 @@ static void R_RecursiveWorldNode( mnode_t *node, int planeBits, int dlightBits )
 
 			// Changed in 2.0
 			//  Allow culling only if the view is a portal sky
-			if ((planeBits & 16) && (tr.viewParms.farplane_cull < FARPLANE_CULL_PORTALSKY || tr.viewParms.isPortalSky)) {
-				r = BoxOnPlaneSide(node->mins, node->maxs, &tr.viewParms.frustum[4]);
+			if ((planeBits & 16) && s_worldWalk.checkFarplane) {
+				r = R_BoxOnPlaneSide(node->mins, node->maxs, &tr.viewParms.frustum[4]);
 				if (r == 2) {
 					return;						// culled
 				}
@@ -631,7 +693,7 @@ static void R_RecursiveWorldNode( mnode_t *node, int planeBits, int dlightBits )
 #ifdef USE_RUST_CORE
         uint32_t children[2] = {0, 0};
         if (dlightBits) {
-            mohaa_render_light_split(worldLights, tr.refdef.num_dlights, (uint32_t)dlightBits,
+            mohaa_render_light_split(worldLights, s_worldWalk.numDlights, (uint32_t)dlightBits,
                                      node->plane->normal, node->plane->dist, children);
         }
         R_RecursiveWorldNode(node->children[0], planeBits, children[0]);
@@ -674,7 +736,7 @@ static void R_RecursiveWorldNode( mnode_t *node, int planeBits, int dlightBits )
 
 		tr.portalsky.cntNode = node;
 
-		if (r_drawbrushes->integer) {
+		if (s_worldWalk.drawbrushes) {
 			// add the individual surfaces
 			mark = node->firstmarksurface;
 			c = node->nummarksurfaces;
@@ -683,18 +745,18 @@ static void R_RecursiveWorldNode( mnode_t *node, int planeBits, int dlightBits )
 				// spans multiple leafs
 				surf = *mark;
 #ifdef USE_RUST_CORE
-                if (tr.refdef.num_dlights) {
+                if (s_worldWalk.numDlights) {
                     mohaa_render_face_mark(surf - tr.world->surfaces, (uintptr_t)node, (uint32_t)dlightBits);
                 } else
 #endif
-                if (surf->viewCount != tr.viewCount) {
+                if (surf->viewCount != s_worldWalk.viewCount) {
 					R_AddWorldSurface(surf, dlightBits);
 				}
 				mark++;
 			}
 		}
 
-		if (r_drawterrain->integer && tr.refdef.render_terrain && !tr.viewParms.isPortalSky)
+		if (s_worldWalk.drawterrain)
 		{
 			int i;
 
@@ -703,24 +765,24 @@ static void R_RecursiveWorldNode( mnode_t *node, int planeBits, int dlightBits )
 			}
 		}
 
-		if (r_drawstaticdecals->integer) {
+		if (s_worldWalk.drawstaticdecals) {
 			if (node->pFirstMarkFragment) {
 				R_AddPermanentMarkFragmentSurfaces(node->pFirstMarkFragment, node->iNumMarkFragment);
 			}
 		}
 
-		if (r_drawstaticmodels->integer) {
+		if (s_worldWalk.drawstaticmodels && node->numStaticModels > 0) {
 			int i;
 
 #ifdef USE_RUST_CORE
-			if (node->firstStaticModel >= 0 && node->numStaticModels >= 0 &&
+			if (node->firstStaticModel >= 0 &&
 			    node->firstStaticModel <= tr.world->numVisStaticModels - node->numStaticModels)
 #endif
 			for (i = 0; i < node->numStaticModels; i++) {
 #ifdef USE_RUST_CORE
 				mohaa_render_prop_mark(tr.world->visStaticModels[node->firstStaticModel + i] - tr.world->staticModels);
 #else
-				tr.world->visStaticModels[node->firstStaticModel + i]->visCount = tr.visCount;
+				tr.world->visStaticModels[node->firstStaticModel + i]->visCount = s_worldWalk.visCount;
 #endif
 			}
 		}
@@ -793,7 +855,11 @@ mnode_t *R_PointInLeaf( const vec3_t p ) {
 			break;
 		}
 		plane = node->plane;
-		d = DotProduct (p,plane->normal) - plane->dist;
+		if (plane->type < 3) {
+			d = p[plane->type] - plane->dist;
+		} else {
+			d = DotProduct (p,plane->normal) - plane->dist;
+		}
 		if (d > 0) {
 			node = node->children[0];
 		} else {
@@ -890,7 +956,9 @@ static void R_MarkLeaves (void) {
 
 	vis = R_ClusterPVS (tr.viewCluster);
 	
-	for (i=0,leaf=tr.world->nodes ; i<tr.world->numnodes ; i++, leaf++) {
+	// Only iterate leaves (decision nodes precede numDecisionNodes and have no cluster)
+	for (i = tr.world->numDecisionNodes, leaf = tr.world->nodes + tr.world->numDecisionNodes;
+		 i < tr.world->numnodes; i++, leaf++) {
 		cluster = leaf->cluster;
 		if ( cluster < 0 || cluster >= tr.world->numClusters ) {
 			continue;
@@ -948,7 +1016,20 @@ void R_AddWorldSurfaces (void) {
 	if (tr.refdef.num_dlights > 32) {
 		tr.refdef.num_dlights = 32;
 	}
-	R_TransformDlights(tr.refdef.num_dlights, tr.refdef.dlights, &tr.viewParms.world);
+	if (tr.refdef.num_dlights > 0) {
+		R_TransformDlights(tr.refdef.num_dlights, tr.refdef.dlights, &tr.viewParms.world);
+	}
+
+	s_worldWalk.visCount = tr.visCount;
+	s_worldWalk.viewCount = tr.viewCount;
+	s_worldWalk.nocull = r_nocull->integer;
+	s_worldWalk.drawbrushes = r_drawbrushes->integer;
+	s_worldWalk.drawterrain = (r_drawterrain->integer && tr.refdef.render_terrain && !tr.viewParms.isPortalSky) ? 1 : 0;
+	s_worldWalk.drawstaticdecals = r_drawstaticdecals->integer;
+	s_worldWalk.drawstaticmodels = r_drawstaticmodels->integer;
+	s_worldWalk.checkFarplane = (tr.viewParms.farplane_cull < FARPLANE_CULL_PORTALSKY || tr.viewParms.isPortalSky) ? 1 : 0;
+	s_worldWalk.numDlights = tr.refdef.num_dlights;
+
 #ifdef USE_RUST_CORE
     if (tr.refdef.num_dlights) {
         mohaa_render_faces_prepare((uintptr_t)tr.world->surfaces, sizeof(msurface_t), tr.world->numsurfaces);

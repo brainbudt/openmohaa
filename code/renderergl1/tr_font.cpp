@@ -571,7 +571,7 @@ void R_DrawString_sgl(fontheader_sgl_t* font, const char* text, float x, float y
         }
     }
 
-    if (!font) {
+    if (!font || !text || !text[0] || maxlen == 0) {
         return;
     }
 
@@ -586,6 +586,9 @@ void R_DrawString_sgl(fontheader_sgl_t* font, const char* text, float x, float y
     }
 
     charHeight = s_fontHeightScale * font->height * s_fontGeneralScale;
+    const float scaleX256 = s_fontGeneralScale * 256.0f;
+    float vy0 = pvVirtualScreen ? (y * fHeightScale) : y;
+    float vy1 = pvVirtualScreen ? ((y + charHeight) * fHeightScale) : (y + charHeight);
     RB_BeginSurface((shader_t*)font->shader);
 
     for (i = 0; text[i]; i++) {
@@ -606,14 +609,16 @@ void R_DrawString_sgl(fontheader_sgl_t* font, const char* text, float x, float y
             if (indirected == -1) {
                 ri.Printf(PRINT_DEVELOPER, "R_DrawString: no space-character in font!\n");
             } else {
-                x = s_fontGeneralScale * font->locations[indirected].size[0] * 256.0 * 3.0 + x;
+                x += font->locations[indirected].size[0] * (scaleX256 * 3.0f);
             }
             break;
 
         case '\n':
-            starty = charHeight + starty;
+            starty += charHeight;
             x = startx;
             y = starty;
+            vy0 = pvVirtualScreen ? (y * fHeightScale) : y;
+            vy1 = pvVirtualScreen ? ((y + charHeight) * fHeightScale) : (y + charHeight);
             break;
 
         case '\r':
@@ -631,66 +636,67 @@ void R_DrawString_sgl(fontheader_sgl_t* font, const char* text, float x, float y
                     break;
 				}
                 // set the indirection for the next time
-				font->indirection[c] = indirected;
+                font->indirection[c] = indirected;
             }
 
             RB_CHECKOVERFLOW(4, 6);
 
             loc = &font->locations[indirected];
-
-            // texture coordinates
-            tess.texCoords[tess.numVertexes][0][0] = loc->pos[0];
-            tess.texCoords[tess.numVertexes][0][1] = loc->pos[1];
-            tess.texCoords[tess.numVertexes + 1][0][0] = loc->size[0] + loc->pos[0];
-            tess.texCoords[tess.numVertexes + 1][0][1] = loc->pos[1];
-            tess.texCoords[tess.numVertexes + 2][0][0] = loc->pos[0];
-            tess.texCoords[tess.numVertexes + 2][0][1] = loc->size[1] + loc->pos[1];
-            tess.texCoords[tess.numVertexes + 3][0][0] = loc->size[0] + loc->pos[0];
-            tess.texCoords[tess.numVertexes + 3][0][1] = loc->size[1] + loc->pos[1];
-
-            // vertices position
-            tess.xyz[tess.numVertexes][0] = x;
-            tess.xyz[tess.numVertexes][1] = y;
-            tess.xyz[tess.numVertexes][2] = s_fontZ;
-            tess.xyz[tess.numVertexes + 1][0] = x + s_fontGeneralScale * loc->size[0] * 256.0;
-            tess.xyz[tess.numVertexes + 1][1] = y;
-            tess.xyz[tess.numVertexes + 1][2] = s_fontZ;
-            tess.xyz[tess.numVertexes + 2][0] = x;
-            tess.xyz[tess.numVertexes + 2][1] = y + charHeight;
-            tess.xyz[tess.numVertexes + 2][2] = s_fontZ;
-            tess.xyz[tess.numVertexes + 3][0] = x + s_fontGeneralScale * loc->size[0] * 256.0;
-            tess.xyz[tess.numVertexes + 3][1] = y + charHeight;
-            tess.xyz[tess.numVertexes + 3][2] = s_fontZ;
-
-            // indices
-            tess.indexes[tess.numIndexes] = tess.numVertexes;
-            tess.indexes[tess.numIndexes + 1] = tess.numVertexes + 1;
-            tess.indexes[tess.numIndexes + 2] = tess.numVertexes + 2;
-            tess.indexes[tess.numIndexes + 3] = tess.numVertexes + 1;
-            tess.indexes[tess.numIndexes + 4] = tess.numVertexes + 3;
-            tess.indexes[tess.numIndexes + 5] = tess.numVertexes + 2;
-
-            if (pvVirtualScreen)
             {
-                // scale the string properly if virtual screen
-                tess.xyz[tess.numVertexes][0] *= fWidthScale;
-                tess.xyz[tess.numVertexes][1] *= fHeightScale;
-                tess.xyz[tess.numVertexes + 1][0] *= fWidthScale;
-                tess.xyz[tess.numVertexes + 1][1] *= fHeightScale;
-                tess.xyz[tess.numVertexes + 2][0] *= fWidthScale;
-                tess.xyz[tess.numVertexes + 2][1] *= fHeightScale;
-                tess.xyz[tess.numVertexes + 3][0] *= fWidthScale;
-                tess.xyz[tess.numVertexes + 3][1] *= fHeightScale;
-            }
+                const int nv = tess.numVertexes;
+                const int ni = tess.numIndexes;
+                const float u0 = loc->pos[0];
+                const float v0 = loc->pos[1];
+                const float u1 = u0 + loc->size[0];
+                const float v1 = v0 + loc->size[1];
+                const float adv = loc->size[0] * scaleX256;
+                const float xNext = x + adv;
+                const float vx0 = pvVirtualScreen ? (x * fWidthScale) : x;
+                const float vx1 = pvVirtualScreen ? (xNext * fWidthScale) : xNext;
 
-            x += s_fontGeneralScale * loc->size[0] * 256.0;
-            tess.numVertexes += 4;
-            tess.numIndexes += 6;
+                // texture coordinates
+                tess.texCoords[nv][0][0] = u0;
+                tess.texCoords[nv][0][1] = v0;
+                tess.texCoords[nv + 1][0][0] = u1;
+                tess.texCoords[nv + 1][0][1] = v0;
+                tess.texCoords[nv + 2][0][0] = u0;
+                tess.texCoords[nv + 2][0][1] = v1;
+                tess.texCoords[nv + 3][0][0] = u1;
+                tess.texCoords[nv + 3][0][1] = v1;
+
+                // vertices position
+                tess.xyz[nv][0] = vx0;
+                tess.xyz[nv][1] = vy0;
+                tess.xyz[nv][2] = s_fontZ;
+                tess.xyz[nv + 1][0] = vx1;
+                tess.xyz[nv + 1][1] = vy0;
+                tess.xyz[nv + 1][2] = s_fontZ;
+                tess.xyz[nv + 2][0] = vx0;
+                tess.xyz[nv + 2][1] = vy1;
+                tess.xyz[nv + 2][2] = s_fontZ;
+                tess.xyz[nv + 3][0] = vx1;
+                tess.xyz[nv + 3][1] = vy1;
+                tess.xyz[nv + 3][2] = s_fontZ;
+
+                // indices
+                tess.indexes[ni] = nv;
+                tess.indexes[ni + 1] = nv + 1;
+                tess.indexes[ni + 2] = nv + 2;
+                tess.indexes[ni + 3] = nv + 1;
+                tess.indexes[ni + 4] = nv + 3;
+                tess.indexes[ni + 5] = nv + 2;
+
+                x = xNext;
+                tess.numVertexes = nv + 4;
+                tess.numIndexes = ni + 6;
+            }
             break;
         }
     }
 
-    RB_EndSurface();
+    if (tess.numIndexes) {
+        RB_EndSurface();
+    }
 }
 
 void R_DrawString(fontheader_t* font, const char* text, float x, float y, int maxlen, const float *pvVirtualScreen) {
@@ -803,16 +809,18 @@ void R_DrawFloatingString_sgl(fontheader_sgl_t* font, const char* text, const ve
         R_LoadFontShader(font);
     }
 
-    i = 0;
     fontshader = (shader_t*)font->shader;
-    fsh = 0;
-
-    for (i = 0; i < tr.numShaders; i++)
-    {
-        if (fontshader == tr.shaders[i])
+    if (fontshader && fontshader->index >= 0 && fontshader->index < tr.numShaders && tr.shaders[fontshader->index] == fontshader) {
+        fsh = fontshader->index;
+    } else {
+        fsh = 0;
+        for (i = 0; i < tr.numShaders; i++)
         {
-            fsh = i;
-            break;
+            if (fontshader == tr.shaders[i])
+            {
+                fsh = i;
+                break;
+            }
         }
     }
 

@@ -107,8 +107,20 @@ extern "C" {
         vec3_t beamEnd;
 
         // exact interpolated position of entity on this frame
-        vec3_t lerpOrigin;
-        vec3_t lerpAngles;
+        vec3_t   lerpOrigin;
+        vec3_t   lerpAngles;
+        vec3_t   lerpAxis[3];
+        vec3_t   lerpAxisAngles;
+        qboolean lerpAxisValid;
+
+        // per-frame cached parent attachment lookup
+        int           attachCacheFrame;
+        int           attachCacheParent;
+        int           attachCacheTagNum;
+        refEntity_t  *attachCacheParentEnt;
+        qboolean      attachCacheHasOrient;
+        orientation_t attachCacheOrient;
+        vec3_t        attachCacheOrigin;
 
         sfxHandle_t tikiLoopSound;
         float       tikiLoopSoundVolume;
@@ -128,10 +140,12 @@ extern "C" {
         float    animLastTimes[MAX_FRAMEINFOS];
         int      animLast[MAX_FRAMEINFOS];
         int      animLastWeight;
+        int      animFirstFiredMask;
         int      usageIndexLast;
         qboolean bFootOnGround_Right;
         qboolean bFootOnGround_Left;
         int      iNextLandTime;
+        float    rainSpawnAccum;
     } centity_t;
 
     //======================================================================
@@ -162,6 +176,9 @@ extern "C" {
         int alphaFade;
         int fadein;
         markPoly_t* markPolys;
+        qboolean cachedBModelPosValid;
+        vec3_t cachedBModelOrigin;
+        vec3_t cachedBModelAngles;
     } markObj_t;
 
 #define MAX_CUSTOM_SOUNDS 32
@@ -186,9 +203,10 @@ extern "C" {
         float length;
         float min_dist;
         float width;
-        char  shader[MAX_RAIN_SHADERS][MAX_STRING_CHARS];
-        char  currentShader[MAX_STRING_CHARS];
-        int   numshaders;
+        char      shader[MAX_RAIN_SHADERS][MAX_STRING_CHARS];
+        qhandle_t shaderHandles[MAX_RAIN_SHADERS];
+        char      currentShader[MAX_STRING_CHARS];
+        int       numshaders;
     } crain_t;
 
     //======================================================================
@@ -371,6 +389,14 @@ extern "C" {
         qhandle_t     objectivesBackShader;
         qhandle_t     checkedBoxShader;
         qhandle_t     uncheckedBoxShader;
+        qhandle_t     hudAlliesShader;
+        qhandle_t     hudAxisShader;
+        qhandle_t     talkingHeadIconModel;
+        qhandle_t     inMenuHeadIconModel;
+        qhandle_t     inMenuArtilleryIconModel;
+        qhandle_t     alliesHeadIconModel;
+        qhandle_t     axisHeadIconModel;
+        int           headIconLoadedMask;
     } media_t;
 
     // The client game static (cgs) structure hold everything
@@ -423,6 +449,9 @@ extern "C" {
         int         numInlineModels;
         qhandle_t   inlineDrawModel[MAX_MODELS];
         vec3_t      inlineModelMidpoints[MAX_MODELS];
+        vec3_t      inlineModelMins[MAX_MODELS];
+        vec3_t      inlineModelMaxs[MAX_MODELS];
+        float       inlineModelRadius[MAX_MODELS];
 
         media_t media;
     } cgs_t;
@@ -534,13 +563,20 @@ extern "C" {
     //
     // cg_modelanim.cpp
     //
-    void CG_ProcessPlayerModel();
+    void CG_ProcessPlayerModel(void);
     void CG_ServerModelLoaded(const char* name, qhandle_t handle);
     void CG_ServerModelUnloaded(qhandle_t handle);
+    void CG_ResetModelAnimCaches(void);
+    void CG_InvalidateTikiCache(dtiki_t *tiki);
+    int  CG_GetCachedEyesBoneTag(dtiki_t *tiki);
     void CG_ModelAnim(centity_t *cent, qboolean bDoShaderTime);
     void CG_AttachEntity(
         refEntity_t *entity, refEntity_t *parent, dtiki_t *tiki, int tagnum, qboolean use_angles, vec3_t attach_offset
     );
+
+#ifdef USE_RUST_CORE
+    qboolean CG_HasEntityEmitterWork(dtiki_t *model, int entnum);
+#endif
 
     //
     // cg_commands.cpp
@@ -629,10 +665,13 @@ extern "C" {
     void CG_DrawZoomOverlay();
     void CG_HudDrawShader(int iInfo);
     void CG_HudDrawFont(int iInfo);
-    void CG_RefreshHudDrawElements();
-    void CG_HudDrawElements();
-    void CG_InitializeObjectives();
-    void CG_DrawObjectives();
+    void CG_HudDrawUpdateSlot(int iInfo);
+    void CG_RefreshHudDrawElements(void);
+    void CG_HudDrawElements(void);
+    void CG_ResetDrawToolsState(void);
+    void CG_InvalidateZoomWeaponCache(void);
+    void CG_InitializeObjectives(void);
+    void CG_DrawObjectives(void);
     void CG_Draw2D(void);
 
     //
@@ -674,6 +713,7 @@ extern "C" {
         const char  *description
     );
     void CG_PredictPlayerState(void);
+    void CG_ResetPredictCache(void);
 
     //
     // cg_ents.c
@@ -689,6 +729,20 @@ extern "C" {
     CG_PositionRotatedEntityOnTag(refEntity_t *entity, const refEntity_t *parent, qhandle_t parentModel, char *tagName);
     void CG_GetOrigin(centity_t *cent, vec3_t origin);
     void CG_EntityEffects(centity_t *cent);
+    refEntity_t *CG_GetCachedParentEntity(centity_t *cent);
+    qboolean CG_GetCachedParentTagOrientation(
+        centity_t *cent, refEntity_t *parent, int tagNum, orientation_t *outOrient, vec3_t outOrigin
+    );
+
+    static ID_INLINE void CG_GetLerpAxis(centity_t *cent, vec3_t outAxis[3])
+    {
+        if (!cent->lerpAxisValid || !VectorCompare(cent->lerpAngles, cent->lerpAxisAngles)) {
+            AnglesToAxis(cent->lerpAngles, cent->lerpAxis);
+            VectorCopy(cent->lerpAngles, cent->lerpAxisAngles);
+            cent->lerpAxisValid = qtrue;
+        }
+        AxisCopy(cent->lerpAxis, outAxis);
+    }
 
     //
     // cg_marks.c
@@ -857,6 +911,32 @@ extern "C" {
         int           renderfx,
         const char    *name
     );
+    void CG_CreateBeamWithShader(
+        const vec3_t  start,
+        const vec3_t  dir,
+        int           owner,
+        qhandle_t     hModel,
+        float         alpha,
+        float         scale,
+        int           flags,
+        float         length,
+        int           life,
+        qboolean      create,
+        const vec3_t  endpointvec,
+        int           min_offset,
+        int           max_offset,
+        int           overlap,
+        int           subdivisions,
+        int           delay,
+        qhandle_t     beamshader,
+        float         modulate[4],
+        int           numspherebeams,
+        float         sphereradius,
+        int           toggledelay,
+        float         endalpha,
+        int           renderfx,
+        const char    *name
+    );
 
     void CG_KillBeams(int entity_number);
     void CG_Rope(centity_t *cent);
@@ -949,6 +1029,7 @@ qboolean CG_LightStyleColor(int style, int realtime, vec4_t color, qboolean clam
     //
     // cg_volumetricsmoke.cpp
     void CG_ResetVSSSources(void);
+    void CG_ResetVSSModels(void);
 #ifdef __cplusplus
     void CG_ArchiveVSSGlobals(MemArchiver& archiver);
 #endif

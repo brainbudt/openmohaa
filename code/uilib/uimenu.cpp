@@ -22,7 +22,30 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "ui_local.h"
 
-MenuManager menuManager;
+#include <cctype>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+
+MenuManager  menuManager;
+unsigned int ui_menuGeneration = 1;
+
+static std::unordered_map<std::string, Menu *> s_menuNameMap;
+static bool                                    s_menuMapDirty = true;
+static std::unordered_set<const Menu *>        s_loadedMenus;
+
+static std::string UI_MenuLowerKey(const char *name)
+{
+    std::string key;
+    if (!name) {
+        return key;
+    }
+    key.reserve(32);
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p) {
+        key.push_back((char)std::tolower(*p));
+    }
+    return key;
+}
 
 Event EV_PushMenu
 (
@@ -96,6 +119,8 @@ void Menu::AddMenuItem(UIWidget *item)
     for (int i = 1; i <= item->m_children.NumObjects(); i++) {
         m_itemlist.AddObject(item->m_children.ObjectAt(i));
     }
+
+    s_loadedMenus.erase(this);
 }
 
 void Menu::DeleteMenuItem(UIWidget *item)
@@ -106,25 +131,31 @@ void Menu::DeleteMenuItem(UIWidget *item)
     }
 
     m_itemlist.RemoveObject(item);
+    s_loadedMenus.erase(this);
 }
 
 void Menu::setName(str name)
 {
-    m_name = name;
+    m_name         = name;
+    s_menuMapDirty = true;
 }
 
 void Menu::EnsureLoaded(void)
 {
+    if (s_loadedMenus.find(this) != s_loadedMenus.end()) {
+        return;
+    }
+
     bool loadedAny = false;
     int  n         = m_itemlist.NumObjects();
 
     for (int i = 1; i <= n; i++) {
         UIWidget *wid = m_itemlist.ObjectAt(i);
-        if (wid->isSubclassOf(UIWidgetContainer)) {
+        if (wid->classinfo() == &UIWidgetContainer::ClassInfo || wid->isSubclassOf(UIWidgetContainer)) {
             UIWidgetContainer *widcon = (UIWidgetContainer *)wid;
             if (widcon->m_layout && widcon->m_layout->ForceLoad()) {
                 loadedAny       = true;
-                bool showParent = widcon->getShow();
+                bool showParent = widcon->m_visible;
                 for (int c = 1; c <= widcon->m_children.NumObjects(); c++) {
                     UIWidget *child = widcon->m_children.ObjectAt(c);
                     if (!showParent) {
@@ -141,6 +172,8 @@ void Menu::EnsureLoaded(void)
     if (loadedAny) {
         RealignWidgets();
     }
+
+    s_loadedMenus.insert(this);
 }
 
 void Menu::ShowMenu(Event *ev)
@@ -218,7 +251,7 @@ void Menu::ForceShow(void)
     for (i = 1; i <= n; i++) {
         UIWidget *wid = m_itemlist.ObjectAt(i);
 
-        if (wid->isEnabled()) {
+        if (!wid->m_visible && wid->isEnabled()) {
             wid->setShow(true);
         }
     }
@@ -233,8 +266,12 @@ void Menu::ForceHide(void)
     for (i = 1; i <= n; i++) {
         UIWidget *wid = m_itemlist.ObjectAt(i);
 
-        wid->ExecuteHideCommands();
-        wid->setShow(false);
+        if (wid->m_hidecommands.NumObjects()) {
+            wid->ExecuteHideCommands();
+        }
+        if (wid->m_visible) {
+            wid->setShow(false);
+        }
     }
 }
 
@@ -345,7 +382,7 @@ qboolean Menu::isVisible(void)
 {
     UIWidget *wid = GetContainerWidget();
     if (wid) {
-        return wid->IsVisible();
+        return wid->m_visible;
     }
 
     return false;
@@ -417,7 +454,7 @@ void Menu::PassEventToWidget(str name, Event *ev)
     n = m_itemlist.NumObjects();
     for (i = 1; i <= n; i++) {
         UIWidget *wid = m_itemlist.ObjectAt(i);
-        if (wid->getName() == name && wid->ValidEvent(ev->getName())) {
+        if (wid->m_name == name && wid->ValidEvent(ev->getName())) {
             wid->ProcessEvent(ev);
             return;
         }
@@ -510,11 +547,16 @@ void MenuManager::RealignMenus(void)
 void MenuManager::AddMenu(Menu *m)
 {
     m_menulist.AddObject(m);
+    s_menuMapDirty = true;
+    ui_menuGeneration++;
 }
 
 void MenuManager::DeleteMenu(Menu *m)
 {
     m_menulist.RemoveObject(m);
+    s_loadedMenus.erase(m);
+    s_menuMapDirty = true;
+    ui_menuGeneration++;
 }
 
 void MenuManager::DeleteAllMenus(void)
@@ -531,10 +573,30 @@ void MenuManager::DeleteAllMenus(void)
 
     m_menustack.Clear();
     m_showmenustack.Clear();
+    s_menuNameMap.clear();
+    s_loadedMenus.clear();
+    s_menuMapDirty = true;
+    ui_menuGeneration++;
 }
 
 Menu *MenuManager::FindMenu(str name)
 {
+    if (this == &menuManager) {
+        if (s_menuMapDirty) {
+            s_menuNameMap.clear();
+            const int count = m_menulist.NumObjects();
+            s_menuNameMap.reserve((size_t)count);
+            for (int i = 1; i <= count; i++) {
+                Menu *m = m_menulist.ObjectAt(i);
+                s_menuNameMap.emplace(UI_MenuLowerKey(m->m_name.c_str()), m);
+            }
+            s_menuMapDirty = false;
+        }
+
+        auto it = s_menuNameMap.find(UI_MenuLowerKey(name.c_str()));
+        return (it != s_menuNameMap.end()) ? it->second : NULL;
+    }
+
     int i;
     int count;
 

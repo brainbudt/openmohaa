@@ -305,6 +305,7 @@ public:
     short unsigned int eventnum;
     short unsigned int dataSize;
     short unsigned int maxDataSize;
+    bool               ownsData : 1;
     ScriptVariable    *data;
 
 #ifdef _DEBUG
@@ -474,15 +475,26 @@ public:
 
     EventQueueNode *prev;
     EventQueueNode *next;
+    EventQueueNode *listenerPrev;
+    EventQueueNode *listenerNext;
+    Listener       *listenerOwner;
 
 #ifdef _DEBUG
     const char *name;
 #endif
 
+#ifndef _DEBUG_MEM
+    void *operator new(size_t size);
+    void  operator delete(void *ptr);
+#endif
+
     EventQueueNode()
     {
-        prev = this;
-        next = this;
+        prev          = this;
+        next          = this;
+        listenerPrev  = NULL;
+        listenerNext  = NULL;
+        listenerOwner = NULL;
 
 #ifdef _DEBUG
         name = NULL;
@@ -511,6 +523,9 @@ public:
     con_set<const_str, ConList> *m_EndList;
     ScriptVariableList          *vars;
 #endif
+
+    EventQueueNode *m_pendingEventsHead;
+    EventQueueNode *m_pendingEventsTail;
 
     static bool EventSystemStarted;
     static bool ProcessingEvents;
@@ -673,7 +688,8 @@ extern cvar_t *g_timeevents;
 extern cvar_t *g_watch;
 extern cvar_t *g_eventstats;
 
-extern MEM_BlockAlloc<Event> Event_allocator;
+extern MEM_BlockAlloc<Event>          Event_allocator;
+extern MEM_BlockAlloc<EventQueueNode> EventQueueNode_allocator;
 
 #if defined(GAME_DLL)
 //
@@ -737,3 +753,4 @@ void L_ProcessPendingEvents();
 void L_ShutdownEvents(void);
 void L_ArchiveEvents(Archiver& arc);
 void L_UnarchiveEvents(Archiver& arc);
+void L_RebuildListenerEventLists(void);

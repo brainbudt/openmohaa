@@ -618,15 +618,16 @@ static void RB_Sphere_Light_Sun()
                 VectorCopy(backEnd.currentEntity->e.origin, temppos);
                 MatrixTransformVectorRight(backEnd.currentEntity->e.axis, temppos, transpos);
 
+                GL_DisableMultitexture();
                 GL_State(GLS_POLYMODE_LINE | GLS_DEPTHMASK_TRUE);
 
                 qglPushMatrix();
 
                 qglLoadMatrixf(backEnd.ori.modelMatrix);
                 // Clear the depth range
-                qglDepthRange(0.0, 0.0);
+                GL_DepthRange(0.0, 0.0);
 
-                qglDisable(GL_TEXTURE_2D);
+                GL_SetTexture2DEnabled(0, qfalse);
 
                 qglBegin(GL_LINES);
                 qglColor3f(0.0, 0.0, 0.0);
@@ -634,11 +635,12 @@ static void RB_Sphere_Light_Sun()
                 qglColor3f(0.5, 0.5, 0.5);
                 qglVertex3fv(transpos);
                 qglEnd();
+                glState.colorIsWhite = qfalse;
 
-                qglEnable(GL_TEXTURE_2D);
+                GL_SetTexture2DEnabled(0, qtrue);
 
                 // Bring the depth range back
-                qglDepthRange(0.0, 1.0);
+                GL_DepthRange(0.0, 1.0);
 
                 qglPopMatrix();
             }
@@ -660,15 +662,16 @@ static void RB_Sphere_Light_Sun()
         VectorSubtract(trace.endpos, backEnd.currentEntity->e.origin, temppos);
         MatrixTransformVectorRight(backEnd.currentEntity->e.axis, temppos, transpos);
 
+        GL_DisableMultitexture();
         GL_State(GLS_POLYMODE_LINE | GLS_DEPTHMASK_TRUE);
 
         qglPushMatrix();
 
         qglLoadMatrixf(backEnd.ori.modelMatrix);
         // Clear the depth range
-        qglDepthRange(0.0, 0.0);
+        GL_DepthRange(0.0, 0.0);
 
-        qglDisable(GL_TEXTURE_2D);
+        GL_SetTexture2DEnabled(0, qfalse);
 
         qglBegin(GL_LINES);
 
@@ -682,11 +685,12 @@ static void RB_Sphere_Light_Sun()
         qglColor3f(0.5, 0.5, 0.5);
         qglVertex3fv(transpos);
         qglEnd();
+        glState.colorIsWhite = qfalse;
 
-        qglEnable(GL_TEXTURE_2D);
+        GL_SetTexture2DEnabled(0, qtrue);
 
         // Bring the depth range back
-        qglDepthRange(0.0, 1.0);
+        GL_DepthRange(0.0, 1.0);
 
         qglPopMatrix();
     }
@@ -824,13 +828,14 @@ static void RB_Sphere_DrawDebugLine(const spherel_t *thislight, float falloff, c
         return;
     }
 
+    GL_DisableMultitexture();
     qglPushMatrix();
 
     qglLoadMatrixf(backEnd.ori.modelMatrix);
     // Clear the depth range
-    qglDepthRange(0.0, 0.0);
+    GL_DepthRange(0.0, 0.0);
 
-    qglDisable(GL_TEXTURE_2D);
+    GL_SetTexture2DEnabled(0, qfalse);
 
     if (r_light_lines->integer == 2) {
         newColor[0] = thislight->color[0] * (falloff * r_entlight_scale->value / 255.0);
@@ -875,9 +880,10 @@ static void RB_Sphere_DrawDebugLine(const spherel_t *thislight, float falloff, c
     }
 
     qglEnd();
-    qglEnable(GL_TEXTURE_2D);
+    glState.colorIsWhite = qfalse;
+    GL_SetTexture2DEnabled(0, qtrue);
     // Restore depth
-    qglDepthRange(0.0, 1.0);
+    GL_DepthRange(0.0, 1.0);
     qglPopMatrix();
 }
 

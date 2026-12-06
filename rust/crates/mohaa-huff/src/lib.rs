@@ -11,7 +11,7 @@
 pub mod adaptive;
 mod codebook;
 use codebook::ENCODE;
-use std::fmt;
+use std::{fmt, mem::MaybeUninit};
 
 #[derive(Clone, Copy)]
 struct CodeEntry {
@@ -201,9 +201,13 @@ pub fn decode_byte_at(buf: &[u8], bit_offset: usize) -> Result<(u8, usize), Huff
     decode(buf, bit_offset, bit_offset + left)
 }
 
-/// Decode exactly `dst.len()` bytes. On error, successfully decoded prefix
-/// bytes have already been written and the rest of the destination is untouched.
-pub fn decode_bytes_at(src: &[u8], bit_offset: usize, dst: &mut [u8]) -> Result<usize, HuffError> {
+#[inline]
+fn decode_bytes_impl<T>(
+    src: &[u8],
+    bit_offset: usize,
+    dst: &mut [T],
+    mut write: impl FnMut(&mut T, u8),
+) -> Result<usize, HuffError> {
     let limit = bit_offset + remaining(src.len(), bit_offset)?;
     let mut at = bit_offset;
     // Five maximum-length codes plus the initial bit shift fit in one word.
@@ -223,7 +227,7 @@ pub fn decode_bytes_at(src: &[u8], bit_offset: usize, dst: &mut [u8]) -> Result<
             if entry.len == 0 {
                 return Err(HuffError::InvalidCode);
             }
-            *out = entry.symbol;
+            write(out, entry.symbol);
             word >>= entry.len;
             at += entry.len as usize;
         }
@@ -231,10 +235,29 @@ pub fn decode_bytes_at(src: &[u8], bit_offset: usize, dst: &mut [u8]) -> Result<
     }
     for out in tail {
         let (symbol, end) = decode(src, at, limit)?;
-        *out = symbol;
+        write(out, symbol);
         at = end;
     }
     Ok(at)
+}
+
+/// Decode exactly `dst.len()` bytes. On error, successfully decoded prefix
+/// bytes have already been written and the rest of the destination is untouched.
+pub fn decode_bytes_at(src: &[u8], bit_offset: usize, dst: &mut [u8]) -> Result<usize, HuffError> {
+    decode_bytes_impl(src, bit_offset, dst, |out, sym| *out = sym)
+}
+
+/// Decode exactly `dst.len()` bytes directly into potentially uninitialized
+/// storage. On success, every element of `dst` has been initialized. On error,
+/// only the successfully decoded prefix has been written.
+pub fn decode_bytes_uninit(
+    src: &[u8],
+    bit_offset: usize,
+    dst: &mut [MaybeUninit<u8>],
+) -> Result<usize, HuffError> {
+    decode_bytes_impl(src, bit_offset, dst, |out, sym| {
+        out.write(sym);
+    })
 }
 
 #[cfg(test)]
@@ -340,6 +363,22 @@ mod tests {
         assert_eq!(
             decode_byte_at(&bits.to_le_bytes(), 0),
             Err(HuffError::InvalidCode)
+        );
+    }
+
+    #[test]
+    fn decode_bytes_uninit_reports_exact_bit_offsets_and_errors() {
+        let plain = [0u8, 1, 42, 128, 255, 7, 13, 0, 99, 200, 17, 3];
+        let mut wire = [0u8; 32];
+        let end = encode_bytes_at(&mut wire, 5, &plain).unwrap();
+        let encoded = &wire[..end.div_ceil(8)];
+        let mut uninit = [MaybeUninit::<u8>::uninit(); 12];
+        assert_eq!(decode_bytes_uninit(encoded, 5, &mut uninit), Ok(end));
+        assert_eq!(decode_bytes_uninit(encoded, 5, &mut []), Ok(5));
+        let mut short_dst = [MaybeUninit::<u8>::uninit(); 3];
+        assert_eq!(
+            decode_bytes_uninit(&[0xa0], 4, &mut short_dst),
+            Err(HuffError::TruncatedInput)
         );
     }
 }

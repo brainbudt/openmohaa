@@ -808,6 +808,9 @@ void CG_SetTestEmitterValues()
     }
 }
 
+static qboolean s_teModeIsOff        = qfalse;
+static int      s_teModeNameModCount = -1;
+
 void CG_UpdateTestEmitter(void)
 {
     int            count;
@@ -818,11 +821,17 @@ void CG_UpdateTestEmitter(void)
     emittertime_t *et = NULL;
 
     if (VectorCompare(te_vEmitterOrigin, vec_zero) || te_iNumCommands < 1) {
-        if (Q_stricmp(cg_te_mode_name->string, "Temp Emitter Off")) {
-            cgi.Cvar_Set("cg_te_mode_name", "Temp Emitter Off");
+        if (!s_teModeIsOff || cg_te_mode_name->modificationCount != s_teModeNameModCount) {
+            if (Q_stricmp(cg_te_mode_name->string, "Temp Emitter Off")) {
+                cgi.Cvar_Set("cg_te_mode_name", "Temp Emitter Off");
+            }
+            s_teModeIsOff        = qtrue;
+            s_teModeNameModCount = cg_te_mode_name->modificationCount;
         }
         return;
     }
+
+    s_teModeIsOff = qfalse;
 
     cgi.Cvar_Set("cg_te_currCommand", va("%i", te_iCurrCommand + 1));
     cgi.Cvar_Set("cg_te_numCommands", va("%i", te_iNumCommands));
@@ -2088,9 +2097,11 @@ void CG_InitTestEmitter(void)
     cg_te_numCommands  = cgi.Cvar_Get("cg_te_numCommands", "0", 0);
 
     VectorClear(te_vEmitterOrigin);
-    te_refEnt.scale = 0.0;
-    te_iNumCommands = 0;
-    te_iCurrCommand = 0;
+    te_refEnt.scale      = 0.0;
+    te_iNumCommands      = 0;
+    te_iCurrCommand      = 0;
+    s_teModeIsOff        = qfalse;
+    s_teModeNameModCount = -1;
 
     pTesteffect = sfxManager.GetTestEffectPointer();
 }

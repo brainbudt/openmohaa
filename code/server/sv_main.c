@@ -80,6 +80,88 @@ cvar_t  *sv_logContext;
 serverBan_t serverBans[SERVER_MAXBANS];
 int serverBansCount = 0;
 
+static qboolean sv_packetReceived = qfalse;
+static qboolean sv_queuedWorkDirty = qtrue;
+static qboolean sv_hasQueuedWork = qfalse;
+static qboolean sv_hasActiveDownloads = qfalse;
+static client_t *sv_cachedClientsPtr = NULL;
+static int sv_cachedServerId = -1;
+static int sv_cachedMaxClients = -1;
+static qboolean sv_anyClientRateDelayed = qfalse;
+static qboolean sv_forceSendMessages = qtrue;
+static int sv_lastSendServerId = -1;
+static float sv_lastSendTimescale = -1.0f;
+static qboolean sv_gamespyPolled = qfalse;
+static int sv_lastGamespyPollMs = 0;
+
+static void SV_RefreshClientQueueState( qboolean updateRateDelayed ) {
+	int i;
+	int maxClients;
+
+	if ( !svs.clients || sv_maxclients->integer <= 0 ) {
+		sv_hasQueuedWork = qfalse;
+		sv_hasActiveDownloads = qfalse;
+		sv_queuedWorkDirty = qtrue;
+		sv_cachedClientsPtr = NULL;
+		if ( updateRateDelayed ) {
+			sv_anyClientRateDelayed = qfalse;
+		}
+		return;
+	}
+
+	maxClients = sv_maxclients->integer;
+	if ( svs.iNumClients > 0 && maxClients > svs.iNumClients ) {
+		maxClients = svs.iNumClients;
+	}
+
+	sv_cachedClientsPtr = svs.clients;
+	sv_cachedServerId = sv.serverId;
+	sv_cachedMaxClients = sv_maxclients->integer;
+
+	sv_hasQueuedWork = qfalse;
+	sv_hasActiveDownloads = qfalse;
+	if ( updateRateDelayed ) {
+		sv_anyClientRateDelayed = qfalse;
+	}
+
+	for ( i = 0; i < maxClients; i++ ) {
+		client_t *cl = &svs.clients[i];
+		if ( !cl->state ) {
+			continue;
+		}
+		if ( cl->netchan.unsentFragments || cl->netchan_start_queue ) {
+			sv_hasQueuedWork = qtrue;
+		}
+		if ( *cl->downloadName ) {
+			sv_hasActiveDownloads = qtrue;
+		}
+		if ( updateRateDelayed && cl->rateDelayed ) {
+			sv_anyClientRateDelayed = qtrue;
+		}
+		if ( sv_hasQueuedWork && sv_hasActiveDownloads && ( !updateRateDelayed || sv_anyClientRateDelayed ) ) {
+			break;
+		}
+	}
+
+	sv_queuedWorkDirty = ( sv_hasQueuedWork || sv_hasActiveDownloads ) ? qtrue : qfalse;
+}
+
+static void SV_PollGamespyIfDue( void ) {
+	if ( g_gametype->integer == GT_SINGLE_PLAYER || !sv_gamespy->integer ) {
+		return;
+	}
+
+	if ( svs.time >= svs.nextHeartbeatTime ) {
+		SV_MasterHeartbeat();
+	}
+
+	if ( !sv_gamespyPolled || (unsigned)( com_frameTime - sv_lastGamespyPollMs ) >= 25 ) {
+		sv_gamespyPolled = qtrue;
+		sv_lastGamespyPollMs = com_frameTime;
+		SV_ProcessGamespyQueries();
+	}
+}
+
 /*
 =============================================================================
 
@@ -796,8 +878,12 @@ void SV_PacketEvent( netadr_t from, msg_t *msg ) {
 	client_t	*cl;
 	int			qport;
 
+	sv_packetReceived = qtrue;
+
 	// check for connectionless packet (0xffffffff) first
 	if ( msg->cursize >= 4 && !memcmp(msg->data, "\xff\xff\xff\xff", 4)) {
+		sv_forceSendMessages = qtrue;
+		sv_queuedWorkDirty = qtrue;
 		SV_ConnectionlessPacket( from, msg );
 		return;
 	}
@@ -835,8 +921,25 @@ void SV_PacketEvent( netadr_t from, msg_t *msg ) {
 			// to make sure they don't need to retransmit the final
 			// reliable message, but they don't do any other processing
 			if (cl->state != CS_ZOMBIE) {
+				clientState_t prevState = cl->state;
+				int prevLastSnapshotTime = cl->lastSnapshotTime;
+				int prevSnapshotMsec = cl->snapshotMsec;
+				int prevOutgoingSequence = cl->netchan.outgoingSequence;
+				qboolean prevDownloading = (*cl->downloadName != 0) ? qtrue : qfalse;
+
 				cl->lastPacketTime = svs.time;	// don't timeout
 				SV_ExecuteClientMessage( cl, msg );
+
+				if ( cl->state != prevState || cl->state != CS_ACTIVE ||
+					cl->lastSnapshotTime != prevLastSnapshotTime ||
+					cl->snapshotMsec != prevSnapshotMsec ||
+					cl->netchan.outgoingSequence != prevOutgoingSequence ||
+					cl->netchan.unsentFragments || cl->netchan_start_queue ||
+					prevDownloading || *cl->downloadName ||
+					( svs.time - cl->lastSnapshotTime >= cl->snapshotMsec * com_timescale->value ) ) {
+					sv_forceSendMessages = qtrue;
+					sv_queuedWorkDirty = qtrue;
+				}
 			}
 		}
 		return;
@@ -1028,13 +1131,21 @@ happen before SV_Frame is called
 ==================
 */
 void SV_Frame( int msec ) {
-	int		frameMsec;
-	int		startTime;
+	int			frameMsec;
+	int			startTime;
+	qboolean	willTick;
+	qboolean	ranGameFrame;
+	qboolean	timeAdvanced;
+	qboolean	needSendClientMessages;
 
 	// the menu kills the server with this cvar
 	if ( sv_killserver->integer ) {
 		SV_Shutdown ("Server was killed");
 		Cvar_Set( "sv_killserver", "0" );
+		sv_forceSendMessages = qtrue;
+		sv_queuedWorkDirty = qtrue;
+		sv_anyClientRateDelayed = qfalse;
+		sv_gamespyPolled = qfalse;
 		return;
 	}
 
@@ -1049,7 +1160,9 @@ void SV_Frame( int msec ) {
 		return;
 	}
 
-	SV_NET_UpdateAllNetProfileInfo();
+	if ( sv_netprofile->integer || svs.netprofile.initialized ) {
+		SV_NET_UpdateAllNetProfileInfo();
+	}
 
 	// allow pause if only the local client is connected
 	if ( SV_CheckPaused() ) {
@@ -1070,6 +1183,23 @@ void SV_Frame( int msec ) {
 	}
 
 	sv.timeResidual += msec;
+
+	willTick = ( sv.timeResidual >= frameMsec ) ? qtrue : qfalse;
+
+	// Fast exit when no simulation tick is due, no packets arrived, no server/system
+	// cvar changes occurred, and no client snapshot send is pending.
+	if ( !willTick && !sv_packetReceived && svs.time == svs.lastTime
+		&& !( cvar_modifiedFlags & ( CVAR_SERVERINFO | CVAR_SYSTEMINFO ) )
+		&& !sv_anyClientRateDelayed && !sv_forceSendMessages
+		&& sv.serverId == sv_lastSendServerId
+		&& com_timescale->value == sv_lastSendTimescale )
+	{
+		if ( com_speeds->integer ) {
+			time_game = 0;
+		}
+		SV_PollGamespyIfDue();
+		return;
+	}
 
 	// if time is about to hit the 32nd bit, kick all clients
 	// and clear sv.time, rather
@@ -1109,8 +1239,12 @@ void SV_Frame( int msec ) {
 		SV_SendServerCommand( NULL, "svlag" );
 	}
 
+	ranGameFrame = qfalse;
+
 	// update ping based on the all received frames
-	SV_CalcPings();
+	if ( willTick || svs.time != svs.lastTime || sv_forceSendMessages ) {
+		SV_CalcPings();
+	}
 
 	// run the game simulation in chunks
 	while ( sv.timeResidual >= frameMsec ) {
@@ -1120,6 +1254,8 @@ void SV_Frame( int msec ) {
 		if( sv.state == SS_GAME )
 		{
 			const char *err;
+
+			ranGameFrame = qtrue;
 
 			// let everything in the world think and move
 			ge->RunFrame( svs.time, frameMsec );
@@ -1137,22 +1273,35 @@ void SV_Frame( int msec ) {
 		time_game = Sys_Milliseconds () - startTime;
 	}
 
-	// check timeouts
-	SV_CheckTimeouts();
+	timeAdvanced = ( svs.time != svs.lastTime ) ? qtrue : qfalse;
 
-	// send messages back to the clients
-	SV_SendClientMessages();
+	// check timeouts (only when server simulation time advanced)
+	if ( timeAdvanced ) {
+		SV_CheckTimeouts();
+	}
 
-	// send a heartbeat to the master if needed
-	SV_MasterHeartbeat();
+	// send messages back to the clients when due
+	needSendClientMessages = ( timeAdvanced || sv_forceSendMessages || sv_anyClientRateDelayed
+		|| sv.serverId != sv_lastSendServerId
+		|| com_timescale->value != sv_lastSendTimescale ) ? qtrue : qfalse;
+	if ( needSendClientMessages ) {
+		SV_SendClientMessages();
+		sv_lastSendServerId = sv.serverId;
+		sv_lastSendTimescale = com_timescale->value;
+		sv_forceSendMessages = qfalse;
+		SV_RefreshClientQueueState( qtrue );
+	}
 
-	// process all gamespy queries
-	SV_ProcessGamespyQueries();
+	// send a heartbeat to the master and process gamespy queries if due
+	SV_PollGamespyIfDue();
 
 	// Added in OPM
 	//  Handle non-pvs sounds
-	SV_HandleNonPVSSound();
+	if ( g_gametype->integer != GT_SINGLE_PLAYER && ( ranGameFrame || timeAdvanced || sv_packetReceived ) ) {
+		SV_HandleNonPVSSound();
+	}
 
+	sv_packetReceived = qfalse;
 	svs.lastTime = svs.time;
 }
 
@@ -1330,64 +1479,100 @@ int SV_SendQueuedPackets(void)
 	static int dlNextRound = 0;
 	int timeVal = INT_MAX;
 
-	// Send out fragmented packets now that we're idle
-	delayT = SV_SendQueuedMessages();
-	if(delayT >= 0)
-		timeVal = delayT;
+	if ( !svs.clients || sv_maxclients->integer <= 0 ) {
+		sv_queuedWorkDirty = qtrue;
+		sv_hasQueuedWork = qfalse;
+		sv_hasActiveDownloads = qfalse;
+		sv_cachedClientsPtr = NULL;
+		return INT_MAX;
+	}
 
-	if(sv_dlRate->integer)
-	{
-		// Rate limiting. This is very imprecise for high
-		// download rates due to millisecond timedelta resolution
-		dlStart = Sys_Milliseconds();
-		deltaT = dlNextRound - dlStart;
+	if ( svs.clients != sv_cachedClientsPtr ||
+		sv.serverId != sv_cachedServerId ||
+		sv_maxclients->integer != sv_cachedMaxClients ) {
+		sv_queuedWorkDirty = qtrue;
+	}
 
-		if(deltaT > 0)
-		{
-			if(deltaT < timeVal)
-				timeVal = deltaT + 1;
+	if ( !sv_queuedWorkDirty && !sv_hasQueuedWork && !sv_hasActiveDownloads ) {
+		return INT_MAX;
+	}
+
+	if ( sv_queuedWorkDirty ) {
+		SV_RefreshClientQueueState( qfalse );
+		if ( !sv_hasQueuedWork && !sv_hasActiveDownloads ) {
+			return INT_MAX;
 		}
-		else
+	}
+
+	// Send out fragmented packets now that we're idle
+	if ( sv_hasQueuedWork ) {
+		delayT = SV_SendQueuedMessages();
+		if ( delayT >= 0 ) {
+			timeVal = delayT;
+		}
+		sv_forceSendMessages = qtrue;
+		sv_queuedWorkDirty = qtrue;
+	}
+
+	if ( sv_hasActiveDownloads ) {
+		if(sv_dlRate->integer)
 		{
-			numBlocks = SV_SendDownloadMessages();
+			// Rate limiting. This is very imprecise for high
+			// download rates due to millisecond timedelta resolution
+			dlStart = Sys_Milliseconds();
+			deltaT = dlNextRound - dlStart;
 
-			if(numBlocks)
+			if(deltaT > 0)
 			{
-				// There are active downloads
-				deltaT = Sys_Milliseconds() - dlStart;
+				if(deltaT < timeVal)
+					timeVal = deltaT + 1;
+			}
+			else
+			{
+				numBlocks = SV_SendDownloadMessages();
 
-				delayT = 1000 * numBlocks * MAX_DOWNLOAD_BLKSIZE;
-				delayT /= sv_dlRate->integer * 1024;
-
-				if(delayT <= deltaT + 1)
+				if(numBlocks)
 				{
-					// Sending the last round of download messages
-					// took too long for given rate, don't wait for
-					// next round, but always enforce a 1ms delay
-					// between DL message rounds so we don't hog
-					// all of the bandwidth. This will result in an
-					// effective maximum rate of 1MB/s per user, but the
-					// low download window size limits this anyways.
-					if(timeVal > 2)
-						timeVal = 2;
+					sv_forceSendMessages = qtrue;
+					// There are active downloads
+					deltaT = Sys_Milliseconds() - dlStart;
 
-					dlNextRound = dlStart + deltaT + 1;
-				}
-				else
-				{
-					dlNextRound = dlStart + delayT;
-					delayT -= deltaT;
+					delayT = 1000 * numBlocks * MAX_DOWNLOAD_BLKSIZE;
+					delayT /= sv_dlRate->integer * 1024;
 
-					if(delayT < timeVal)
-						timeVal = delayT;
+					if(delayT <= deltaT + 1)
+					{
+						// Sending the last round of download messages
+						// took too long for given rate, don't wait for
+						// next round, but always enforce a 1ms delay
+						// between DL message rounds so we don't hog
+						// all of the bandwidth. This will result in an
+						// effective maximum rate of 1MB/s per user, but the
+						// low download window size limits this anyways.
+						if(timeVal > 2)
+							timeVal = 2;
+
+						dlNextRound = dlStart + deltaT + 1;
+					}
+					else
+					{
+						dlNextRound = dlStart + delayT;
+						delayT -= deltaT;
+
+						if(delayT < timeVal)
+							timeVal = delayT;
+					}
 				}
 			}
 		}
-	}
-	else
-	{
-		if(SV_SendDownloadMessages())
-			timeVal = 0;
+		else
+		{
+			if(SV_SendDownloadMessages()) {
+				sv_forceSendMessages = qtrue;
+				timeVal = 0;
+			}
+		}
+		sv_queuedWorkDirty = qtrue;
 	}
 
 	return timeVal;

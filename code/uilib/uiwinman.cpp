@@ -24,6 +24,8 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include <utility>
 
+extern void UI_Reset2DStateCache(void);
+
 Event W_MouseExited
 (
     "mouse_exited",
@@ -244,13 +246,19 @@ void UIWindowManager::UpdateViews(void)
     int n;
     int x, y;
 
+    UI_Reset2DStateCache();
+
     if (m_backgroundwidget) {
         m_backgroundwidget->Display(m_frame, 1.0);
 
         n = m_children.NumObjects();
         for (i = 1; i <= n; i++) {
-            if (m_children.ObjectAt(i) != m_backgroundwidget) {
-                m_children.ObjectAt(i)->Display(m_frame, 1.0);
+            UIWidget *child = m_children.ObjectAt(i);
+            if (child != m_backgroundwidget) {
+                if (child->m_enabled && !child->m_visible && !child->m_enabledCvar.length()) {
+                    continue;
+                }
+                child->Display(m_frame, 1.0);
             }
         }
     } else {
@@ -271,9 +279,14 @@ void UIWindowManager::UpdateViews(void)
             uii.Rend_DrawPicStretched(uid.mouseX, uid.mouseY, 0, 0, 0, 0, 1, 1, m_cursor->GetMaterial());
         }
 
-        m_font->setColor(UWhite);
+        static cvar_t *drawCoordsCvar = NULL;
+        if (!drawCoordsCvar || !drawCoordsCvar->name) {
+            drawCoordsCvar = uii.Cvar_Find("ui_drawcoords");
+        }
 
-        if (UI_GetCvarInt("ui_drawcoords", 0)) {
+        if (drawCoordsCvar
+            && (drawCoordsCvar->latchedString ? atoi(drawCoordsCvar->latchedString) : drawCoordsCvar->integer)) {
+            m_font->setColor(UWhite);
             x = uid.mouseX + 10;
             y = uid.mouseY - 10;
             m_font->Print(x, y, va("%d:%d", uid.mouseX, uid.mouseY), -1, m_bVirtual ? m_vVirtualScale : NULL);
@@ -332,9 +345,16 @@ void UIWindowManager::FlushMouseEvents(void)
 
 void UIWindowManager::ServiceEvents(void)
 {
-    FlushMouseEvents();
+    if (m_numMouseEvents || m_mouseEventsOverflowed) {
+        FlushMouseEvents();
+    }
     CL_GetMouseState(&uid.mouseX, &uid.mouseY, &uid.mouseFlags);
-    ServiceMouseState();
+    if (!uid.uiHasMouse && !in_guimouse && !uid.mouseFlags && !m_lastbuttons && !m_bindactive && !m_oldview) {
+        m_oldpos.x = uid.mouseX;
+        m_oldpos.y = uid.mouseY;
+    } else {
+        ServiceMouseState();
+    }
 
     if (!m_cursor) {
         // initialize the cursor
@@ -351,6 +371,16 @@ void UIWindowManager::ServiceMouseState(void)
     pos.x   = uid.mouseX;
     pos.y   = uid.mouseY;
     buttons = uid.mouseFlags;
+
+    if (!uid.uiHasMouse && !in_guimouse && !buttons && !m_lastbuttons && !m_bindactive) {
+        if (m_oldview) {
+            SafePtr<UIWidget> oldView = m_oldview;
+            m_oldview                 = NULL;
+            ViewEvent(oldView, W_MouseExited, pos, 0);
+        }
+        m_oldpos = pos;
+        return;
+    }
 
     if (m_bindactive) {
         view = m_bindactive;
