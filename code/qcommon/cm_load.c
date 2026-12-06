@@ -29,6 +29,20 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 extern long FS_ReadCollisionBsp(const char *qpath, void **buffer);
 mohaa_cm_t *cm_rustMap;
 typedef mohaa_bsp_file_t cmBspFile_t;
+#ifdef Q3_LITTLE_ENDIAN
+static const byte *cm_bspBase = NULL;
+static size_t      cm_bspLength = 0;
+
+static qboolean CM_IsBorrowedBspBuffer(const void *ptr) {
+	uintptr_t p, base;
+	if (!cm_bspBase || !ptr) {
+		return qfalse;
+	}
+	p = (uintptr_t)ptr;
+	base = (uintptr_t)cm_bspBase;
+	return p >= base && p < base + cm_bspLength;
+}
+#endif
 #else
 typedef fileHandle_t cmBspFile_t;
 #endif
@@ -123,7 +137,7 @@ void CMod_LoadShaders( gamelump_t *l, int **shaderSubdivisions ) {
 
 	cm.shaders = Hunk_Alloc( count * sizeof( *cm.shaders ), h_dontcare);
 	cm.numShaders = count;
-	cm.fencemasks = NULL;
+	CM_ClearFenceMasks();
 
 	*shaderSubdivisions = Hunk_AllocateTempMemory( count * sizeof( **shaderSubdivisions ) );
 	obfuscationList = CM_SetupObfuscationMapping();
@@ -490,7 +504,9 @@ CMod_LoadLeafBrushes
 */
 void CMod_LoadLeafBrushes( gamelump_t *l )
 {
+#ifndef Q3_LITTLE_ENDIAN
 	int			i;
+#endif
 	int			*out;
 	int		 	*in;
 	int			count;
@@ -505,9 +521,15 @@ void CMod_LoadLeafBrushes( gamelump_t *l )
 
 	out = cm.leafbrushes;
 
+#ifdef Q3_LITTLE_ENDIAN
+	if ( count > 0 ) {
+		Com_Memcpy( out, in, (size_t)count * sizeof( *out ) );
+	}
+#else
 	for ( i=0 ; i<count ; i++, in++, out++) {
 		*out = LittleLong( *in );
 	}
+#endif
 }
 
 /*
@@ -517,7 +539,9 @@ CMod_LoadLeafSurfaces
 */
 void CMod_LoadLeafSurfaces( gamelump_t *l )
 {
+#ifndef Q3_LITTLE_ENDIAN
 	int			i;
+#endif
 	int			*out;
 	int		 	*in;
 	int			count;
@@ -532,9 +556,15 @@ void CMod_LoadLeafSurfaces( gamelump_t *l )
 
 	out = cm.leafsurfaces;
 
+#ifdef Q3_LITTLE_ENDIAN
+	if ( count > 0 ) {
+		Com_Memcpy( out, in, (size_t)count * sizeof( *out ) );
+	}
+#else
 	for ( i=0 ; i<count ; i++, in++, out++) {
 		*out = LittleLong (*in);
 	}
+#endif
 }
 
 /*
@@ -544,7 +574,9 @@ CMod_LoadSideEquations
 */
 void CMod_LoadSideEquations( gamelump_t *l )
 {
+#ifndef Q3_LITTLE_ENDIAN
 	int					i, j;
+#endif
 	int					count;
 	dsideequation_t		*out;
 	dsideequation_t		*in;
@@ -567,12 +599,16 @@ void CMod_LoadSideEquations( gamelump_t *l )
 
 	out = cm.sideequations;
 
+#ifdef Q3_LITTLE_ENDIAN
+	Com_Memcpy( out, in, (size_t)count * sizeof( *out ) );
+#else
 	for( i = 0; i<count; i++, in++, out++ ) {
 		for( j = 0; j < 4; j++ ) {
 			out->fSeq[ j ] = LittleFloat( in->fSeq[ j ] );
 			out->fTeq[ j ] = LittleFloat( in->fTeq[ j ] );
 		}
 	}
+#endif
 }
 
 /*
@@ -678,7 +714,9 @@ void CMod_LoadPatches( gamelump_t *surfs, gamelump_t *verts, gamelump_t *indices
 	int			i, j;
 	int			c;
 	cPatch_t	*patch;
+#ifndef USE_RUST_CORE
 	vec3_t		points[MAX_PATCH_VERTS];
+#endif
 	int			width, height;
 	int			shaderNum;
 	char		tempName[MAX_QPATH + 1];
@@ -728,7 +766,7 @@ void CMod_LoadPatches( gamelump_t *surfs, gamelump_t *verts, gamelump_t *indices
 		assert( cm.surfaces[ i ] != ( cPatch_t * )0 );
 		assert( cm.surfaces[ i ] != ( cPatch_t * )0x4 );
 
-		// load the full drawverts onto the stack
+		// load the full drawverts
 		width = LittleLong( in->patchWidth );
 		height = LittleLong( in->patchHeight );
 		if (width < 3 || height < 3 || width > MAX_PATCH_VERTS / height ||
@@ -736,15 +774,6 @@ void CMod_LoadPatches( gamelump_t *surfs, gamelump_t *verts, gamelump_t *indices
 			Com_Error(ERR_DROP, "CM_LoadMap: invalid patch grid at surface %d", i);
 		}
 		c = width * height;
-
-		dv_p = dv + LittleLong( in->firstVert );
-		for ( j = 0 ; j < c ; j++, dv_p++ ) {
-			points[j][0] = LittleFloat( dv_p->xyz[0] );
-			points[j][1] = LittleFloat( dv_p->xyz[1] );
-			points[j][2] = LittleFloat( dv_p->xyz[2] );
-			if (!isfinite(points[j][0]) || !isfinite(points[j][1]) || !isfinite(points[j][2]))
-				Com_Error(ERR_DROP, "CM_LoadMap: non-finite patch vertex at surface %d", i);
-		}
 
 		shaderNum = LittleLong( in->shaderNum );
 		patch->shaderNum = shaderNum;
@@ -756,8 +785,39 @@ void CMod_LoadPatches( gamelump_t *surfs, gamelump_t *verts, gamelump_t *indices
 			patch->subdivisions = MIN_MAP_SUBDIVISIONS;
 		}
 
+#ifdef USE_RUST_CORE
+		if ( !(width & 1) || !(height & 1) ) {
+			Com_Error( ERR_DROP, "CM_GeneratePatchFacets: even sizes are invalid for quadratic meshes" );
+		}
+		if ( width > 129 || height > 129 ) {
+			Com_Error( ERR_DROP, "CM_GeneratePatchFacets: source is > MAX_GRID_SIZE" );
+		}
+		patch->width = width;
+		patch->height = height;
+		patch->points = Hunk_Alloc( c * sizeof( vec3_t ), h_dontcare );
+		dv_p = dv + LittleLong( in->firstVert );
+		for ( j = 0 ; j < c ; j++, dv_p++ ) {
+			patch->points[j][0] = LittleFloat( dv_p->xyz[0] );
+			patch->points[j][1] = LittleFloat( dv_p->xyz[1] );
+			patch->points[j][2] = LittleFloat( dv_p->xyz[2] );
+			if (!isfinite(patch->points[j][0]) || !isfinite(patch->points[j][1]) || !isfinite(patch->points[j][2]))
+				Com_Error(ERR_DROP, "CM_LoadMap: non-finite patch vertex at surface %d", i);
+		}
+		// Defer C patch collider construction until a C fallback trace actually touches this patch.
+		patch->pc = NULL;
+#else
+		dv_p = dv + LittleLong( in->firstVert );
+		for ( j = 0 ; j < c ; j++, dv_p++ ) {
+			points[j][0] = LittleFloat( dv_p->xyz[0] );
+			points[j][1] = LittleFloat( dv_p->xyz[1] );
+			points[j][2] = LittleFloat( dv_p->xyz[2] );
+			if (!isfinite(points[j][0]) || !isfinite(points[j][1]) || !isfinite(points[j][2]))
+				Com_Error(ERR_DROP, "CM_LoadMap: non-finite patch vertex at surface %d", i);
+		}
+
 		// create the internal facet structure
 		patch->pc = CM_GeneratePatchCollide( width, height, points, patch->subdivisions );
+#endif
 
 		Com_sprintf(tempName, sizeof(tempName), "s%d", i);
 		UI_LoadResource(tempName);
@@ -785,8 +845,14 @@ void CMod_LoadTerrain( gamelump_t *lump ) {
 	cm.numTerrain = numTerraPatches;
 	cm.terrain = ( cTerrain_t * )Hunk_Alloc( cm.numTerrain * sizeof( cm.terrain[ 0 ] ), h_dontcare);
 
-	// Prepare collision
-	CM_PrepareGenerateTerrainCollide();
+	// Prepare collision (g_vni lookup table is constant across maps)
+	{
+		static qboolean terrainCollidePrepared = qfalse;
+		if ( !terrainCollidePrepared ) {
+			CM_PrepareGenerateTerrainCollide();
+			terrainCollidePrepared = qtrue;
+		}
+	}
 
 	for( i = 0; i < numTerraPatches; i++ ) {
 		CM_SwapTerraPatch(&terraPatches[i]);
@@ -868,8 +934,17 @@ static int CM_LoadLump( cmBspFile_t handle, lump_t *lump, gamelump_t *glump, int
 #ifdef USE_RUST_CORE
 		const byte *data = mohaa_bsp_lump(handle, lump->fileofs, lump->filelen);
 		if (!data) Com_Error(ERR_DROP, "CM_LoadLump: lump outside BSP");
+#ifdef Q3_LITTLE_ENDIAN
+		if (CM_IsBorrowedBspBuffer(data) && (((uintptr_t)data & 3u) == 0)) {
+			glump->buffer = (void *)(uintptr_t)data;
+		} else {
+			glump->buffer = Hunk_AllocateTempMemory(lump->filelen);
+			Com_Memcpy(glump->buffer, data, lump->filelen);
+		}
+#else
 		glump->buffer = Hunk_AllocateTempMemory(lump->filelen);
 		Com_Memcpy(glump->buffer, data, lump->filelen);
+#endif
 #else
 		glump->buffer = Hunk_AllocateTempMemory( lump->filelen );
 
@@ -900,7 +975,13 @@ void CM_FreeLump( gamelump_t *lump )
 {
 	if( lump->buffer )
 	{
+#if defined(USE_RUST_CORE) && defined(Q3_LITTLE_ENDIAN)
+		if ( !CM_IsBorrowedBspBuffer( lump->buffer ) ) {
+			Hunk_FreeTempMemory( lump->buffer );
+		}
+#else
 		Hunk_FreeTempMemory( lump->buffer );
+#endif
 		lump->buffer = NULL;
 		lump->length = 0;
 	}
@@ -1010,6 +1091,11 @@ void CM_LoadMap( const char *name, qboolean clientload, int *checksum ) {
 	}
 	cmod_base = ( byte * )&header;
 
+#if defined(USE_RUST_CORE) && defined(Q3_LITTLE_ENDIAN)
+	cm_bspBase = (const byte *)h.data;
+	cm_bspLength = (size_t)length;
+#endif
+
 	// load into heap
 	_R( 0 );
 	CM_LoadLump( h, Q_GetLumpByVersion( &header, LUMP_SHADERS ), &lump, 0);
@@ -1112,6 +1198,10 @@ void CM_LoadMap( const char *name, qboolean clientload, int *checksum ) {
 	CMod_LoadTerrainIndexes( &lump );
 	_R( 46 );
 	CM_FreeLump( &lump );
+#if defined(USE_RUST_CORE) && defined(Q3_LITTLE_ENDIAN)
+	cm_bspBase = NULL;
+	cm_bspLength = 0;
+#endif
 	for (i = 0; i < cm.numLeafBrushes; ++i)
 		CM_CheckRange(cm.leafbrushes[i], 1, cm.numBrushes, "leaf brush");
 	for (i = 0; i < cm.numLeafSurfaces; ++i)
@@ -1142,6 +1232,11 @@ void CM_LoadMap( const char *name, qboolean clientload, int *checksum ) {
 	}
 	if (status != MOHAA_OK) {
 		Com_Printf("CM_LoadMap: Rust collision setup returned %d for %s, using C collision\n", (int)status, name);
+		for (i = 0; i < cm.numSurfaces; ++i) {
+			if (cm.surfaces[i]) {
+				CM_EnsurePatchCollide(cm.surfaces[i]);
+			}
+		}
 	}
 	FS_FreeFile(h.data);
 #else
@@ -1168,6 +1263,10 @@ CM_ClearMap
 */
 void CM_ClearMap( void ) {
 #ifdef USE_RUST_CORE
+#ifdef Q3_LITTLE_ENDIAN
+	cm_bspBase = NULL;
+	cm_bspLength = 0;
+#endif
 	mohaa_pak_bsp_cache_clear();
 	if (cm_rustMap) {
 		mohaa_cm_free(cm_rustMap);

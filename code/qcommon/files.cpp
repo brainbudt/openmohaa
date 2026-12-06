@@ -29,28 +29,35 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
  *****************************************************************************/
 
 
+#include <algorithm>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "q_shared.h"
 #include "qcommon.h"
+#ifndef USE_RUST_CORE
 #include "unzip.h"
+#endif
 
 #ifdef USE_RUST_CORE
 #include "mohaa_rust.h"
 #include <climits>
 #endif
 
+#include <sys/types.h>
+#include <sys/stat.h>
+
 #ifndef _WIN32
-#   include <sys/types.h>
-#   include <sys/stat.h>
 #   include <errno.h>
 #   include <dirent.h>
 #endif
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) || defined(_WIN32)
 #   include <io.h>
 #else
 #   include <unistd.h>
@@ -224,36 +231,45 @@ static const unsigned pak_checksums[] = {
 #define	MAX_SEARCH_PATHS	4096
 #define MAX_FILEHASH_SIZE	1024
 
+#ifndef USE_RUST_CORE
 typedef struct fileInPack_s {
 	char					*name;		// name of the file
     unsigned long			pos;		// file info position in zip
     unsigned long			len;		// uncompress file size
 	struct	fileInPack_s*	next;		// next file in the hash
 } fileInPack_t;
+#endif
 
 typedef struct {
 #ifdef USE_RUST_CORE
 	mohaa_pak_t		*rustPak;
+#else
+	unzFile			handle;						// handle to zip file
+	int				hashSize;					// hash table size (power of 2)
+	uint64_t        lookupBit;
+	fileInPack_t*	*hashTable;					// hash table
+	fileInPack_t*	buildBuffer;				// buffer with the filenames etc.
 #endif
 	char			pakPathname[MAX_OSPATH];	// c:\quake3\baseq3
 	char			pakFilename[MAX_OSPATH];	// c:\quake3\baseq3\pak0.pk3
 	char			pakBasename[MAX_OSPATH];	// pak0
 	char			pakGamename[MAX_OSPATH];	// baseq3
-	unzFile			handle;						// handle to zip file
 	unsigned int	checksum;					// regular checksum
 	int				pure_checksum;				// checksum for pure
 	int				numfiles;					// number of files in pk3
 	int				referenced;					// referenced file flags
-	int				hashSize;					// hash table size (power of 2)
-	uint64_t        lookupBit;
-	fileInPack_t*	*hashTable;					// hash table
-	fileInPack_t*	buildBuffer;				// buffer with the filenames etc.
+	uint64_t		fileSize;					// stat() file length
+	int64_t			mtimeSec;					// stat() mtime seconds
+	uint32_t		mtimeNsec;					// stat() mtime nanoseconds
 } pack_t;
+
+struct FS_DirCache;
 
 typedef struct {
     char		path[MAX_OSPATH];		// c:\quake3
     char		fullpath[MAX_OSPATH];		// c:\quake3\baseq3
 	char		gamedir[MAX_OSPATH];	// baseq3
+	FS_DirCache	*cache;					// lazily populated loose-file snapshot index
 } directory_t;
 
 typedef struct searchpath_s {
@@ -293,9 +309,10 @@ cvar_t* fs_mapdir;
 
 typedef union qfile_gus {
 	FILE*		o;
-	unzFile		z;
 #ifdef USE_RUST_CORE
 	mohaa_pak_reader_t *reader;
+#else
+	unzFile		z;
 #endif
 } qfile_gut;
 
@@ -429,6 +446,379 @@ int FS_LoadStack( void )
 
 /*
 ================
+FS_StatFile
+
+Portable stat helper for file length and mtime (sec/nsec).
+================
+*/
+static bool FS_StatFile( const char *ospath, uint64_t *outSize, int64_t *outMtimeSec, uint32_t *outMtimeNsec ) {
+#ifdef _WIN32
+	struct _stat64 st;
+	if ( _stat64( ospath, &st ) != 0 ) {
+		return false;
+	}
+	if ( outSize ) *outSize = static_cast<uint64_t>( st.st_size );
+	if ( outMtimeSec ) *outMtimeSec = static_cast<int64_t>( st.st_mtime );
+	if ( outMtimeNsec ) *outMtimeNsec = 0;
+	return true;
+#else
+	struct stat st;
+	if ( stat( ospath, &st ) != 0 ) {
+		return false;
+	}
+	if ( outSize ) *outSize = static_cast<uint64_t>( st.st_size );
+#if defined(__APPLE__)
+	if ( outMtimeSec ) *outMtimeSec = static_cast<int64_t>( st.st_mtimespec.tv_sec );
+	if ( outMtimeNsec ) *outMtimeNsec = static_cast<uint32_t>( st.st_mtimespec.tv_nsec );
+#elif (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L) || defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+	if ( outMtimeSec ) *outMtimeSec = static_cast<int64_t>( st.st_mtim.tv_sec );
+	if ( outMtimeNsec ) *outMtimeNsec = static_cast<uint32_t>( st.st_mtim.tv_nsec );
+#else
+	if ( outMtimeSec ) *outMtimeSec = static_cast<int64_t>( st.st_mtime );
+	if ( outMtimeNsec ) *outMtimeNsec = 0;
+#endif
+	return true;
+#endif
+}
+
+/*
+================
+Per-directory_t loose-file snapshot index
+
+Eliminates thousands of doomed FS_CorrectCase / opendir / readdir / stat syscalls
+when checking loose directories ahead of mounted PK3 archives.
+================
+*/
+struct FS_DirCache {
+	bool populated = false;
+	bool complete = false;
+	bool rootExists = false;
+	bool hasCaseCollision = false;
+	uint64_t generation = 0;
+	std::string arena;
+	std::unordered_map<std::string_view, std::string_view> files;
+};
+
+static uint64_t fs_looseDirGeneration = 1;
+
+static unsigned char FS_LooseFoldChar( unsigned char c ) {
+	if ( c == '\\' ) return '/';
+	return ( c >= 'A' && c <= 'Z' ) ? static_cast<unsigned char>( c + ('a' - 'A') ) : c;
+}
+
+static bool FS_PathStartsWith( const char *path, const char *prefix ) {
+	if ( !path || !prefix || !prefix[0] ) {
+		return false;
+	}
+	size_t i = 0;
+	while ( prefix[i] != '\0' ) {
+		if ( path[i] == '\0' ) {
+			return false;
+		}
+		if ( FS_LooseFoldChar( static_cast<unsigned char>( path[i] ) ) !=
+			FS_LooseFoldChar( static_cast<unsigned char>( prefix[i] ) ) ) {
+			return false;
+		}
+		++i;
+	}
+	return path[i] == '\0' || path[i] == '/' || path[i] == '\\' ||
+		( i > 0 && ( prefix[i - 1] == '/' || prefix[i - 1] == '\\' ) );
+}
+
+static void FS_InvalidateLooseDirCaches( const char *mutatedOsPath = nullptr ) {
+	if ( !mutatedOsPath || !mutatedOsPath[0] ) {
+		++fs_looseDirGeneration;
+		return;
+	}
+	for ( searchpath_t *s = fs_searchpaths; s; s = s->next ) {
+		if ( s->dir && s->dir->cache && s->dir->cache->populated ) {
+			if ( FS_PathStartsWith( mutatedOsPath, s->dir->fullpath ) ||
+				FS_PathStartsWith( s->dir->fullpath, mutatedOsPath ) ) {
+				s->dir->cache->populated = false;
+			}
+		}
+	}
+}
+
+static bool FS_CanonicalizeLooseRelPath( const char *filename, char *out, size_t outCap, size_t *outLen ) {
+	if ( !filename || !filename[0] || outCap < 2 ) {
+		return false;
+	}
+	size_t w = 0;
+	bool lastSlash = true; // skip any leading separators
+	for ( size_t r = 0; filename[r] != '\0'; ++r ) {
+		unsigned char c = static_cast<unsigned char>( filename[r] );
+		if ( c == '/' || c == '\\' ) {
+			if ( !lastSlash ) {
+				if ( w + 1 >= outCap ) return false;
+				out[w++] = '/';
+				lastSlash = true;
+			}
+			continue;
+		}
+		if ( c == '.' && lastSlash ) {
+			unsigned char next = static_cast<unsigned char>( filename[r + 1] );
+			if ( next == '\0' || next == '/' || next == '\\' || next == '.' ) {
+				// Let the OS path resolver handle "." / ".." edge cases.
+				return false;
+			}
+		}
+		if ( w + 1 >= outCap ) return false;
+		if ( c >= 'A' && c <= 'Z' ) c = static_cast<unsigned char>( c + ('a' - 'A') );
+		out[w++] = static_cast<char>( c );
+		lastSlash = false;
+	}
+	if ( w == 0 || lastSlash ) {
+		return false;
+	}
+	out[w] = '\0';
+	*outLen = w;
+	return true;
+}
+
+static void FS_PopulateDirCache( directory_t *dir ) {
+	if ( !dir->cache ) {
+		dir->cache = new FS_DirCache();
+	}
+	FS_DirCache *cache = dir->cache;
+	cache->populated = true;
+	cache->complete = true;
+	cache->rootExists = false;
+	cache->hasCaseCollision = false;
+	cache->generation = fs_looseDirGeneration;
+	cache->arena.clear();
+	cache->files.clear();
+
+	if ( !dir->fullpath[0] ) {
+		return;
+	}
+
+	constexpr int kMaxDepth = 16;
+	constexpr size_t kMaxEntries = 65536;
+
+	struct WalkFrame {
+		std::string osDir;
+		std::string relOsPrefix;
+		std::string relCanonPrefix;
+		int depth;
+	};
+
+	std::vector<std::pair<std::string, std::string>> collected;
+	std::vector<WalkFrame> stack;
+	stack.push_back( WalkFrame{ dir->fullpath, "", "", 0 } );
+
+	while ( !stack.empty() ) {
+		WalkFrame frame = std::move( stack.back() );
+		stack.pop_back();
+
+#ifdef _WIN32
+		std::string pattern = frame.osDir;
+		if ( !pattern.empty() && pattern.back() != '\\' && pattern.back() != '/' ) {
+			pattern.push_back( '\\' );
+		}
+		pattern.push_back( '*' );
+
+		struct _finddata_t findinfo;
+		intptr_t handle = _findfirst( pattern.c_str(), &findinfo );
+		if ( handle == -1 ) {
+			if ( frame.depth == 0 ) {
+				struct _stat64 st;
+				if ( _stat64( frame.osDir.c_str(), &st ) == 0 && ( st.st_mode & _S_IFDIR ) ) {
+					cache->rootExists = true;
+				}
+			}
+			continue;
+		}
+		if ( frame.depth == 0 ) {
+			cache->rootExists = true;
+		}
+		do {
+			const char *name = findinfo.name;
+			if ( name[0] == '.' && ( name[1] == '\0' || ( name[1] == '.' && name[2] == '\0' ) ) ) {
+				continue;
+			}
+			const bool isDir = ( findinfo.attrib & _A_SUBDIR ) != 0;
+			std::string childRelOs = frame.relOsPrefix.empty()
+				? std::string( name )
+				: ( frame.relOsPrefix + PATH_SEP + name );
+			std::string childRelCanon = frame.relCanonPrefix;
+			if ( !childRelCanon.empty() ) childRelCanon.push_back( '/' );
+			for ( const char *p = name; *p; ++p ) {
+				childRelCanon.push_back( static_cast<char>( FS_LooseFoldChar( static_cast<unsigned char>( *p ) ) ) );
+			}
+			if ( isDir ) {
+				if ( frame.depth + 1 >= kMaxDepth ) {
+					cache->complete = false;
+					continue;
+				}
+				std::string childOsDir = frame.osDir;
+				if ( !childOsDir.empty() && childOsDir.back() != '\\' && childOsDir.back() != '/' ) {
+					childOsDir.push_back( PATH_SEP );
+				}
+				childOsDir += name;
+				stack.push_back( WalkFrame{ std::move( childOsDir ), std::move( childRelOs ), std::move( childRelCanon ), frame.depth + 1 } );
+			} else {
+				if ( collected.size() >= kMaxEntries ) {
+					cache->complete = false;
+					break;
+				}
+				collected.emplace_back( std::move( childRelCanon ), std::move( childRelOs ) );
+			}
+		} while ( _findnext( handle, &findinfo ) == 0 );
+		_findclose( handle );
+#else
+		DIR *d = opendir( frame.osDir.c_str() );
+		if ( !d ) {
+			continue;
+		}
+		if ( frame.depth == 0 ) {
+			cache->rootExists = true;
+		}
+		for ( dirent *ent = readdir( d ); ent != nullptr; ent = readdir( d ) ) {
+			const char *name = ent->d_name;
+			if ( name[0] == '.' && ( name[1] == '\0' || ( name[1] == '.' && name[2] == '\0' ) ) ) {
+				continue;
+			}
+			bool isDir = false;
+			bool isReg = false;
+			std::string childOsPath;
+#if defined(_DIRENT_HAVE_D_TYPE) || defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+			if ( ent->d_type == DT_DIR ) {
+				isDir = true;
+			} else if ( ent->d_type == DT_REG ) {
+				isReg = true;
+			} else
+#endif
+			{
+				childOsPath = frame.osDir;
+				if ( !childOsPath.empty() && childOsPath.back() != '/' ) {
+					childOsPath.push_back( '/' );
+				}
+				childOsPath += name;
+				struct stat st;
+				if ( stat( childOsPath.c_str(), &st ) == 0 ) {
+					isDir = S_ISDIR( st.st_mode );
+					isReg = S_ISREG( st.st_mode );
+				}
+			}
+			if ( !isDir && !isReg ) {
+				continue;
+			}
+			std::string childRelOs = frame.relOsPrefix.empty()
+				? std::string( name )
+				: ( frame.relOsPrefix + PATH_SEP + name );
+			std::string childRelCanon = frame.relCanonPrefix;
+			if ( !childRelCanon.empty() ) childRelCanon.push_back( '/' );
+			for ( const char *p = name; *p; ++p ) {
+				childRelCanon.push_back( static_cast<char>( FS_LooseFoldChar( static_cast<unsigned char>( *p ) ) ) );
+			}
+			if ( isDir ) {
+				if ( frame.depth + 1 >= kMaxDepth ) {
+					cache->complete = false;
+					continue;
+				}
+				if ( childOsPath.empty() ) {
+					childOsPath = frame.osDir;
+					if ( !childOsPath.empty() && childOsPath.back() != '/' ) {
+						childOsPath.push_back( '/' );
+					}
+					childOsPath += name;
+				}
+				stack.push_back( WalkFrame{ std::move( childOsPath ), std::move( childRelOs ), std::move( childRelCanon ), frame.depth + 1 } );
+			} else {
+				if ( collected.size() >= kMaxEntries ) {
+					cache->complete = false;
+					break;
+				}
+				collected.emplace_back( std::move( childRelCanon ), std::move( childRelOs ) );
+			}
+		}
+		closedir( d );
+#endif
+		if ( !cache->complete && collected.size() >= kMaxEntries ) {
+			break;
+		}
+	}
+
+	if ( collected.empty() ) {
+		return;
+	}
+
+	size_t totalBytes = 0;
+	for ( const auto &kv : collected ) {
+		totalBytes += kv.first.size() + 1 + kv.second.size() + 1;
+	}
+	cache->arena.reserve( totalBytes );
+	struct Span {
+		size_t kOff, kLen, vOff, vLen;
+	};
+	std::vector<Span> spans;
+	spans.reserve( collected.size() );
+	for ( const auto &kv : collected ) {
+		const size_t kOff = cache->arena.size();
+		cache->arena.append( kv.first );
+		cache->arena.push_back( '\0' );
+		const size_t vOff = cache->arena.size();
+		cache->arena.append( kv.second );
+		cache->arena.push_back( '\0' );
+		spans.push_back( Span{ kOff, kv.first.size(), vOff, kv.second.size() } );
+	}
+
+	const char *base = cache->arena.data();
+	cache->files.reserve( spans.size() );
+	for ( const Span &sp : spans ) {
+		auto res = cache->files.emplace(
+			std::string_view( base + sp.kOff, sp.kLen ),
+			std::string_view( base + sp.vOff, sp.vLen ) );
+		if ( !res.second ) {
+			cache->hasCaseCollision = true;
+		}
+	}
+}
+
+// Returns:
+//  -1 = definitely absent from this directory (zero syscalls!)
+//   1 = found in snapshot; exact OS path written to outOsPath
+//   0 = fallback to FS_BuildOSPath + Sys_FOpen (incomplete cache, case collision, or unusual path)
+static int FS_LookupLooseDir( directory_t *dir, const char *filename, char *outOsPath, size_t outCap ) {
+	if ( !dir->cache || !dir->cache->populated || dir->cache->generation != fs_looseDirGeneration ) {
+		FS_PopulateDirCache( dir );
+	}
+	FS_DirCache *cache = dir->cache;
+	if ( ( !cache->rootExists || cache->files.empty() ) && cache->complete ) {
+		return -1;
+	}
+	char canon[MAX_OSPATH];
+	size_t canonLen = 0;
+	if ( !FS_CanonicalizeLooseRelPath( filename, canon, sizeof(canon), &canonLen ) ) {
+		return 0;
+	}
+	auto it = cache->files.find( std::string_view( canon, canonLen ) );
+	if ( it == cache->files.end() ) {
+		return cache->complete ? -1 : 0;
+	}
+	if ( cache->hasCaseCollision ) {
+		return 0;
+	}
+	const size_t rootLen = strlen( dir->fullpath );
+	const bool needsSep = rootLen > 0 && dir->fullpath[rootLen - 1] != '/' && dir->fullpath[rootLen - 1] != '\\';
+	const size_t totalLen = rootLen + ( needsSep ? 1 : 0 ) + it->second.size();
+	if ( totalLen >= outCap ) {
+		return 0;
+	}
+	Com_Memcpy( outOsPath, dir->fullpath, rootLen );
+	size_t pos = rootLen;
+	if ( needsSep ) {
+		outOsPath[pos++] = PATH_SEP;
+	}
+	Com_Memcpy( outOsPath + pos, it->second.data(), it->second.size() );
+	outOsPath[pos + it->second.size()] = '\0';
+	return 1;
+}
+
+#ifndef USE_RUST_CORE
+/*
+================
 return a hash value for the filename
 ================
 */
@@ -451,6 +841,7 @@ static long FS_HashFileName( const char *fname, int hashSize ) {
 	hash &= (hashSize-1);
 	return hash;
 }
+#endif
 
 static fileHandle_t	FS_HandleForFile(void) {
 	int		i;
@@ -766,6 +1157,7 @@ void FS_Remove( const char *osPath ) {
 	FS_CheckFilenameIsMutable( osPath, __func__ );
 
 	remove( osPath );
+	FS_InvalidateLooseDirCaches( osPath );
 }
 
 /*
@@ -777,8 +1169,10 @@ FS_Remove_HomeData
 void FS_Remove_HomeData( const char *homePath ) {
 	FS_CheckFilenameIsMutable( homePath, __func__ );
 
-	remove( FS_BuildOSPath( fs_homedatapath->string,
-			fs_gamedir, homePath ) );
+	const char *ospath = FS_BuildOSPath( fs_homedatapath->string,
+			fs_gamedir, homePath );
+	remove( ospath );
+	FS_InvalidateLooseDirCaches( ospath );
 }
 
 /*
@@ -882,6 +1276,8 @@ static fileHandle_t FS_OSPath_FOpenFileWrite( const char *ospath, const char *fi
 	fsh[f].handleSync = qfalse;
 	if (!fsh[f].handleFiles.file.o) {
 		f = 0;
+	} else {
+		FS_InvalidateLooseDirCaches( ospath );
 	}
 	return f;
 }
@@ -1001,6 +1397,8 @@ void FS_BaseDir_Rename_HomeData( const char *from, const char *to, qboolean safe
 	}
 
 	rename(from_ospath, to_ospath);
+	FS_InvalidateLooseDirCaches( from_ospath );
+	FS_InvalidateLooseDirCaches( to_ospath );
 }
 
 /*
@@ -1020,17 +1418,15 @@ void FS_FCloseFile( fileHandle_t f ) {
 
 	if (fsh[f].zipFile == qtrue) {
 #ifdef USE_RUST_CORE
-		if ( fsh[f].rustPak ) {
-			if ( fsh[f].handleFiles.file.reader )
-				mohaa_pak_reader_close( fsh[f].handleFiles.file.reader );
-		} else
-#endif
-		{
-			unzCloseCurrentFile( fsh[f].handleFiles.file.z );
-			if ( fsh[f].handleFiles.unique ) {
-				unzClose( fsh[f].handleFiles.file.z );
-			}
+		if ( fsh[f].rustPak && fsh[f].handleFiles.file.reader ) {
+			mohaa_pak_reader_close( fsh[f].handleFiles.file.reader );
 		}
+#else
+		unzCloseCurrentFile( fsh[f].handleFiles.file.z );
+		if ( fsh[f].handleFiles.unique ) {
+			unzClose( fsh[f].handleFiles.file.z );
+		}
+#endif
 		Com_Memset( &fsh[f], 0, sizeof( fsh[f] ) );
 		return;
 	}
@@ -1110,6 +1506,8 @@ fileHandle_t FS_FOpenFileAppend_HomeData( const char *filename ) {
 	fsh[f].handleSync = qfalse;
 	if (!fsh[f].handleFiles.file.o) {
 		f = 0;
+	} else {
+		FS_InvalidateLooseDirCaches( ospath );
 	}
 	return f;
 }
@@ -1149,6 +1547,7 @@ fileHandle_t FS_FCreateOpenPipeFile( const char *filename ) {
 	if( fifo ) {
 		fsh[f].handleFiles.file.o = fifo;
 		fsh[f].handleSync = qfalse;
+		FS_InvalidateLooseDirCaches( ospath );
 	}
 	else
 	{
@@ -1194,6 +1593,8 @@ static fileHandle_t FS_OSPath_FOpenTextFileWrite( const char *ospath, const char
 	fsh[f].handleSync = qfalse;
 	if (!fsh[f].handleFiles.file.o) {
 		f = 0;
+	} else {
+		FS_InvalidateLooseDirCaches( ospath );
 	}
 	return f;
 }
@@ -1360,6 +1761,7 @@ template<bool path> struct FS_NameEqual {
 	}
 };
 
+#ifndef USE_RUST_CORE
 static std::unordered_map<std::string_view, uint64_t, FS_NameHash<true>, FS_NameEqual<true>> fs_pakIndex;
 static unsigned fs_mountedPaks;
 
@@ -1370,16 +1772,6 @@ static uint64_t FS_PakCandidates(const char *name) {
 
 // The caller has already stripped the optional leading separator.
 static fileInPack_t *FS_FindPakFile( pack_t *pak, const char *filename ) {
-#ifdef USE_RUST_CORE
-	if ( pak->rustPak ) {
-		size_t ordinal;
-		if ( filename[0] != '/' && filename[0] != '\\' &&
-			mohaa_pak_find( pak->rustPak, filename, strlen( filename ), &ordinal ) == MOHAA_OK ) {
-			return &pak->buildBuffer[ordinal];
-		}
-		return NULL;
-	}
-#endif
 	const long hash = FS_HashFileName( filename, pak->hashSize );
 	for ( fileInPack_t *entry = pak->hashTable[hash]; entry; entry = entry->next ) {
 		if ( !FS_FilenameCompare( entry->name, filename ) ) {
@@ -1388,11 +1780,81 @@ static fileInPack_t *FS_FindPakFile( pack_t *pak, const char *filename ) {
 	}
 	return NULL;
 }
+#else
+struct FS_CanonQuery {
+	char buf[MAX_ZPATH];
+	size_t len;
+	uint64_t hash;
+	bool valid;
+};
 
-long FS_FOpenFileReadDir(const char *filename, searchpath_t *search, fileHandle_t *file, qboolean uniqueFILE, qboolean unpure, bool wholeFile = false)
+// Canonicalize qpath once (optionally stripping at most one leading '/' or '\\',
+// rejecting any remaining leading separator or ".." / "::", folding '\\' and ':' to '/',
+// and lowercasing ASCII) and compute FNV-1a 64-bit hash matching mohaa-pak.
+static FS_CanonQuery FS_PrepareCanonQuery( const char *filename, bool stripLeadingSep ) {
+	FS_CanonQuery q;
+	q.len = 0;
+	q.hash = 0xcbf29ce484222325ULL;
+	q.valid = false;
+	if ( !filename ) {
+		return q;
+	}
+	if ( stripLeadingSep && ( filename[0] == '/' || filename[0] == '\\' ) ) {
+		filename++;
+	}
+	if ( filename[0] == '/' || filename[0] == '\\' ) {
+		return q;
+	}
+	size_t i = 0;
+	uint64_t h = 0xcbf29ce484222325ULL;
+	while ( filename[i] != '\0' ) {
+		const char raw = filename[i];
+		if ( ( raw == '.' && filename[i + 1] == '.' ) || ( raw == ':' && filename[i + 1] == ':' ) ) {
+			return q;
+		}
+		if ( i >= MAX_ZPATH ) {
+			return q;
+		}
+		unsigned char c = static_cast<unsigned char>( raw );
+		if ( c == '\\' || c == ':' ) {
+			c = '/';
+		} else if ( c >= 'A' && c <= 'Z' ) {
+			c = static_cast<unsigned char>( c + ('a' - 'A') );
+		}
+		q.buf[i] = static_cast<char>( c );
+		h = ( h ^ static_cast<uint64_t>( c ) ) * 0x00000100000001b3ULL;
+		++i;
+	}
+	if ( i == 0 ) {
+		return q;
+	}
+	q.len = i;
+	q.hash = h;
+	q.valid = true;
+	return q;
+}
+
+static bool FS_FindRustPakFile( pack_t *pak, const FS_CanonQuery &query, size_t *outOrdinal, size_t *outSize ) {
+	if ( !pak->rustPak || !query.valid ) {
+		return false;
+	}
+	return mohaa_pak_find_hashed(
+		pak->rustPak, query.buf, query.len, query.hash, outOrdinal, outSize ) == MOHAA_OK;
+}
+#endif
+
+static long FS_FOpenFileReadDirEx(const char *filename, searchpath_t *search, fileHandle_t *file, qboolean uniqueFILE, qboolean unpure, bool wholeFile,
+#ifdef USE_RUST_CORE
+	const FS_CanonQuery *precomputedQuery
+#else
+	const void *
+#endif
+)
 {
 	pack_t		*pak;
+#ifndef USE_RUST_CORE
 	fileInPack_t	*pakFile;
+#endif
 	directory_t	*dir;
 	char		*netpath;
 	FILE		*filep;
@@ -1428,6 +1890,15 @@ long FS_FOpenFileReadDir(const char *filename, searchpath_t *search, fileHandle_
 		return -1;
 	}
 
+#ifdef USE_RUST_CORE
+	FS_CanonQuery localQuery;
+	const FS_CanonQuery *query = precomputedQuery;
+	if ( search->pack && !query ) {
+		localQuery = FS_PrepareCanonQuery( filename, false );
+		query = &localQuery;
+	}
+#endif
+
 	if(file == NULL)
 	{
 		// just wants to see if file is there
@@ -1435,18 +1906,36 @@ long FS_FOpenFileReadDir(const char *filename, searchpath_t *search, fileHandle_
 		// is the element a pak file?
 		if(search->pack)
 		{
+#ifdef USE_RUST_CORE
+			size_t ordinal = 0, entrySize = 0;
+			if ( FS_FindRustPakFile( search->pack, *query, &ordinal, &entrySize ) ) {
+				// Legacy existence queries return a positive result for empty files.
+				return entrySize ? static_cast<long>( entrySize ) : 1;
+			}
+#else
 			pakFile = FS_FindPakFile( search->pack, filename );
 			if ( pakFile ) {
 				// Legacy existence queries return a positive result for empty files.
 				return pakFile->len ? pakFile->len : 1;
 			}
+#endif
 		}
 		else if(search->dir)
 		{
 			dir = search->dir;
 
-			netpath = FS_BuildOSPath(dir->path, dir->gamedir, filename);
-			filep = Sys_FOpen(netpath, "rb");
+			char cachedOsPath[MAX_OSPATH];
+			int cacheHit = FS_LookupLooseDir( dir, filename, cachedOsPath, sizeof(cachedOsPath) );
+			if ( cacheHit < 0 ) {
+				return 0;
+			}
+			netpath = ( cacheHit > 0 ) ? cachedOsPath : FS_BuildOSPath( dir->path, dir->gamedir, filename );
+			filep = Sys_FOpen( netpath, "rb" );
+			if ( !filep && cacheHit > 0 && dir->cache ) {
+				dir->cache->populated = false;
+				netpath = FS_BuildOSPath( dir->path, dir->gamedir, filename );
+				filep = Sys_FOpen( netpath, "rb" );
+			}
 
 			if(filep)
 			{
@@ -1470,10 +1959,18 @@ long FS_FOpenFileReadDir(const char *filename, searchpath_t *search, fileHandle_
 	if(search->pack)
 	{
 		pak = search->pack;
+#ifdef USE_RUST_CORE
+		size_t ordinal = 0, entrySize = 0;
+		if ( (!unpure && !FS_PakIsPure( pak )) || !FS_FindRustPakFile( pak, *query, &ordinal, &entrySize ) ) {
+			*file = 0;
+			return -1;
+		}
+#else
 		if ( (!unpure && !FS_PakIsPure( pak )) || !(pakFile = FS_FindPakFile( pak, filename )) ) {
 			*file = 0;
 			return -1;
 		}
+#endif
 
 		// Shaders, configs and other files loaded from every PK3 do not count as general references.
 		len = strlen(filename);
@@ -1499,41 +1996,34 @@ long FS_FOpenFileReadDir(const char *filename, searchpath_t *search, fileHandle_
 		if(strstr(filename, "ui.qvm"))
 			pak->referenced |= FS_UI_REF;
 
-		long fileLength = pakFile->len;
 		fileHandleData_t &handle = fsh[*file];
 		Q_strncpyz( handle.name, filename, sizeof(handle.name) );
 #ifdef USE_RUST_CORE
-		if ( pak->rustPak ) {
-			const size_t ordinal = pakFile - pak->buildBuffer;
-			mohaa_pak_entry_t entry;
-			const auto status = wholeFile
-				? mohaa_pak_entry_info( pak->rustPak, ordinal, &entry )
-				: mohaa_pak_reader_open( pak->rustPak, ordinal, &handle.handleFiles.file.reader );
+		long fileLength = static_cast<long>( entrySize );
+		if ( !wholeFile ) {
+			const auto status = mohaa_pak_reader_open( pak->rustPak, ordinal, &handle.handleFiles.file.reader );
 			if ( status != MOHAA_OK ) {
 				Com_Memset( &handle, 0, sizeof(handle) );
 				*file = 0;
 				Com_Error( ERR_DROP, "Couldn't open %s in %s (PK3 status %d)", filename, pak->pakFilename, status );
 				return -1;
 			}
-			if ( wholeFile ) {
-				fileLength = entry.uncompressed_size;  // validated to fit int at mount
-			}
-			handle.rustPak = pak->rustPak;
-			handle.rustOrdinal = ordinal;
-		} else
-#endif
-		{
-			if ( uniqueFILE ) {
-				handle.handleFiles.file.z = unzOpen( pak->pakFilename );
-				if ( !handle.handleFiles.file.z )
-					Com_Error( ERR_FATAL, "Couldn't open %s", pak->pakFilename );
-			} else {
-				handle.handleFiles.file.z = pak->handle;
-			}
-			unzSetOffset( handle.handleFiles.file.z, pakFile->pos );
-			unzOpenCurrentFile( handle.handleFiles.file.z );
-			handle.zipFilePos = pakFile->pos;
 		}
+		handle.rustPak = pak->rustPak;
+		handle.rustOrdinal = ordinal;
+#else
+		long fileLength = pakFile->len;
+		if ( uniqueFILE ) {
+			handle.handleFiles.file.z = unzOpen( pak->pakFilename );
+			if ( !handle.handleFiles.file.z )
+				Com_Error( ERR_FATAL, "Couldn't open %s", pak->pakFilename );
+		} else {
+			handle.handleFiles.file.z = pak->handle;
+		}
+		unzSetOffset( handle.handleFiles.file.z, pakFile->pos );
+		unzOpenCurrentFile( handle.handleFiles.file.z );
+		handle.zipFilePos = pakFile->pos;
+#endif
 		handle.zipFile = qtrue;
 		handle.zipFileLen = fileLength;
 
@@ -1573,8 +2063,19 @@ long FS_FOpenFileReadDir(const char *filename, searchpath_t *search, fileHandle_
 
 		dir = search->dir;
 
-		netpath = FS_BuildOSPath(dir->path, dir->gamedir, filename);
-		filep = Sys_FOpen(netpath, "rb");
+		char cachedOsPath[MAX_OSPATH];
+		int cacheHit = FS_LookupLooseDir( dir, filename, cachedOsPath, sizeof(cachedOsPath) );
+		if ( cacheHit < 0 ) {
+			*file = 0;
+			return -1;
+		}
+		netpath = ( cacheHit > 0 ) ? cachedOsPath : FS_BuildOSPath( dir->path, dir->gamedir, filename );
+		filep = Sys_FOpen( netpath, "rb" );
+		if ( filep == NULL && cacheHit > 0 && dir->cache ) {
+			dir->cache->populated = false;
+			netpath = FS_BuildOSPath( dir->path, dir->gamedir, filename );
+			filep = Sys_FOpen( netpath, "rb" );
+		}
 
 		if (filep == NULL)
 		{
@@ -1599,6 +2100,11 @@ long FS_FOpenFileReadDir(const char *filename, searchpath_t *search, fileHandle_
 	return -1;
 }
 
+long FS_FOpenFileReadDir(const char *filename, searchpath_t *search, fileHandle_t *file, qboolean uniqueFILE, qboolean unpure, bool wholeFile = false)
+{
+	return FS_FOpenFileReadDirEx(filename, search, file, uniqueFILE, unpure, wholeFile, nullptr);
+}
+
 /*
 ===========
 FS_FOpenFileRead
@@ -1619,15 +2125,26 @@ static long FS_OpenRead(const char *filename, fileHandle_t *file, qboolean uniqu
 		Com_Error(ERR_FATAL, "Filesystem call made without initialization");
 
 	isLocalConfig = !strcmp(filename, "autoexec.cfg") || !strcmp(filename, Q3CONFIG_CFG);
+#ifdef USE_RUST_CORE
+	const FS_CanonQuery query = isLocalConfig ? FS_CanonQuery{{}, 0, 0, false} : FS_PrepareCanonQuery(filename, true);
+#else
 	const char *qpath = filename + (filename[0] == '/' || filename[0] == '\\');
 	const uint64_t candidates = isLocalConfig ? 0 : FS_PakCandidates(qpath);
+#endif
 	for(search = fs_searchpaths; search; search = search->next)
 	{
 		// autoexec.cfg and q3config.cfg can only be loaded outside of pk3 files.
+#ifdef USE_RUST_CORE
+		if (search->pack && (isLocalConfig || !query.valid))
+			continue;
+
+		len = FS_FOpenFileReadDirEx(filename, search, file, uniqueFILE, qfalse, wholeFile, &query);
+#else
 		if (search->pack && !(search->pack->lookupBit & candidates))
 			continue;
 
-		len = FS_FOpenFileReadDir(filename, search, file, uniqueFILE, qfalse, wholeFile);
+		len = FS_FOpenFileReadDirEx(filename, search, file, uniqueFILE, qfalse, wholeFile, nullptr);
+#endif
 
 		if(file == NULL)
 		{
@@ -1711,20 +2228,19 @@ size_t FS_Read( void *buffer, size_t len, fileHandle_t f ) {
 		return len;
 	} else {
 #ifdef USE_RUST_CORE
-		if ( fsh[f].rustPak ) {
-			size_t count;
-			const auto status = mohaa_pak_reader_read( fsh[f].handleFiles.file.reader, buf, len, &count );
-			if ( status != MOHAA_OK ) {
-				char failedName[MAX_ZPATH];
-				Q_strncpyz( failedName, fsh[f].name, sizeof(failedName) );
-				FS_FCloseFile( f );
-				Com_Error( ERR_DROP, "Couldn't read %s (PK3 status %d)", failedName, status );
-				return 0;
-			}
-			return count;
+		size_t count;
+		const auto status = mohaa_pak_reader_read( fsh[f].handleFiles.file.reader, buf, len, &count );
+		if ( status != MOHAA_OK ) {
+			char failedName[MAX_ZPATH];
+			Q_strncpyz( failedName, fsh[f].name, sizeof(failedName) );
+			FS_FCloseFile( f );
+			Com_Error( ERR_DROP, "Couldn't read %s (PK3 status %d)", failedName, status );
+			return 0;
 		}
-#endif
+		return count;
+#else
 		return unzReadCurrentFile(fsh[f].handleFiles.file.z, buffer, ( unsigned int )len);
+#endif
 	}
 }
 
@@ -1808,30 +2324,28 @@ int FS_Seek( fileHandle_t f, long offset, int origin ) {
 
 	if (fsh[f].zipFile == qtrue) {
 #ifdef USE_RUST_CORE
-		if ( fsh[f].rustPak ) {
-			const long length = fsh[f].zipFileLen;
-			long base;
-			switch ( origin ) {
-			case FS_SEEK_SET: base = 0; break;
-			case FS_SEEK_CUR: base = FS_FTell( f ); break;
-			case FS_SEEK_END: base = length; break;
-			default:
-				Com_Error( ERR_FATAL, "Bad origin in FS_Seek" );
-				return -1;
-			}
-			// Saturate before adding so even LONG_MIN and LONG_MAX are safe.
-			const long target = offset < -base ? 0 : offset > length - base ? length : base + offset;
-			const auto status = mohaa_pak_reader_seek_abs( fsh[f].handleFiles.file.reader, target );
-			if ( status != MOHAA_OK ) {
-				char failedName[MAX_ZPATH];
-				Q_strncpyz( failedName, fsh[f].name, sizeof(failedName) );
-				FS_FCloseFile( f );
-				Com_Error( ERR_DROP, "Couldn't seek %s (PK3 status %d)", failedName, status );
-				return -1;
-			}
-			return offset;
+		const long length = fsh[f].zipFileLen;
+		long base;
+		switch ( origin ) {
+		case FS_SEEK_SET: base = 0; break;
+		case FS_SEEK_CUR: base = FS_FTell( f ); break;
+		case FS_SEEK_END: base = length; break;
+		default:
+			Com_Error( ERR_FATAL, "Bad origin in FS_Seek" );
+			return -1;
 		}
-#endif
+		// Saturate before adding so even LONG_MIN and LONG_MAX are safe.
+		const long target = offset < -base ? 0 : offset > length - base ? length : base + offset;
+		const auto status = mohaa_pak_reader_seek_abs( fsh[f].handleFiles.file.reader, target );
+		if ( status != MOHAA_OK ) {
+			char failedName[MAX_ZPATH];
+			Q_strncpyz( failedName, fsh[f].name, sizeof(failedName) );
+			FS_FCloseFile( f );
+			Com_Error( ERR_DROP, "Couldn't seek %s (PK3 status %d)", failedName, status );
+			return -1;
+		}
+		return offset;
+#else
 		//FIXME: this is really, really crappy
 		//(but better than what was here before)
 		byte	buffer[PK3_SEEK_BUFFER_SIZE];
@@ -1890,6 +2404,7 @@ int FS_Seek( fileHandle_t f, long offset, int origin ) {
 				Com_Error( ERR_FATAL, "Bad origin in FS_Seek" );
 				return -1;
 		}
+#endif
 	} else {
 		FILE *file;
 		file = FS_FileForHandle(f);
@@ -1949,6 +2464,22 @@ int	FS_FileIsInPAK(const char *filename, int *pChecksum ) {
 	// search through the path, one element at a time
 	//
 
+#ifdef USE_RUST_CORE
+	const FS_CanonQuery query = FS_PrepareCanonQuery(filename, false);
+	if ( !query.valid ) {
+		return -1;
+	}
+	for ( search = fs_searchpaths ; search ; search = search->next ) {
+		pack_t *pak = search->pack;
+		size_t ordinal = 0;
+		if ( pak && FS_PakIsPure( pak ) && FS_FindRustPakFile( pak, query, &ordinal, nullptr ) ) {
+			if ( pChecksum ) {
+				*pChecksum = pak->pure_checksum;
+			}
+			return 1;
+		}
+	}
+#else
 	const uint64_t candidates = FS_PakCandidates(filename);
 	for ( search = fs_searchpaths ; search ; search = search->next ) {
 		pack_t *pak = search->pack;
@@ -1959,6 +2490,7 @@ int	FS_FileIsInPAK(const char *filename, int *pChecksum ) {
 			return 1;
 		}
 	}
+#endif
 	return -1;
 }
 
@@ -2172,6 +2704,7 @@ const char *FS_PrepFileWrite( const char *filename ) {
 	Com_sprintf( ospath, sizeof( ospath ), "%s/%s", fs_gamedir, filename );
 	FS_ReplaceSeparators( ospath );
 	FS_CreatePath( ospath );
+	FS_InvalidateLooseDirCaches( nullptr );
 	return ospath;
 }
 
@@ -2245,65 +2778,69 @@ of a zip file.
 =================
 */
 #ifdef USE_RUST_CORE
-static pack_t *FS_LoadRustZipFile( const char *zipfile, const char *basename ) {
-	mohaa_pak_t *archive;
-	const auto status = mohaa_pak_open( zipfile, strlen( zipfile ), &archive );
-	if ( status != MOHAA_OK ) {
-		Com_DPrintf( "Rust PK3 reader declined %s (status %d)\n", zipfile, status );
-		return NULL;
+static size_t FS_GetPakCacheDir( char *out, size_t outSize ) {
+	if ( !fs_homestatepath || !fs_homestatepath->string[0] || outSize == 0 ) {
+		if ( outSize > 0 ) {
+			out[0] = '\0';
+		}
+		return 0;
 	}
+	int n = Com_sprintf( out, outSize, "%s%ccache", fs_homestatepath->string, PATH_SEP );
+	return n > 0 ? static_cast<size_t>( n ) : 0;
+}
 
-	size_t count;
-	uint32_t checksum, pureChecksum;
-	if ( mohaa_pak_entry_count( archive, &count ) != MOHAA_OK ||
-		count > INT_MAX / sizeof(fileInPack_t) ||
-		mohaa_pak_checksum( archive, &checksum ) != MOHAA_OK ||
-		mohaa_pak_pure_checksum( archive, fs_checksumFeed, &pureChecksum ) != MOHAA_OK ) {
+static pack_t *FS_WrapRustPak(
+	mohaa_pak_t *archive,
+	const char *zipfile,
+	const char *basename,
+	bool hasStat,
+	uint64_t fileSize,
+	int64_t mtimeSec,
+	uint32_t mtimeNsec )
+{
+	mohaa_pak_summary_t summary;
+	if ( mohaa_pak_summary( archive, static_cast<uint32_t>( fs_checksumFeed ), &summary ) != MOHAA_OK ||
+		summary.entry_count > static_cast<size_t>( INT_MAX ) ||
+		summary.max_uncompressed_size >= static_cast<uint32_t>( INT_MAX ) ||
+		summary.max_name_len >= MAX_ZPATH ) {
 		mohaa_pak_free( archive );
 		return NULL;
 	}
 
-	size_t bytes = count * sizeof(fileInPack_t);
-	for ( size_t i = 0; i < count; ++i ) {
-		mohaa_pak_entry_t entry;
-		if ( mohaa_pak_entry_info( archive, i, &entry ) != MOHAA_OK ||
-			entry.uncompressed_size >= INT_MAX || entry.name_len >= MAX_ZPATH ||
-			entry.name_len >= INT_MAX - bytes ) {
-			mohaa_pak_free( archive );
-			return NULL;
-		}
-		bytes += entry.name_len + 1;
-	}
-
 	auto *pack = static_cast<pack_t *>( Z_Malloc( sizeof(pack_t) ) );
 	pack->rustPak = archive;
-	pack->numfiles = count;
-	pack->checksum = checksum;
-	pack->pure_checksum = pureChecksum;
+	pack->numfiles = static_cast<int>( summary.entry_count );
+	pack->checksum = summary.checksum;
+	pack->pure_checksum = static_cast<int>( summary.pure_checksum );
+	if ( hasStat ) {
+		pack->fileSize = fileSize;
+		pack->mtimeSec = mtimeSec;
+		pack->mtimeNsec = mtimeNsec;
+	} else {
+		FS_StatFile( zipfile, &pack->fileSize, &pack->mtimeSec, &pack->mtimeNsec );
+	}
 	Q_strncpyz( pack->pakFilename, zipfile, sizeof(pack->pakFilename) );
 	Q_strncpyz( pack->pakBasename, basename, sizeof(pack->pakBasename) );
 	const size_t basenameLen = strlen( pack->pakBasename );
 	if ( basenameLen > 4 && !Q_stricmp( pack->pakBasename + basenameLen - 4, ".pk3" ) ) {
 		pack->pakBasename[basenameLen - 4] = '\0';
 	}
-
-	pack->buildBuffer = static_cast<fileInPack_t *>( Z_Malloc( bytes ? bytes : 1 ) );
-	char *name = reinterpret_cast<char *>( pack->buildBuffer + count );
-	for ( size_t i = 0; i < count; ++i ) {
-		mohaa_pak_entry_t entry;
-		if ( mohaa_pak_entry_info( archive, i, &entry ) != MOHAA_OK ) {
-			Z_Free( pack->buildBuffer );
-			Z_Free( pack );
-			mohaa_pak_free( archive );
-			return NULL;
-		}
-		pack->buildBuffer[i].name = name;
-		pack->buildBuffer[i].len = entry.uncompressed_size;
-		Com_Memcpy( name, entry.name, entry.name_len );
-		name[entry.name_len] = '\0';
-		name += entry.name_len + 1;
-	}
 	return pack;
+}
+
+static pack_t *FS_LoadRustZipFile( const char *zipfile, const char *basename ) {
+	char cacheDir[MAX_OSPATH];
+	const size_t cacheDirLen = FS_GetPakCacheDir( cacheDir, sizeof(cacheDir) );
+	mohaa_pak_t *archive = NULL;
+	const auto status = mohaa_pak_open_indexed(
+		zipfile, strlen( zipfile ),
+		cacheDirLen ? cacheDir : NULL, cacheDirLen,
+		&archive );
+	if ( status != MOHAA_OK ) {
+		Com_DPrintf( "Rust PK3 reader declined %s (status %d)\n", zipfile, status );
+		return NULL;
+	}
+	return FS_WrapRustPak( archive, zipfile, basename, false, 0, 0, 0 );
 }
 #endif
 
@@ -2312,7 +2849,7 @@ static pack_t *FS_LoadZipFile( const char *zipfile, const char *basename )
 #ifdef USE_RUST_CORE
 	// Do not fall back to legacy minizip on rejected/corrupt archives.
 	return FS_LoadRustZipFile( zipfile, basename );
-#endif
+#else
 	fileInPack_t	*buildBuffer;
 	pack_t			*pack;
 	unzFile			uf;
@@ -2381,6 +2918,7 @@ static pack_t *FS_LoadZipFile( const char *zipfile, const char *basename )
 
 	pack->handle = uf;
 	pack->numfiles = gi.number_entry;
+	FS_StatFile( zipfile, &pack->fileSize, &pack->mtimeSec, &pack->mtimeNsec );
 	unzGoToFirstFile(uf);
 
 	for (i = 0; i < gi.number_entry; i++)
@@ -2424,6 +2962,7 @@ static pack_t *FS_LoadZipFile( const char *zipfile, const char *basename )
 
 	pack->buildBuffer = buildBuffer;
 	return pack;
+#endif
 }
 
 /*
@@ -2439,12 +2978,11 @@ static void FS_FreePak(pack_t *thepak)
 #ifdef USE_RUST_CORE
 	if ( thepak->rustPak ) {
 		mohaa_pak_free( thepak->rustPak );
-	} else
-#endif
-	{
-		unzClose(thepak->handle);
 	}
+#else
+	unzClose(thepak->handle);
 	Z_Free(thepak->buildBuffer);
+#endif
 	Z_Free(thepak);
 }
 
@@ -2549,7 +3087,9 @@ char **FS_ListFilteredFiles( const char *path, const char *extension, const char
 	int				extensionLength;
 	int				length, pathDepth, temp;
 	pack_t			*pak;
+#ifndef USE_RUST_CORE
 	fileInPack_t	*buildBuffer;
+#endif
 	char			zpath[MAX_ZPATH];
 	qboolean		bDirSearch;
 	const char		*pExtToken;
@@ -2603,8 +3143,86 @@ char **FS_ListFilteredFiles( const char *path, const char *extension, const char
 					continue;
 				}
 
-				// look through all the pak file elements
+				// look through matching pak file elements
 				pak = search->pack;
+#ifdef USE_RUST_CORE
+				if ( pak->rustPak ) {
+					bool cleanDir = pathLength > 0 && path[0] != '/' && path[0] != '\\';
+					if ( cleanDir ) {
+						for ( int k = 0; k < pathLength; ++k ) {
+							if ( path[k] == '\\' || path[k] == ':' ||
+								( path[k] == '/' && k + 1 < pathLength && path[k + 1] == '/' ) ) {
+								cleanDir = false;
+								break;
+							}
+						}
+					}
+					const char *queryDir = cleanDir ? path : "";
+					const size_t queryDirLen = cleanDir ? static_cast<size_t>( pathLength ) : 0;
+					const int32_t allowSubs = ( !cleanDir || ( wantSubs && !bDirSearch ) ) ? 1 : 0;
+
+					mohaa_pak_dir_entry_t stackEntries[512];
+					std::vector<mohaa_pak_dir_entry_t> heapEntries;
+					mohaa_pak_dir_entry_t *entries = stackEntries;
+					size_t matchCount = 0;
+
+					mohaa_status_t st = mohaa_pak_list_dir(
+						pak->rustPak, queryDir, queryDirLen, allowSubs,
+						stackEntries, ARRAY_LEN( stackEntries ), &matchCount );
+					if ( st == MOHAA_ERR_CAPACITY && matchCount > 0 ) {
+						heapEntries.resize( matchCount );
+						entries = heapEntries.data();
+						st = mohaa_pak_list_dir(
+							pak->rustPak, queryDir, queryDirLen, allowSubs,
+							entries, heapEntries.size(), &matchCount );
+					}
+					if ( st == MOHAA_OK ) {
+						for ( size_t idx = 0; idx < matchCount && nfiles < MAX_FOUND_FILES - 1; ++idx ) {
+							const char *name = entries[idx].name;
+							int zpathLen, depth;
+
+							zpathLen = FS_ReturnPath( name, zpath, &depth );
+							if ( pathLength > (zpathLen + 1) || Q_stricmpn( name, path, pathLength ) || ((!wantSubs || bDirSearch) && depth - pathDepth != 1) ) {
+								continue;
+							}
+
+							if ( filter ) {
+								if ( zpathLen ) {
+									strcpy( zpath, name + zpathLen + 1 );
+								} else {
+									strcpy( zpath, name );
+								}
+								if ( !Com_FilterPath( filter, zpath, qfalse ) ) {
+									continue;
+								}
+								nfiles = FS_AddFileToList( zpath, list, nfiles, seen );
+							} else {
+								length = static_cast<int>( entries[idx].name_len );
+								if ( length < extensionLength ) {
+									continue;
+								}
+								if ( Q_stricmp( name + length - extensionLength, currentExtension ) ) {
+									continue;
+								}
+								temp = pathLength;
+								if ( pathLength ) {
+									temp++; // include the '/'
+								}
+								if ( temp > length || ( bDirSearch && temp == length ) ) {
+									continue;
+								}
+								if ( bDirSearch ) {
+									strcpy( zpath, name + temp );
+									zpath[length - temp - 1] = 0;
+									nfiles = FS_AddFileToList( zpath, list, nfiles, seen );
+								} else {
+									nfiles = FS_AddFileToList( name + temp, list, nfiles, seen );
+								}
+							}
+						}
+					}
+				}
+#else
 				buildBuffer = pak->buildBuffer;
 				for (i = 0; i < pak->numfiles; i++) {
 					char	*name;
@@ -2661,6 +3279,7 @@ char **FS_ListFilteredFiles( const char *path, const char *extension, const char
 						}
 					}
 				}
+#endif
 			} else if (search->dir) { // scan for files in the filesystem
 				char	*netpath;
 				int		numSysFiles;
@@ -3071,26 +3690,12 @@ FS_SortFileList
 ================
 */
 void FS_SortFileList(char **filelist, int numfiles) {
-	int i, j, k, numsortedfiles;
-	char **sortedlist;
-
-	sortedlist = (char**)Z_Malloc( ( numfiles + 1 ) * sizeof( *sortedlist ) );
-	sortedlist[0] = NULL;
-	numsortedfiles = 0;
-	for (i = 0; i < numfiles; i++) {
-		for (j = 0; j < numsortedfiles; j++) {
-			if (FS_PathCmp(filelist[i], sortedlist[j]) < 0) {
-				break;
-			}
-		}
-		for (k = numsortedfiles; k > j; k--) {
-			sortedlist[k] = sortedlist[k-1];
-		}
-		sortedlist[j] = filelist[i];
-		numsortedfiles++;
+	if ( !filelist || numfiles <= 1 ) {
+		return;
 	}
-	Com_Memcpy(filelist, sortedlist, numfiles * sizeof( *filelist ) );
-	Z_Free(sortedlist);
+	std::sort( filelist, filelist + numfiles, []( const char *a, const char *b ) {
+		return FS_PathCmp( a, b ) < 0;
+	} );
 }
 
 /*
@@ -3274,6 +3879,118 @@ static void FS_SortOriginalPaks(char **pakfiles, int numfiles, const char** orig
 	}
 }
 
+struct FS_MountedGameDir {
+	std::string path;
+	std::string dir;
+	std::string curpath;
+};
+
+struct FS_PakFileIdentity {
+	std::string path;
+	bool statOk = false;
+	uint64_t size = 0;
+	int64_t mtimeSec = 0;
+	uint32_t mtimeNsec = 0;
+
+	bool operator==( const FS_PakFileIdentity &other ) const {
+		return statOk == other.statOk &&
+			size == other.size &&
+			mtimeSec == other.mtimeSec &&
+			mtimeNsec == other.mtimeNsec &&
+			path == other.path;
+	}
+	bool operator!=( const FS_PakFileIdentity &other ) const {
+		return !( *this == other );
+	}
+};
+
+struct FS_MountedSnapshot {
+	bool valid = false;
+	bool mountedWithServerPaks = false;
+	std::string fsHomePath;
+	std::string fsHomeConfigPath;
+	std::string fsHomeDataPath;
+	std::string fsHomeStatePath;
+	std::string fsBasePath;
+	std::string fsAppPath;
+	std::string fsSteamPath;
+	std::string fsGogPath;
+	std::string fsMicrosoftStorePath;
+	std::string comBaseGame;
+	std::string fsBaseGame;
+	std::string fsGame;
+	std::string fsRestrict;
+	std::vector<FS_MountedGameDir> gameDirs;
+	std::vector<FS_PakFileIdentity> paks;
+	std::vector<std::string> pakDirs;
+};
+
+static FS_MountedSnapshot fs_mountedSnapshot;
+
+struct FS_Hash128 {
+	uint64_t h1 = 0xcbf29ce484222325ULL;
+	uint64_t h2 = 0x84222325cbf29ce4ULL;
+
+	void mixBytes( const void *data, size_t len ) {
+		const auto *p = static_cast<const uint8_t *>( data );
+		for ( size_t i = 0; i < len; ++i ) {
+			h1 = ( h1 ^ p[i] ) * 0x00000100000001b3ULL;
+			h2 = ( h2 ^ static_cast<uint64_t>( p[i] ^ 0x5au ) ) * 0x9e3779b185ebca87ULL;
+			h2 ^= h2 >> 31;
+		}
+	}
+
+	void mixStr( const char *s ) {
+		if ( s ) {
+			mixBytes( s, strlen( s ) );
+		}
+		const uint8_t sep = 0xff;
+		mixBytes( &sep, 1 );
+	}
+
+	void mixU64( uint64_t v ) {
+		uint8_t le[8];
+		for ( int i = 0; i < 8; ++i ) {
+			le[i] = static_cast<uint8_t>( ( v >> ( i * 8 ) ) & 0xffu );
+		}
+		mixBytes( le, sizeof( le ) );
+	}
+};
+
+static void FS_UpdatePakManifestHash( void ) {
+	FS_Hash128 hasher;
+	hasher.mixStr( com_basegame ? com_basegame->string : "" );
+	hasher.mixStr( fs_basegame ? fs_basegame->string : "" );
+	hasher.mixStr( fs_gamedirvar ? fs_gamedirvar->string : "" );
+	hasher.mixStr( fs_restrict ? fs_restrict->string : "" );
+
+	for ( searchpath_t *s = fs_searchpaths; s; s = s->next ) {
+		if ( s->pack ) {
+			const uint8_t tag = 'P';
+			hasher.mixBytes( &tag, 1 );
+			hasher.mixStr( s->pack->pakFilename );
+			hasher.mixU64( static_cast<uint64_t>( s->pack->checksum ) );
+			hasher.mixU64( static_cast<uint64_t>( s->pack->numfiles ) );
+			hasher.mixU64( s->pack->fileSize );
+			hasher.mixU64( static_cast<uint64_t>( s->pack->mtimeSec ) );
+			hasher.mixU64( static_cast<uint64_t>( s->pack->mtimeNsec ) );
+			const uint8_t pure = FS_PakIsPure( s->pack ) ? 1 : 0;
+			hasher.mixBytes( &pure, 1 );
+		} else if ( s->dir ) {
+			const uint8_t tag = 'D';
+			hasher.mixBytes( &tag, 1 );
+			hasher.mixStr( s->dir->gamedir );
+		}
+	}
+
+	char hashHex[33];
+	Com_sprintf( hashHex, sizeof( hashHex ), "%016llx%016llx",
+		static_cast<unsigned long long>( hasher.h1 ),
+		static_cast<unsigned long long>( hasher.h2 ) );
+	Cvar_Get( "fs_pak_manifest_hash", hashHex, CVAR_ROM );
+	Cvar_Set( "fs_pak_manifest_hash", hashHex );
+}
+
 /*
 ================
 FS_AddGameDirectory
@@ -3310,11 +4027,12 @@ void FS_AddGameDirectory(const char *path, const char *dir) {
 
 	// find all pak files in this directory
 	Q_strncpyz(curpath, FS_BaseDir_BuildOSPath(path, dir), sizeof(curpath));
+	fs_mountedSnapshot.gameDirs.push_back( FS_MountedGameDir{ path, dir, curpath } );
 
 	// Get .pk3 files
 	pakfiles = Sys_ListFiles(curpath, ".pk3", NULL, &numfiles, qfalse);
 
-	if ( pakfiles ) {
+	if ( pakfiles && numfiles > 1 ) {
 		qsort( pakfiles, numfiles, sizeof(char*), paksort );
 	}
 
@@ -3325,8 +4043,39 @@ void FS_AddGameDirectory(const char *path, const char *dir) {
 		// Get top level directories (we'll filter them later since the Sys_ListFiles filtering is terrible)
 		pakdirs = Sys_ListFiles(curpath, "/", NULL, &numdirs, qfalse);
 
-		qsort( pakdirs, numdirs, sizeof(char *), paksort );
+		if ( pakdirs && numdirs > 1 ) {
+			qsort( pakdirs, numdirs, sizeof(char *), paksort );
+		}
 	}
+
+	// Collect full OS paths and stat metadata for every candidate .pk3 in this directory.
+	std::vector<FS_PakFileIdentity> dirPakIds;
+	dirPakIds.reserve( numfiles > 0 ? static_cast<size_t>( numfiles ) : 0 );
+	for ( int idx = 0; idx < numfiles; ++idx ) {
+		FS_PakFileIdentity id;
+		id.path = FS_BuildOSPath( path, dir, pakfiles[idx] );
+		id.statOk = FS_StatFile( id.path.c_str(), &id.size, &id.mtimeSec, &id.mtimeNsec );
+		fs_mountedSnapshot.paks.push_back( id );
+		dirPakIds.push_back( std::move( id ) );
+	}
+
+#ifdef USE_RUST_CORE
+	std::vector<mohaa_pak_t *> batchPaks( numfiles > 0 ? static_cast<size_t>( numfiles ) : 0, NULL );
+	std::vector<mohaa_status_t> batchStatuses( numfiles > 0 ? static_cast<size_t>( numfiles ) : 0, MOHAA_OK );
+	if ( numfiles > 0 ) {
+		char cacheDir[MAX_OSPATH];
+		const size_t cacheDirLen = FS_GetPakCacheDir( cacheDir, sizeof(cacheDir) );
+		std::vector<mohaa_pak_path_t> batchSpecs( static_cast<size_t>( numfiles ) );
+		for ( int idx = 0; idx < numfiles; ++idx ) {
+			batchSpecs[idx].path = dirPakIds[idx].path.c_str();
+			batchSpecs[idx].path_len = dirPakIds[idx].path.size();
+		}
+		mohaa_pak_open_indexed_batch(
+			batchSpecs.data(), batchSpecs.size(),
+			cacheDirLen ? cacheDir : NULL, cacheDirLen,
+			batchPaks.data(), batchStatuses.data() );
+	}
+#endif
 
 	pakfilesi = 0;
 	pakdirsi = 0;
@@ -3352,21 +4101,37 @@ void FS_AddGameDirectory(const char *path, const char *dir) {
 
 		if (pakwhich) {
 			// The next .pk3 file is before the next .pk3dir
-			pakfile = FS_BuildOSPath(path, dir, pakfiles[pakfilesi]);
-			if ((pak = FS_LoadZipFile(pakfile, pakfiles[pakfilesi])) == 0) {
+			const FS_PakFileIdentity &id = dirPakIds[pakfilesi];
+#ifdef USE_RUST_CORE
+			if ( !batchPaks[pakfilesi] ) {
+				Com_DPrintf( "Rust PK3 reader declined %s (status %d)\n", id.path.c_str(), batchStatuses[pakfilesi] );
+				pakfilesi++;
+				continue;
+			}
+			pak = FS_WrapRustPak(
+				batchPaks[pakfilesi], id.path.c_str(), pakfiles[pakfilesi],
+				id.statOk, id.size, id.mtimeSec, id.mtimeNsec );
+			batchPaks[pakfilesi] = NULL;
+			if ( !pak ) {
+				pakfilesi++;
+				continue;
+			}
+#else
+			if ((pak = FS_LoadZipFile(id.path.c_str(), pakfiles[pakfilesi])) == 0) {
 				// This isn't a .pk3! Next!
 				pakfilesi++;
 				continue;
 			}
+			pak->lookupBit = uint64_t(1) << (fs_mountedPaks++ % 64);
+			for (int i = 0; i < pak->numfiles; ++i) {
+				fs_pakIndex[pak->buildBuffer[i].name] |= pak->lookupBit;
+			}
+#endif
 
 			Q_strncpyz(pak->pakPathname, curpath, sizeof(pak->pakPathname));
 			// store the game name for downloading
 			Q_strncpyz(pak->pakGamename, dir, sizeof(pak->pakGamename));
 
-			pak->lookupBit = uint64_t(1) << (fs_mountedPaks++ % 64);
-			for (int i = 0; i < pak->numfiles; ++i) {
-				fs_pakIndex[pak->buildBuffer[i].name] |= pak->lookupBit;
-			}
 			fs_packFiles += pak->numfiles;
 
 			search = (searchpath_t*)Z_Malloc(sizeof(searchpath_t));
@@ -3387,10 +4152,12 @@ void FS_AddGameDirectory(const char *path, const char *dir) {
 			}
 
 			pakfile = FS_BuildOSPath(path, dir, pakdirs[pakdirsi]);
+			fs_mountedSnapshot.pakDirs.emplace_back( pakfile );
 
 			// add the directory to the search path
 			search = (searchpath_t*)Z_Malloc(sizeof(searchpath_t));
 			search->dir = (directory_t*)Z_Malloc(sizeof(*search->dir));
+			search->dir->cache = nullptr;
 
 			Q_strncpyz(search->dir->path, curpath, sizeof(search->dir->path));	// c:\quake3\baseq3
 			Q_strncpyz(search->dir->fullpath, pakfile, sizeof(search->dir->fullpath));	// c:\quake3\baseq3\mypak.pk3dir
@@ -3412,6 +4179,7 @@ void FS_AddGameDirectory(const char *path, const char *dir) {
 	//
 	search = (searchpath_t*)Z_Malloc (sizeof(searchpath_t));
 	search->dir = (directory_t*)Z_Malloc( sizeof( *search->dir ) );
+	search->dir->cache = nullptr;
 
 	Q_strncpyz(search->dir->path, path, sizeof(search->dir->path));
 	Q_strncpyz(search->dir->fullpath, curpath, sizeof(search->dir->fullpath));
@@ -3641,9 +4409,12 @@ void FS_Shutdown( qboolean closemfp ) {
 		}
 	}
 
+#ifndef USE_RUST_CORE
 	fs_pakIndex.clear();
 	fs_mountedPaks = 0;
+#endif
 	fs_packFiles = 0;
+	fs_mountedSnapshot = FS_MountedSnapshot{};
 
 	// free everything
 	for ( p = fs_searchpaths ; p ; p = next ) {
@@ -3653,6 +4424,8 @@ void FS_Shutdown( qboolean closemfp ) {
 			FS_FreePak( p->pack );
 		}
 		if ( p->dir ) {
+			delete p->dir->cache;
+			p->dir->cache = nullptr;
 			Z_Free( p->dir );
 		}
 		Z_Free( p );
@@ -3715,6 +4488,9 @@ static void FS_ReorderPurePaks( void )
 			}
 			p_previous = &s->next;
 		}
+	}
+	if ( fs_reordered ) {
+		FS_UpdatePakManifestHash();
 	}
 }
 
@@ -3829,6 +4605,8 @@ static void FS_Startup(const char* gameName)
 	FS_CreatePath(fs_homeconfigpath->string);
 	FS_CreatePath(fs_homedatapath->string);
 	FS_CreatePath(fs_homestatepath->string);
+
+	fs_mountedSnapshot = FS_MountedSnapshot{};
 	FS_AddGameDirectories(gameName);
 
 	// check for additional base game so mods can be based upon other mods
@@ -3840,6 +4618,22 @@ static void FS_Startup(const char* gameName)
 	if ( fs_gamedirvar->string[0] && Q_stricmp( fs_gamedirvar->string, gameName ) ) {
 		FS_AddGameDirectories(fs_gamedirvar->string);
 	}
+
+	fs_mountedSnapshot.mountedWithServerPaks = ( fs_numServerPaks != 0 );
+	fs_mountedSnapshot.fsHomePath = fs_homepath->string;
+	fs_mountedSnapshot.fsHomeConfigPath = fs_homeconfigpath->string;
+	fs_mountedSnapshot.fsHomeDataPath = fs_homedatapath->string;
+	fs_mountedSnapshot.fsHomeStatePath = fs_homestatepath->string;
+	fs_mountedSnapshot.fsBasePath = fs_basepath->string;
+	fs_mountedSnapshot.fsAppPath = fs_apppath ? fs_apppath->string : "";
+	fs_mountedSnapshot.fsSteamPath = fs_steampath->string;
+	fs_mountedSnapshot.fsGogPath = fs_gogpath->string;
+	fs_mountedSnapshot.fsMicrosoftStorePath = fs_microsoftstorepath->string;
+	fs_mountedSnapshot.comBaseGame = com_basegame->string;
+	fs_mountedSnapshot.fsBaseGame = fs_basegame->string;
+	fs_mountedSnapshot.fsGame = fs_gamedirvar->string;
+	fs_mountedSnapshot.fsRestrict = fs_restrict->string;
+	fs_mountedSnapshot.valid = true;
 
 #ifndef STANDALONE
 	if (!com_standalone->integer) {
@@ -3865,6 +4659,7 @@ static void FS_Startup(const char* gameName)
 	// https://zerowing.idsoftware.com/bugzilla/show_bug.cgi?id=506
 	// reorder the pure pk3 files according to server order
 	FS_ReorderPurePaks();
+	FS_UpdatePakManifestHash();
 
 	// print the current search paths
 	FS_Path_f();
@@ -4309,22 +5104,138 @@ void FS_InitFilesystem( void ) {
 
 /*
 ================
+FS_TryFastRestart
+
+Keep mounted packs, indices, and BSP_CACHE intact when search configuration
+and on-disk .pk3 / .pk3dir files are unchanged.
+================
+*/
+static bool FS_TryFastRestart( int checksumFeed ) {
+	if ( !fs_searchpaths || fs_reordered || !fs_mountedSnapshot.valid ) {
+		return false;
+	}
+#ifndef USE_RUST_CORE
+	if ( checksumFeed != fs_checksumFeed ) {
+		return false;
+	}
+#endif
+	if ( !com_basegame || !com_basegame->string[0] ||
+		!fs_basepath || !fs_basegame || !fs_gamedirvar || !fs_restrict ||
+		!fs_homeconfigpath || !fs_homedatapath || !fs_homestatepath ||
+		!fs_steampath || !fs_gogpath || !fs_microsoftstorepath ) {
+		return false;
+	}
+
+	if ( fs_mountedSnapshot.comBaseGame != com_basegame->string ||
+		fs_mountedSnapshot.fsBaseGame != fs_basegame->string ||
+		fs_mountedSnapshot.fsGame != fs_gamedirvar->string ||
+		fs_mountedSnapshot.fsRestrict != fs_restrict->string ||
+		fs_mountedSnapshot.fsHomePath != Cvar_VariableString( "fs_homepath" ) ||
+		fs_mountedSnapshot.fsHomeConfigPath != fs_homeconfigpath->string ||
+		fs_mountedSnapshot.fsHomeDataPath != fs_homedatapath->string ||
+		fs_mountedSnapshot.fsHomeStatePath != fs_homestatepath->string ||
+		fs_mountedSnapshot.fsBasePath != fs_basepath->string ||
+		fs_mountedSnapshot.fsAppPath != ( fs_apppath ? fs_apppath->string : "" ) ||
+		fs_mountedSnapshot.fsSteamPath != fs_steampath->string ||
+		fs_mountedSnapshot.fsGogPath != fs_gogpath->string ||
+		fs_mountedSnapshot.fsMicrosoftStorePath != fs_microsoftstorepath->string ) {
+		return false;
+	}
+
+	// Pure servers suppress .pk3dir mounts; fall back to full restart if any were mounted.
+	if ( fs_numServerPaks && !fs_mountedSnapshot.pakDirs.empty() ) {
+		return false;
+	}
+
+	std::vector<FS_PakFileIdentity> diskPaks;
+	diskPaks.reserve( fs_mountedSnapshot.paks.size() );
+	std::vector<std::string> diskPakDirs;
+
+	for ( const FS_MountedGameDir &gd : fs_mountedSnapshot.gameDirs ) {
+		const char *curpath = FS_BaseDir_BuildOSPath( gd.path.c_str(), gd.dir.c_str() );
+		if ( gd.curpath != curpath ) {
+			return false;
+		}
+
+		int numfiles = 0;
+		char **pakfiles = Sys_ListFiles( curpath, ".pk3", NULL, &numfiles, qfalse );
+		if ( pakfiles && numfiles > 1 ) {
+			qsort( pakfiles, numfiles, sizeof(char *), paksort );
+		}
+		for ( int i = 0; i < numfiles; ++i ) {
+			FS_PakFileIdentity id;
+			id.path = FS_BuildOSPath( gd.path.c_str(), gd.dir.c_str(), pakfiles[i] );
+			id.statOk = FS_StatFile( id.path.c_str(), &id.size, &id.mtimeSec, &id.mtimeNsec );
+			diskPaks.push_back( std::move( id ) );
+		}
+		Sys_FreeFileList( pakfiles );
+
+		if ( !fs_numServerPaks ) {
+			int numdirs = 0;
+			char **pakdirs = Sys_ListFiles( curpath, "/", NULL, &numdirs, qfalse );
+			if ( pakdirs && numdirs > 1 ) {
+				qsort( pakdirs, numdirs, sizeof(char *), paksort );
+			}
+			for ( int i = 0; i < numdirs; ++i ) {
+				const int dlen = static_cast<int>( strlen( pakdirs[i] ) );
+				if ( FS_IsExt( pakdirs[i], ".pk3dir", dlen ) ) {
+					diskPakDirs.emplace_back( FS_BuildOSPath( gd.path.c_str(), gd.dir.c_str(), pakdirs[i] ) );
+				}
+			}
+			Sys_FreeFileList( pakdirs );
+		}
+	}
+
+	if ( diskPaks != fs_mountedSnapshot.paks ) {
+		return false;
+	}
+	if ( !fs_numServerPaks && diskPakDirs != fs_mountedSnapshot.pakDirs ) {
+		return false;
+	}
+
+	fs_checksumFeed = checksumFeed;
+#ifdef USE_RUST_CORE
+	for ( searchpath_t *s = fs_searchpaths; s; s = s->next ) {
+		if ( s->pack && s->pack->rustPak ) {
+			uint32_t pureChecksum = 0;
+			if ( mohaa_pak_pure_checksum(
+				s->pack->rustPak,
+				static_cast<uint32_t>( fs_checksumFeed ),
+				&pureChecksum ) == MOHAA_OK ) {
+				s->pack->pure_checksum = static_cast<int>( pureChecksum );
+			}
+		}
+	}
+#endif
+	FS_ClearPakReferences( 0 );
+	FS_ReorderPurePaks();
+	FS_UpdatePakManifestHash();
+	FS_InvalidateLooseDirCaches( nullptr );
+	fs_gamedirvar->modified = qfalse;
+	Com_DPrintf( "FS_Restart: fast path (%zu pk3s unchanged)\n", fs_mountedSnapshot.paks.size() );
+	return true;
+}
+
+/*
+================
 FS_Restart
 ================
 */
 void FS_Restart( int checksumFeed ) {
 
-	// free anything we currently have loaded
-	FS_Shutdown(qfalse);
+	if ( !FS_TryFastRestart( checksumFeed ) ) {
+		// free anything we currently have loaded
+		FS_Shutdown(qfalse);
 
-	// set the checksum feed
-	fs_checksumFeed = checksumFeed;
+		// set the checksum feed
+		fs_checksumFeed = checksumFeed;
 
-	// clear pak references
-	FS_ClearPakReferences(0);
+		// clear pak references
+		FS_ClearPakReferences(0);
 
-	// try to start up normally
-	FS_Startup(com_basegame->string);
+		// try to start up normally
+		FS_Startup(com_basegame->string);
+	}
 
 #ifndef STANDALONE
 	FS_CheckPak0( );
@@ -4448,17 +5359,16 @@ int		FS_FTell( fileHandle_t f ) {
 	int pos;
 	if (fsh[f].zipFile == qtrue) {
 #ifdef USE_RUST_CORE
-		if ( fsh[f].rustPak ) {
-			uint64_t offset;
-			const auto status = mohaa_pak_reader_tell( fsh[f].handleFiles.file.reader, &offset );
-			if ( status != MOHAA_OK ) {
-				Com_Error( ERR_DROP, "Couldn't tell %s (PK3 status %d)", fsh[f].name, status );
-				return -1;
-			}
-			return offset;
+		uint64_t offset;
+		const auto status = mohaa_pak_reader_tell( fsh[f].handleFiles.file.reader, &offset );
+		if ( status != MOHAA_OK ) {
+			Com_Error( ERR_DROP, "Couldn't tell %s (PK3 status %d)", fsh[f].name, status );
+			return -1;
 		}
-#endif
+		pos = static_cast<int>( offset );
+#else
 		pos = unztell(fsh[f].handleFiles.file.z);
+#endif
 	} else {
 		pos = ftell(fsh[f].handleFiles.file.o);
 	}

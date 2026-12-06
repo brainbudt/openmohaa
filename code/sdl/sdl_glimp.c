@@ -54,6 +54,18 @@ cvar_t *r_centerWindow;
 cvar_t *r_sdlDriver;
 cvar_t *r_preferOpenGLES;
 
+static qboolean GLimp_IsHeadless( void )
+{
+	const char *env = getenv( "MOHAA_HEADLESS" );
+	if ( env && env[0] && strcmp( env, "0" ) != 0 ) {
+		return qtrue;
+	}
+	if ( ri.Cvar_VariableIntegerValue && ri.Cvar_VariableIntegerValue( "r_headless" ) != 0 ) {
+		return qtrue;
+	}
+	return qfalse;
+}
+
 int qglMajorVersion, qglMinorVersion;
 int qglesMajorVersion, qglesMinorVersion;
 
@@ -433,6 +445,9 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 	int x = SDL_WINDOWPOS_UNDEFINED, y = SDL_WINDOWPOS_UNDEFINED;
 
 	ri.Printf( PRINT_ALL, "Initializing OpenGL display\n");
+
+	if ( GLimp_IsHeadless() )
+		fullscreen = qfalse;
 
 	if ( r_allowResize->integer )
 		flags |= SDL_WINDOW_RESIZABLE;
@@ -829,7 +844,10 @@ static int GLimp_SetMode(int mode, qboolean fullscreen, qboolean noborder, qbool
 		return RSERR_INVALID_MODE;
 	}
 
-	SDL_ShowWindow( SDL_window );
+	if( !GLimp_IsHeadless() )
+	{
+		SDL_ShowWindow( SDL_window );
+	}
 	int drawableWidth, drawableHeight;
 	SDL_GL_GetDrawableSize(SDL_window, &drawableWidth, &drawableHeight);
 	if (drawableWidth <= 0 || drawableHeight <= 0) {
@@ -872,6 +890,13 @@ static qboolean GLimp_StartDriverAndSetMode(int mode, qboolean fullscreen, qbool
 		driverName = SDL_GetCurrentVideoDriver( );
 		ri.Printf( PRINT_ALL, "SDL using driver \"%s\"\n", driverName );
 		ri.Cvar_Set( "r_sdlDriver", driverName );
+	}
+
+	if (GLimp_IsHeadless() && fullscreen)
+	{
+		ri.Cvar_Set( "r_fullscreen", "0" );
+		r_fullscreen->modified = qfalse;
+		fullscreen = qfalse;
 	}
 
 	if (fullscreen && ri.Cvar_VariableIntegerValue( "in_nograb" ) )
@@ -1099,6 +1124,16 @@ void GLimp_Init( qboolean fixedFunction )
 	SDL_SetHint(SDL_HINT_VIDEO_MAC_FULLSCREEN_SPACES, "0");
 #endif
 
+	if ( GLimp_IsHeadless() )
+	{
+		SDL_SetHint( SDL_HINT_MAC_BACKGROUND_APP, "1" );
+#ifdef SDL_HINT_WINDOW_NO_ACTIVATION_WHEN_SHOWN
+		SDL_SetHint( SDL_HINT_WINDOW_NO_ACTIVATION_WHEN_SHOWN, "1" );
+#else
+		SDL_SetHint( "SDL_WINDOW_NO_ACTIVATION_WHEN_SHOWN", "1" );
+#endif
+	}
+
 	r_allowSoftwareGL = ri.Cvar_Get( "r_allowSoftwareGL", "0", CVAR_LATCH );
 	r_sdlDriver = ri.Cvar_Get( "r_sdlDriver", "", CVAR_ROM );
 	r_allowResize = ri.Cvar_Get( "r_allowResize", "0", CVAR_ARCHIVE | CVAR_LATCH );
@@ -1116,17 +1151,17 @@ void GLimp_Init( qboolean fixedFunction )
 	ri.Sys_GLimpInit( );
 
 	// Create the window and set up the context
-	if(GLimp_StartDriverAndSetMode(r_mode->integer, r_fullscreen->integer, r_noborder->integer, fixedFunction))
+	if(GLimp_StartDriverAndSetMode(r_mode->integer, GLimp_IsHeadless() ? qfalse : r_fullscreen->integer, r_noborder->integer, fixedFunction))
 		goto success;
 
 	// Try again, this time in a platform specific "safe mode"
 	ri.Sys_GLimpSafeInit( );
 
-	if(GLimp_StartDriverAndSetMode(r_mode->integer, r_fullscreen->integer, qfalse, fixedFunction))
+	if(GLimp_StartDriverAndSetMode(r_mode->integer, GLimp_IsHeadless() ? qfalse : r_fullscreen->integer, qfalse, fixedFunction))
 		goto success;
 
 	// Finally, try the default screen resolution
-	if( r_mode->integer != R_MODE_FALLBACK || r_fullscreen->integer )
+	if( r_mode->integer != R_MODE_FALLBACK || (!GLimp_IsHeadless() && r_fullscreen->integer) )
 	{
 		ri.Printf( PRINT_ALL, "Setting r_mode %d failed, falling back on r_mode %d\n",
 				r_mode->integer, R_MODE_FALLBACK );
@@ -1147,8 +1182,12 @@ success:
 	glConfig.hardwareType = GLHW_GENERIC;
 
 	// Only using SDL_SetWindowBrightness to determine if hardware gamma is supported
-	glConfig.deviceSupportsGamma = !r_ignorehwgamma->integer &&
-		SDL_SetWindowBrightness( SDL_window, 1.0f ) >= 0;
+	if ( GLimp_IsHeadless() ) {
+		glConfig.deviceSupportsGamma = qfalse;
+	} else {
+		glConfig.deviceSupportsGamma = !r_ignorehwgamma->integer &&
+			SDL_SetWindowBrightness( SDL_window, 1.0f ) >= 0;
+	}
 
 	// get our config strings
 	Q_strncpyz( glConfig.vendor_string, (char *) qglGetString (GL_VENDOR), sizeof( glConfig.vendor_string ) );
@@ -1215,6 +1254,11 @@ void GLimp_EndFrame( void )
 
 	if( r_fullscreen->modified )
 	{
+		if ( GLimp_IsHeadless() )
+		{
+			r_fullscreen->modified = qfalse;
+			return;
+		}
 		int         fullscreen;
 		qboolean    needToToggle;
 		qboolean    sdlToggled = qfalse;

@@ -405,3 +405,488 @@ fn backward_seek_from_eof_keeps_unwritten_tail_and_other_reader_position() {
     assert_eq!(unsafe { out.assume_init_ref() }, &[b'e', b'f', 0xa5, 0xa5]);
     assert_eq!(other.stream_position().unwrap(), 2);
 }
+
+struct TempDir {
+    path: std::path::PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "mohaa-pak-test-{tag}-{}-{nonce}-{seq}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+#[test]
+fn pakidx_round_trip_hits_cache_and_matches_strict_mount() {
+    let tmp = TempDir::new("roundtrip");
+    let pk3_path = tmp.path.join("pak0.pk3");
+    let cache_dir = tmp.path.join("cache");
+
+    let mut data = b"self-extract-prefix".to_vec();
+    data.extend(zip(
+        &[
+            stored(b"default.cfg", b"set r_mode 6\n"),
+            stored(b"MAPS\\Test.BSP", b"old bsp bytes"),
+            stored(b"maps/", b""),
+            File {
+                descriptor: true,
+                ..deflated(
+                    b"maps:TEST.bsp",
+                    b"new deflated bsp content repeated".repeat(128).as_slice(),
+                )
+            },
+            deflated(b"global/localization.txt", b"hello world"),
+            stored(b"maps/\xe9", b"raw-non-ascii"),
+            deflated(b"empty.bin", b""),
+        ],
+        b"zip comment",
+    ));
+    std::fs::write(&pk3_path, &data).unwrap();
+
+    let strict = mount(&data).unwrap();
+
+    // Cold open with cache_dir -> cache miss, writes .pakidx.
+    let cold = MohaaPak::open_indexed(&pk3_path, Some(&cache_dir)).unwrap();
+    assert!(!cold.loaded_from_cache());
+    let idx_path = MohaaPak::cache_index_path(&pk3_path, &cache_dir);
+    assert!(
+        idx_path.is_file(),
+        "expected .pakidx at {}",
+        idx_path.display()
+    );
+
+    // Warm open -> cache hit from mmap'd .pakidx.
+    let warm = MohaaPak::open_indexed(&pk3_path, Some(&cache_dir)).unwrap();
+    assert!(warm.loaded_from_cache());
+
+    // No-cache open -> miss, does not require cache_dir.
+    let nocache = MohaaPak::open_indexed(&pk3_path, None).unwrap();
+    assert!(!nocache.loaded_from_cache());
+
+    for pak in [&cold, &warm, &nocache] {
+        assert_eq!(pak.entry_count(), strict.entry_count());
+        assert_eq!(pak.checksum(), strict.checksum());
+        assert_eq!(pak.pure_checksum(0), strict.pure_checksum(0));
+        assert_eq!(
+            pak.pure_checksum(0xdead_beef),
+            strict.pure_checksum(0xdead_beef)
+        );
+        assert_eq!(pak.lookup("/MAPS\\Test.BSP"), Some(3));
+        assert_eq!(pak.lookup("maps/test.bsp"), Some(3));
+        assert_eq!(pak.lookup("GLOBAL/LOCALIZATION.TXT"), Some(4));
+        assert_eq!(pak.lookup(b"maps/\xe9"), Some(5));
+        assert_eq!(pak.lookup("missing.txt"), None);
+        assert_eq!(pak.lookup("../escape"), None);
+        assert_eq!(pak.lookup("a::b"), None);
+
+        for ord in 0..strict.entry_count() {
+            let expected_entry = &strict.entries()[ord];
+            let actual_entry = pak.entry(ord).unwrap();
+            assert_eq!(actual_entry.name(), expected_entry.name());
+            assert_eq!(actual_entry.method(), expected_entry.method());
+            assert_eq!(
+                actual_entry.uncompressed_size(),
+                expected_entry.uncompressed_size()
+            );
+            assert_eq!(
+                actual_entry.compressed_size(),
+                expected_entry.compressed_size()
+            );
+            assert_eq!(actual_entry.crc32(), expected_entry.crc32());
+            assert_eq!(actual_entry.is_dir(), expected_entry.is_dir());
+
+            let expected_bytes = strict.read_entry_all(ord).unwrap();
+            assert_eq!(pak.read_entry_all(ord).unwrap(), expected_bytes);
+            // Second read exercises cached AtomicU64 data_offset path.
+            let mut into_buf = vec![0u8; expected_bytes.len()];
+            pak.read_entry_into(ord, &mut into_buf).unwrap();
+            assert_eq!(into_buf, expected_bytes);
+
+            let mut reader = pak.reader(ord).unwrap();
+            let mut streamed = Vec::new();
+            reader.read_to_end(&mut streamed).unwrap();
+            assert_eq!(streamed, expected_bytes);
+        }
+    }
+}
+
+#[test]
+fn lazy_local_header_validation_rejects_corrupt_entries_on_open() {
+    let tmp = TempDir::new("lazy-corrupt");
+    let pk3_path = tmp.path.join("corrupt_local.pk3");
+    let cache_dir = tmp.path.join("cache");
+
+    let mut bytes = zip(
+        &[
+            stored(b"good1.txt", b"hello"),
+            stored(b"bad_sig.txt", b"sig!"),
+            stored(b"BadName.txt", b"name"),
+            deflated(b"bad_crc_hdr.txt", b"deflated payload"),
+            deflated(b"good2.txt", b"world"),
+        ],
+        b"",
+    );
+
+    // Find each local header offset by scanning for PK\x03\x04 occurrences in order.
+    let mut locals = Vec::new();
+    for i in 0..bytes.len().saturating_sub(4) {
+        if &bytes[i..i + 4] == b"PK\x03\x04" {
+            locals.push(i);
+        }
+    }
+    assert_eq!(locals.len(), 5);
+
+    // Entry 1: corrupt local header signature.
+    bytes[locals[1]] ^= 0x01;
+    // Entry 2: change case of local filename ('B' -> 'b') to verify raw_name_crc32 catches it.
+    bytes[locals[2] + 30] = b'b';
+    // Entry 3: corrupt local header CRC32 word (offset +14).
+    bytes[locals[3] + 14] ^= 0xff;
+
+    std::fs::write(&pk3_path, &bytes).unwrap();
+
+    // Strict from_mmap MUST reject at mount.
+    assert_eq!(
+        mount(&bytes).err().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+
+    // Lazy open_indexed mounts cleanly (both miss and cache hit).
+    let cold = MohaaPak::open_indexed(&pk3_path, Some(&cache_dir)).unwrap();
+    assert!(!cold.loaded_from_cache());
+    let warm = MohaaPak::open_indexed(&pk3_path, Some(&cache_dir)).unwrap();
+    assert!(warm.loaded_from_cache());
+
+    for pak in [&cold, &warm] {
+        // Valid entries read cleanly and cache their resolved offset.
+        assert_eq!(pak.read_entry_all(0).unwrap(), b"hello");
+        assert_eq!(pak.read_entry_all(0).unwrap(), b"hello");
+        assert_eq!(pak.read_entry_all(4).unwrap(), b"world");
+        assert_eq!(pak.read_entry_all(4).unwrap(), b"world");
+
+        // Every corrupt local-header entry MUST fail on open/read, repeatedly.
+        for bad_ord in [1usize, 2, 3] {
+            for _ in 0..2 {
+                assert_eq!(
+                    pak.reader(bad_ord).err().unwrap().kind(),
+                    io::ErrorKind::InvalidData,
+                    "reader should reject corrupt local header ordinal {bad_ord}"
+                );
+                assert_eq!(
+                    pak.read_entry_all(bad_ord).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData,
+                    "read_entry_all should reject corrupt local header ordinal {bad_ord}"
+                );
+                let sz = pak.entry(bad_ord).unwrap().uncompressed_size();
+                let mut buf = vec![0u8; sz];
+                assert_eq!(
+                    pak.read_entry_into(bad_ord, &mut buf).unwrap_err().kind(),
+                    io::ErrorKind::InvalidData,
+                    "read_entry_into should reject corrupt local header ordinal {bad_ord}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn pakidx_invalidates_on_size_mtime_and_corrupt_cache_bytes() {
+    let tmp = TempDir::new("invalidate");
+    let pk3_path = tmp.path.join("mutable.pk3");
+    let cache_dir = tmp.path.join("cache");
+
+    let v1 = zip(&[stored(b"a.txt", b"version1")], b"");
+    std::fs::write(&pk3_path, &v1).unwrap();
+
+    // 1. Initial miss -> populates cache -> next open hits cache.
+    let p1 = MohaaPak::open_indexed(&pk3_path, Some(&cache_dir)).unwrap();
+    assert!(!p1.loaded_from_cache());
+    assert_eq!(p1.read_entry_all(0).unwrap(), b"version1");
+
+    let p2 = MohaaPak::open_indexed(&pk3_path, Some(&cache_dir)).unwrap();
+    assert!(p2.loaded_from_cache());
+    assert_eq!(p2.read_entry_all(0).unwrap(), b"version1");
+    drop((p1, p2));
+
+    // 2. Size change -> invalidates cache and refreshes.
+    let v2 = zip(
+        &[
+            stored(b"a.txt", b"version2-longer"),
+            stored(b"b.txt", b"extra"),
+        ],
+        b"",
+    );
+    assert_ne!(v1.len(), v2.len());
+    std::fs::write(&pk3_path, &v2).unwrap();
+
+    let p3 = MohaaPak::open_indexed(&pk3_path, Some(&cache_dir)).unwrap();
+    assert!(!p3.loaded_from_cache());
+    assert_eq!(p3.entry_count(), 2);
+    assert_eq!(p3.read_entry_all(0).unwrap(), b"version2-longer");
+    assert_eq!(p3.read_entry_all(1).unwrap(), b"extra");
+
+    let p4 = MohaaPak::open_indexed(&pk3_path, Some(&cache_dir)).unwrap();
+    assert!(p4.loaded_from_cache());
+    drop((p3, p4));
+
+    // 3. Same-size mtime change -> invalidates cache and refreshes.
+    let v3 = zip(
+        &[
+            stored(b"a.txt", b"version3-longer"),
+            stored(b"b.txt", b"other"),
+        ],
+        b"",
+    );
+    assert_eq!(v2.len(), v3.len());
+    std::fs::write(&pk3_path, &v3).unwrap();
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&pk3_path)
+        .unwrap();
+    let shifted = std::time::SystemTime::now() + std::time::Duration::from_secs(120);
+    f.set_modified(shifted).unwrap();
+    drop(f);
+
+    let p5 = MohaaPak::open_indexed(&pk3_path, Some(&cache_dir)).unwrap();
+    assert!(!p5.loaded_from_cache());
+    assert_eq!(p5.read_entry_all(0).unwrap(), b"version3-longer");
+    let p6 = MohaaPak::open_indexed(&pk3_path, Some(&cache_dir)).unwrap();
+    assert!(p6.loaded_from_cache());
+    drop((p5, p6));
+
+    // 4. Corrupt single bytes across header/payload/crc and truncated .pakidx -> self-heals!
+    let idx_path = MohaaPak::cache_index_path(&pk3_path, &cache_dir);
+    let good_idx = std::fs::read(&idx_path).unwrap();
+    let test_offsets = [
+        0usize,
+        8,
+        36,
+        124,
+        128,
+        good_idx.len() / 2,
+        good_idx.len() - 1,
+    ];
+    for offset in test_offsets {
+        let mut corrupt = good_idx.clone();
+        corrupt[offset] ^= 0x55;
+        std::fs::write(&idx_path, &corrupt).unwrap();
+
+        let healed = MohaaPak::open_indexed(&pk3_path, Some(&cache_dir)).unwrap();
+        assert!(
+            !healed.loaded_from_cache(),
+            "corrupt pakidx at offset {offset} must not hit cache"
+        );
+        assert_eq!(healed.read_entry_all(0).unwrap(), b"version3-longer");
+
+        let rehit = MohaaPak::open_indexed(&pk3_path, Some(&cache_dir)).unwrap();
+        assert!(
+            rehit.loaded_from_cache(),
+            "healed pakidx after offset {offset} corruption should hit cache"
+        );
+    }
+
+    // Truncated .pakidx also falls back cleanly and self-heals.
+    std::fs::write(&idx_path, &good_idx[..64]).unwrap();
+    let healed = MohaaPak::open_indexed(&pk3_path, Some(&cache_dir)).unwrap();
+    assert!(!healed.loaded_from_cache());
+    assert_eq!(healed.read_entry_all(1).unwrap(), b"other");
+    assert!(
+        MohaaPak::open_indexed(&pk3_path, Some(&cache_dir))
+            .unwrap()
+            .loaded_from_cache()
+    );
+}
+
+#[test]
+fn dir_entries_matches_full_scan_parity_across_all_edge_cases() {
+    let tmp = TempDir::new("dir-parity");
+    let pk3_path = tmp.path.join("dirs.pk3");
+    let cache_dir = tmp.path.join("cache");
+
+    // Include sibling directory names that sort before AND after '/' (0x2f):
+    // '-' (0x2d) < '.' (0x2e) < '/' (0x2f) < '_' (0x5f).
+    let files = [
+        stored(b"default.cfg", b"cfg"),
+        stored(b"auto.txt", b"txt"),
+        stored(b"maps/", b""),
+        stored(b"maps-old/legacy.bsp", b"old"),
+        stored(b"maps.bak/backup.bsp", b"bak"),
+        stored(b"maps/e1l1.bsp", b"e1l1"),
+        stored(b"maps/dm/", b""),
+        stored(b"maps/dm/dm1.bsp", b"dm1"),
+        stored(b"maps/dm/sub/", b""),
+        stored(b"maps/dm/sub/deep.bsp", b"deep"),
+        stored(b"MAPS\\OBJ\\Town.BSP", b"town"),
+        stored(b"maps_extra/other.bsp", b"extra"),
+        stored(b"global/", b""),
+        stored(b"global/localization.txt", b"loc1"),
+        stored(b"global/localization.txt", b"loc2"),
+        stored(b"models/weapons/colt.tik", b"colt"),
+        stored(b"models/weapons/us/garand.tik", b"garand"),
+        stored(b"models/weapons/german/mp40.tik", b"mp40"),
+    ];
+    let archive = zip(&files, b"");
+    std::fs::write(&pk3_path, &archive).unwrap();
+
+    let strict = mount(&archive).unwrap();
+    let cold = MohaaPak::open_indexed(&pk3_path, Some(&cache_dir)).unwrap();
+    let warm = MohaaPak::open_indexed(&pk3_path, Some(&cache_dir)).unwrap();
+    assert!(warm.loaded_from_cache());
+
+    fn naive_parent_dir(name: &[u8]) -> &[u8] {
+        let trimmed = name.strip_suffix(b"/").unwrap_or(name);
+        match trimmed.iter().rposition(|&b| b == b'/') {
+            Some(pos) => &trimmed[..pos],
+            None => b"",
+        }
+    }
+
+    fn naive_dir_entries(pak: &MohaaPak, query: &str, allow_subdirs: bool) -> Vec<usize> {
+        let trimmed = query.trim_matches(|c| c == '/' || c == '\\');
+        let canon: Vec<u8> = trimmed
+            .bytes()
+            .map(|b| match b {
+                b':' | b'\\' => b'/',
+                o => o.to_ascii_lowercase(),
+            })
+            .collect();
+        let mut expected = Vec::new();
+        for (ord, entry) in pak.entries().iter().enumerate() {
+            let p = naive_parent_dir(entry.name());
+            let matches = if canon.is_empty() {
+                allow_subdirs || p.is_empty()
+            } else if allow_subdirs {
+                p == canon.as_slice()
+                    || (p.len() > canon.len() && p.starts_with(&canon) && p[canon.len()] == b'/')
+            } else {
+                p == canon.as_slice()
+            };
+            if matches {
+                expected.push(ord);
+            }
+        }
+        expected
+    }
+
+    let queries = [
+        "",
+        "/",
+        "\\",
+        "maps",
+        "maps/",
+        "MAPS\\",
+        "maps/dm",
+        "maps/dm/",
+        "maps/dm/sub",
+        "maps/obj",
+        "maps-old",
+        "maps.bak",
+        "maps_extra",
+        "global",
+        "models",
+        "models/weapons",
+        "models\\weapons\\us",
+        "map",
+        "nonexistent",
+    ];
+
+    for pak in [&strict, &cold, &warm] {
+        for query in queries {
+            for allow_subdirs in [false, true] {
+                let iter = pak.dir_entries(query, allow_subdirs);
+                let reported_total = iter.total_entries();
+                let mut actual: Vec<usize> = iter.collect();
+                assert_eq!(
+                    actual.len(),
+                    reported_total,
+                    "total_entries mismatch for {query:?}"
+                );
+                actual.sort_unstable();
+                let expected = naive_dir_entries(&strict, query, allow_subdirs);
+                assert_eq!(
+                    actual, expected,
+                    "dir_entries mismatch for query={query:?} allow_subdirs={allow_subdirs}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn open_indexed_batch_mounts_parallel_and_preserves_order_and_errors() {
+    let tmp = TempDir::new("batch");
+    let cache_dir = tmp.path.join("cache");
+
+    let mut paths = Vec::new();
+    for i in 0..6 {
+        let p = tmp.path.join(format!("pak{i}.pk3"));
+        let content = format!("payload-{i}");
+        std::fs::write(&p, zip(&[deflated(b"info.txt", content.as_bytes())], b"")).unwrap();
+        paths.push(p);
+    }
+    let bad_path = tmp.path.join("not_a_zip.pk3");
+    std::fs::write(&bad_path, b"this is definitely not a zip archive at all").unwrap();
+    let missing_path = tmp.path.join("does_not_exist.pk3");
+    paths.push(bad_path);
+    paths.push(missing_path);
+
+    let refs: Vec<&std::path::Path> = paths.iter().map(|p| p.as_path()).collect();
+
+    // First batch: cold miss.
+    let cold = MohaaPak::open_indexed_batch(&refs, Some(&cache_dir));
+    assert_eq!(cold.len(), 8);
+    for (i, slot) in cold.iter().enumerate().take(6) {
+        let pak = slot.as_ref().unwrap();
+        assert!(!pak.loaded_from_cache());
+        assert_eq!(
+            pak.read_entry_all(0).unwrap(),
+            format!("payload-{i}").as_bytes()
+        );
+    }
+    assert_eq!(
+        cold[6].as_ref().err().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        cold[7].as_ref().err().unwrap().kind(),
+        io::ErrorKind::NotFound
+    );
+
+    // Second batch: warm cache hits on all valid PK3s.
+    let warm = MohaaPak::open_indexed_batch(&refs, Some(&cache_dir));
+    assert_eq!(warm.len(), 8);
+    for (i, slot) in warm.iter().enumerate().take(6) {
+        let pak = slot.as_ref().unwrap();
+        assert!(pak.loaded_from_cache());
+        assert_eq!(
+            pak.read_entry_all(0).unwrap(),
+            format!("payload-{i}").as_bytes()
+        );
+    }
+    assert_eq!(
+        warm[6].as_ref().err().unwrap().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        warm[7].as_ref().err().unwrap().kind(),
+        io::ErrorKind::NotFound
+    );
+}

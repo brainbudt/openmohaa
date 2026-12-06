@@ -53,6 +53,94 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 static char binaryPath[ MAX_OSPATH ] = { 0 };
 static char installPath[ MAX_OSPATH ] = { 0 };
+static qboolean sys_headless = qfalse;
+
+static qboolean Sys_IsSetCmdArg(const char *arg)
+{
+	return (!Q_stricmp(arg, "+set") || !Q_stricmp(arg, "+seta") ||
+	        !Q_stricmp(arg, "+sets") || !Q_stricmp(arg, "+setu")) ? qtrue : qfalse;
+}
+
+static qboolean Sys_IsNonZeroHeadlessVal(const char *val)
+{
+	return (val && val[0] != '\0' && strcmp(val, "0") != 0) ? qtrue : qfalse;
+}
+
+/*
+=================
+Sys_IsHeadless
+=================
+*/
+qboolean Sys_IsHeadless(void)
+{
+	return sys_headless;
+}
+
+/*
+=================
+Sys_InitHeadless
+=================
+*/
+void Sys_InitHeadless(int argc, char **argv)
+{
+	const char *env = getenv("MOHAA_HEADLESS");
+	qboolean headless = Sys_IsNonZeroHeadlessVal(env);
+	int i;
+
+	for (i = 1; i < argc; i++) {
+		if (!argv[i]) {
+			continue;
+		}
+		if (Sys_IsSetCmdArg(argv[i]) && i + 2 < argc && argv[i + 1] && argv[i + 2] &&
+		    !Q_stricmp(argv[i + 1], "r_headless")) {
+			headless = Sys_IsNonZeroHeadlessVal(argv[i + 2]);
+			i += 2;
+		} else if (argv[i][0] == '+') {
+			/* Also support a single quoted argument like "+set r_headless 1" */
+			const char *p = argv[i];
+			if (!Q_stricmpn(p, "+set ", 5) || !Q_stricmpn(p, "+seta ", 6) ||
+			    !Q_stricmpn(p, "+sets ", 6) || !Q_stricmpn(p, "+setu ", 6)) {
+				while (*p && *p != ' ' && *p != '\t') {
+					p++;
+				}
+				while (*p == ' ' || *p == '\t') {
+					p++;
+				}
+				if (!Q_stricmpn(p, "r_headless", 10) &&
+				    (p[10] == ' ' || p[10] == '\t')) {
+					p += 10;
+					while (*p == ' ' || *p == '\t') {
+						p++;
+					}
+					if (*p) {
+						char valBuf[64];
+						size_t k = 0;
+						if (*p == '"') {
+							p++;
+						}
+						while (*p && *p != ' ' && *p != '\t' && *p != '"' && k + 1 < sizeof(valBuf)) {
+							valBuf[k++] = *p++;
+						}
+						valBuf[k] = '\0';
+						headless = Sys_IsNonZeroHeadlessVal(valBuf);
+					}
+				}
+			}
+		}
+	}
+
+	sys_headless = headless;
+
+	if (sys_headless) {
+		const char *alDrivers = getenv("ALSOFT_DRIVERS");
+		Sys_SetEnv("MOHAA_HEADLESS", "1");
+		Sys_SetEnv("SDL_MAC_BACKGROUND_APP", "1");
+		Sys_SetEnv("SDL_AUDIODRIVER", "dummy");
+		if (!alDrivers || !alDrivers[0]) {
+			Sys_SetEnv("ALSOFT_DRIVERS", "null");
+		}
+	}
+}
 
 /*
 =================
@@ -242,18 +330,20 @@ Sys_InitPIDFile
 void Sys_InitPIDFile( const char *gamedir ) {
 	if( Sys_WritePIDFile( gamedir ) ) {
 #ifndef DEDICATED
-		char message[1024];
-		char modName[MAX_OSPATH];
+		if ( !Sys_IsHeadless() ) {
+			char message[1024];
+			char modName[MAX_OSPATH];
 
-		FS_GetModDescription( gamedir, modName, sizeof ( modName ) );
-		Q_CleanStr( modName );
+			FS_GetModDescription( gamedir, modName, sizeof ( modName ) );
+			Q_CleanStr( modName );
 
-		Com_sprintf( message, sizeof (message), "The last time %s ran, "
-			"it didn't exit properly. This may be due to inappropriate video "
-			"settings. Would you like to start with \"safe\" video settings?", modName );
+			Com_sprintf( message, sizeof (message), "The last time %s ran, "
+				"it didn't exit properly. This may be due to inappropriate video "
+				"settings. Would you like to start with \"safe\" video settings?", modName );
 
-		if( Sys_Dialog( DT_YES_NO, message, "Abnormal Exit" ) == DR_YES ) {
-			Cvar_Set( "com_abnormalExit", "1" );
+			if( Sys_Dialog( DT_YES_NO, message, "Abnormal Exit" ) == DR_YES ) {
+				Cvar_Set( "com_abnormalExit", "1" );
+			}
 		}
 #endif
 	}
@@ -577,54 +667,6 @@ void *Sys_LoadDll(const char *name, qboolean useSystemLib)
 
 /*
 =================
-Sys_LoadGameDll
-
-Used to load a development dll instead of a virtual machine
-=================
-*/
-void *Sys_LoadGameDll(const char *name,
-	vmMainProc *entryPoint,
-	intptr_t (*systemcalls)(intptr_t, ...))
-{
-	void *libHandle;
-	void (*dllEntry)(intptr_t (*syscallptr)(intptr_t, ...));
-
-	assert(name);
-
-	if(!Sys_DllExtension(name))
-	{
-		Com_Printf("Refusing to attempt to load library \"%s\": Extension not allowed.\n", name);
-		return NULL;
-	}
-
-	Com_Printf( "Loading DLL file: %s\n", name);
-	libHandle = Sys_LoadLibrary(name);
-
-	if(!libHandle)
-	{
-		Com_Printf("Sys_LoadGameDll(%s) failed:\n\"%s\"\n", name, Sys_LibraryError());
-		return NULL;
-	}
-
-	dllEntry = Sys_LoadFunction( libHandle, "dllEntry" );
-	*entryPoint = Sys_LoadFunction( libHandle, "vmMain" );
-
-	if ( !*entryPoint || !dllEntry )
-	{
-		Com_Printf ( "Sys_LoadGameDll(%s) failed to find vmMain function:\n\"%s\" !\n", name, Sys_LibraryError( ) );
-		Sys_UnloadLibrary(libHandle);
-
-		return NULL;
-	}
-
-	Com_Printf ( "Sys_LoadGameDll(%s) found vmMain function at %p\n", name, *entryPoint );
-	dllEntry( systemcalls );
-
-	return libHandle;
-}
-
-/*
-=================
 Sys_ParseArgs
 =================
 */
@@ -760,12 +802,10 @@ void Sys_SigHandler( int signum )
 			abort();
 		}
 
-		VM_Forced_Unload_Start();
 #ifndef DEDICATED
 		CL_Shutdown(va("Received signal %d", signum), qtrue, qtrue);
 #endif
 		SV_Shutdown(va("Received signal %d", signum) );
-		VM_Forced_Unload_Done();
 	}
 
 	if( signum == SIGTERM || signum == SIGINT )
@@ -787,9 +827,8 @@ int main( int argc, char **argv )
 	char *protocolCommand = NULL;
 #endif
 
-#ifdef USE_AUTOUPDATER
-	Sys_LaunchAutoupdater(argc, argv);
-#endif
+	Sys_InitHeadless( argc, argv );
+	Com_SetBootTimeUs( Sys_Microseconds() );
 
 #ifndef DEDICATED
 	// SDL version check

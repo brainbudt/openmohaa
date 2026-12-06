@@ -65,7 +65,17 @@ pub struct Targets {
 }
 
 impl Post {
+    #[allow(dead_code)]
     pub fn new(device: &w::Device, output: w::TextureFormat, samples: u32) -> Self {
+        Self::new_with_cache(device, output, samples, None)
+    }
+
+    pub fn new_with_cache(
+        device: &w::Device,
+        output: w::TextureFormat,
+        samples: u32,
+        cache: Option<&w::PipelineCache>,
+    ) -> Self {
         let image = |binding| w::BindGroupLayoutEntry {
             binding,
             visibility: w::ShaderStages::FRAGMENT,
@@ -134,7 +144,7 @@ impl Post {
                     targets: &[Some(format.into())],
                 }),
                 multiview: None,
-                cache: None,
+                cache,
             })
         };
         let full_buffer = device.create_buffer(&w::BufferDescriptor {

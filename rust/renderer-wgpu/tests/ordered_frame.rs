@@ -298,7 +298,9 @@ fn run_windowed(enhanced: bool) {
             api.Shutdown.unwrap()(1);
             return;
         }
-        if std::env::var("MOHAA_TEST_WINDOWED_ONLY").as_deref() == Ok("1") {
+        if std::env::var("MOHAA_TEST_WINDOWED_ONLY").as_deref() == Ok("1")
+            || env_enabled("MOHAA_HEADLESS")
+        {
             return;
         }
         // Exercise the initial desktop fullscreen mode with the renderer defaults.
@@ -406,12 +408,16 @@ fn push_shadow_scene(ui: &mut renderer::Ui, enabled: bool) {
 
 fn check_pixels(ui: &mut renderer::Ui, samples: &[u32], expected: &[u8]) {
     use wgpu as w;
-    let frame = ui.gpu.acquire_frame().unwrap();
-    let size = frame.texture.size();
+    let [width, height] = ui.gpu.drawable();
+    let size = w::Extent3d {
+        width,
+        height,
+        depth_or_array_layers: 1,
+    };
     let target = ui.gpu.device.create_texture(&w::TextureDescriptor {
         label: Some("frame readback"),
         size,
-        format: frame.texture.format(),
+        format: ui.gpu.format(),
         dimension: w::TextureDimension::D2,
         mip_level_count: 1,
         sample_count: 1,
@@ -460,7 +466,7 @@ fn check_pixels(ui: &mut renderer::Ui, samples: &[u32], expected: &[u8]) {
     rx.recv().unwrap().unwrap();
     let mut actual = result.slice(..).get_mapped_range().to_vec();
     if matches!(
-        frame.texture.format(),
+        gpu.format(),
         w::TextureFormat::Bgra8Unorm | w::TextureFormat::Bgra8UnormSrgb
     ) {
         for px in actual.as_chunks_mut::<4>().0 {

@@ -276,7 +276,7 @@ void CM_TestInLeaf( traceWork_t *tw, cLeaf_t *leaf ) {
 				continue;
 			}
 
-			if( CM_PositionTestInPatchCollide( tw, patch->pc ) ) {
+			if( CM_PositionTestInPatchCollide( tw, CM_EnsurePatchCollide( patch ) ) ) {
 				tw->trace.fraction = 0;
 				tw->trace.startsolid = tw->trace.allsolid = qtrue;
 				return;
@@ -473,7 +473,7 @@ void CM_TraceThroughPatch( traceWork_t *tw, cPatch_t *patch ) {
 
 	oldFrac = tw->trace.fraction;
 
-	CM_TraceThroughPatchCollide( tw, patch->pc );
+	CM_TraceThroughPatchCollide( tw, CM_EnsurePatchCollide( patch ) );
 
 	if ( tw->trace.fraction < oldFrac ) {
 		tw->trace.surfaceFlags = patch->surfaceFlags;
@@ -1580,7 +1580,7 @@ CM_SightTraceThroughPatch
 */
 qboolean CM_SightTraceThroughPatch( traceWork_t *tw, cPatch_t *patch )
 {
-	CM_TraceThroughPatchCollide( tw, patch->pc );
+	CM_TraceThroughPatchCollide( tw, CM_EnsurePatchCollide( patch ) );
 
 	if( tw->trace.allsolid || tw->trace.startsolid || tw->trace.fraction < 1 ) {
 		return qfalse;

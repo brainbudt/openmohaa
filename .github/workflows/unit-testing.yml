@@ -23,7 +23,7 @@ jobs:
     - name: Install required packages
       run: |
         sudo apt-get update
-        sudo apt-get install -y --no-install-recommends flex bison ninja-build cmake clang libsdl2-dev libopenal-dev
+        sudo apt-get install -y --no-install-recommends flex bison ninja-build cmake clang pkg-config libsdl2-dev libopenal-dev libcurl4-openssl-dev zlib1g-dev libjpeg-turbo8-dev libopus-dev
 
     - uses: actions/checkout@v4
       with:
@@ -56,7 +56,7 @@ jobs:
       run: |
         cmake -S source -B build -G "Ninja Multi-Config" \
           -DUSE_RUST_CORE=${{ matrix.rust_core }} \
-          -DUSE_RENDERER_DLOPEN=OFF -DBUILD_RENDERER_GL2=OFF
+          -DUSE_RENDERER_DLOPEN=OFF
 
     - name: Build
       run: cmake --build build --config Debug --parallel
@@ -72,7 +72,7 @@ jobs:
     - name: Install required packages
       run: |
         sudo apt-get update
-        sudo apt-get install -y --no-install-recommends flex bison ninja-build cmake clang libsdl2-dev libopenal-dev
+        sudo apt-get install -y --no-install-recommends flex bison ninja-build cmake clang pkg-config libsdl2-dev libopenal-dev libcurl4-openssl-dev zlib1g-dev libjpeg-turbo8-dev libopus-dev
 
     - uses: actions/checkout@v4
       with:
@@ -89,7 +89,6 @@ jobs:
           -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
           -DUSE_RUST_CORE=OFF \
           -DUSE_RENDERER_DLOPEN=OFF \
-          -DBUILD_RENDERER_GL2=OFF \
           -DBUILD_RENDERER_WGPU=OFF
 
     - name: Build unit tests
@@ -169,9 +168,32 @@ jobs:
       with:
         workspaces: rust/renderer-wgpu
 
+    - name: Cache SDL2 (Windows)
+      id: cache-sdl2-win
+      uses: actions/cache@v4
+      with:
+        path: 'thirdparties/SDL2'
+        key: ${{ runner.os }}-sdl2-vc-2.32.8-v1
+
     - name: Setup libclang and SDL2 runtime path
       shell: pwsh
       run: |
+        $ErrorActionPreference = 'Stop'
+        $sdlRoot = Join-Path '${{ github.workspace }}' 'thirdparties\SDL2\SDL2-2.32.8'
+        if (-not (Test-Path (Join-Path $sdlRoot 'include\SDL.h'))) {
+          $sdlParent = Join-Path '${{ github.workspace }}' 'thirdparties\SDL2'
+          New-Item -ItemType Directory -Force -Path $sdlParent | Out-Null
+          $sdlZip = Join-Path $sdlParent 'SDL2-devel-2.32.8-VC.zip'
+          Invoke-WebRequest -Uri 'https://github.com/libsdl-org/SDL/releases/download/release-2.32.8/SDL2-devel-2.32.8-VC.zip' -OutFile $sdlZip
+          Expand-Archive -Path $sdlZip -DestinationPath $sdlParent -Force
+          Remove-Item -Force $sdlZip
+        }
+        $sdlInc = Join-Path $sdlRoot 'include'
+        $sdlLib = Join-Path $sdlRoot 'lib\x64'
+        Add-Content -Path $env:GITHUB_ENV -Value "SDL2_INCLUDE_DIR=$sdlInc"
+        Add-Content -Path $env:GITHUB_ENV -Value "SDL2_LIB_DIR=$sdlLib"
+        Add-Content -Path $env:GITHUB_PATH -Value $sdlLib
+
         function Get-PeMachine([string]$Path) {
           $fs = [System.IO.File]::OpenRead($Path)
           try {
@@ -226,7 +248,6 @@ jobs:
         }
         Write-Host "Using LIBCLANG_PATH=$libclangDir (rustc host: $rustHost)"
         Add-Content -Path $env:GITHUB_ENV -Value "LIBCLANG_PATH=$libclangDir"
-        Add-Content -Path $env:GITHUB_PATH -Value "${{ github.workspace }}\code\thirdparty\libs\win64"
 
     - name: Check, test & build renderer-wgpu
       working-directory: rust/renderer-wgpu
@@ -253,7 +274,71 @@ jobs:
         path: 'source'
 
     - name: Install build tools
-      run: brew install flex bison ninja
+      run: brew install flex bison ninja pkg-config openal-soft
+
+    - name: Cache macOS universal thirdparty deps (SDL2, libjpeg-turbo, opus)
+      id: cache-macos-deps
+      uses: actions/cache@v4
+      with:
+        path: 'thirdparties/universal'
+        key: ${{ runner.os }}-universal-sdl2-2.32.8-jpeg-3.1.0-opus-1.5.2-v1
+
+    - name: Checkout SDL2
+      if: steps.cache-macos-deps.outputs.cache-hit != 'true'
+      uses: actions/checkout@v4
+      with:
+        repository: 'libsdl-org/SDL'
+        path: 'thirdparties/src/SDL2'
+        ref: 'release-2.32.8'
+
+    - name: Checkout libjpeg-turbo
+      if: steps.cache-macos-deps.outputs.cache-hit != 'true'
+      uses: actions/checkout@v4
+      with:
+        repository: 'libjpeg-turbo/libjpeg-turbo'
+        path: 'thirdparties/src/libjpeg-turbo'
+        ref: '3.1.0'
+
+    - name: Checkout opus
+      if: steps.cache-macos-deps.outputs.cache-hit != 'true'
+      uses: actions/checkout@v4
+      with:
+        repository: 'xiph/opus'
+        path: 'thirdparties/src/opus'
+        ref: 'v1.5.2'
+
+    - name: Build universal SDL2, libjpeg-turbo, and opus
+      if: steps.cache-macos-deps.outputs.cache-hit != 'true'
+      run: |
+        PREFIX="${{ github.workspace }}/thirdparties/universal"
+        cmake -S thirdparties/src/SDL2 -B thirdparties/build/SDL2 -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+          -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+          -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+          -DSDL_STATIC=OFF -DSDL_TEST=OFF
+        cmake --build thirdparties/build/SDL2 --parallel
+        cmake --install thirdparties/build/SDL2
+
+        cmake -S thirdparties/src/libjpeg-turbo -B thirdparties/build/libjpeg-turbo -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+          -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+          -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+          -DCMAKE_INSTALL_LIBDIR=lib \
+          -DENABLE_SHARED=OFF -DENABLE_STATIC=ON -DWITH_TURBOJPEG=OFF -DWITH_SIMD=OFF
+        cmake --build thirdparties/build/libjpeg-turbo --parallel
+        cmake --install thirdparties/build/libjpeg-turbo
+
+        cmake -S thirdparties/src/opus -B thirdparties/build/opus -G Ninja \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
+          -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+          -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+          -DCMAKE_INSTALL_LIBDIR=lib \
+          -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_TESTING=OFF -DOPUS_BUILD_PROGRAMS=OFF
+        cmake --build thirdparties/build/opus --parallel
+        cmake --install thirdparties/build/opus
 
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
@@ -272,6 +357,8 @@ jobs:
       working-directory: source/rust/renderer-wgpu
       env:
         MACOSX_DEPLOYMENT_TARGET: "11.0"
+        SDL2_INCLUDE_DIR: "${{ github.workspace }}/thirdparties/universal/include/SDL2"
+        SDL2_LIB_DIR: "${{ github.workspace }}/thirdparties/universal/lib"
       run: |
         cargo fmt --check
         cargo clippy --all-targets --locked -- -D warnings
@@ -279,14 +366,19 @@ jobs:
 
     - name: Configure CMake
       run: |
+        PREFIX="${{ github.workspace }}/thirdparties/universal"
         cmake -S source -B build -G "Ninja Multi-Config" \
           -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
           -DUSE_RUST_CORE=ON \
           -DUSE_RENDERER_DLOPEN=ON \
           -DBUILD_MACOS_APP=ON \
-          -DBUILD_RENDERER_GL2=OFF \
           -DBUILD_RENDERER_WGPU=ON \
-          -DCMAKE_DISABLE_FIND_PACKAGE_OpenAL=ON \
+          -DSDL2_DIR="$PREFIX/lib/cmake/SDL2" \
+          -DJPEG_INCLUDE_DIR="$PREFIX/include" \
+          -DJPEG_LIBRARY="$PREFIX/lib/libjpeg.a" \
+          -DOPUS_INCLUDE_DIR="$PREFIX/include/opus" \
+          -DOPUS_LIBRARY="$PREFIX/lib/libopus.a" \
+          -DOPENAL_INCLUDE_DIR="$(brew --prefix openal-soft)/include/AL" \
           -DBISON_EXECUTABLE="$(brew --prefix bison)/bin/bison"
 
     - name: Build OpenMoHAA

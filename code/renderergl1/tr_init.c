@@ -30,6 +30,7 @@ float	   displayAspect = 0;
 qboolean	haveClampToEdge;
 glstate_t	glState;
 int r_sequencenumber;
+static qboolean r_initialRegistrationPending = qfalse;
 
 static void GfxInfo_f( void );
 
@@ -1700,6 +1701,9 @@ void R_Init( void ) {
 
 	R_InitExtensions();
 
+	r_sequencenumber = 0;
+	r_initialRegistrationPending = qfalse;
+
 	R_InitImages();
 
 	R_StartupShaders();
@@ -1710,6 +1714,7 @@ void R_Init( void ) {
 
 	tr.pFontDebugStrings = R_LoadFont("verdana-14");
 	g_bInfoworldtris = qfalse;
+	r_initialRegistrationPending = qtrue;
 
 	err = qglGetError();
 	if ( err != GL_NO_ERROR )
@@ -1760,6 +1765,7 @@ void RE_Shutdown( qboolean destroyWindow ) {
 
 	R_ShutdownTerrain();
 
+	r_initialRegistrationPending = qfalse;
 	tr.registered = qfalse;
 }
 
@@ -1774,6 +1780,19 @@ void RE_BeginRegistration(glconfig_t* glconfigOut) {
 	//scr_initialized = 0;
 
 	R_IssuePendingRenderCommands();
+
+	if ( r_initialRegistrationPending ) {
+		r_initialRegistrationPending = qfalse;
+		*glconfigOut = glConfig;
+		tr.viewCluster = -1;		// force markleafs to regenerate
+		R_ClearFlares();
+		RE_ClearScene();
+		R_ClearWorld();
+		R_InitLensFlare();
+		tr.registered = qtrue;
+		ri.UI_LoadResource("*124");
+		return;
+	}
 
 	R_LevelMarksFree();
 	R_TerrainFree();

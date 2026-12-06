@@ -72,7 +72,7 @@ enum mohaa_pak_method {
 };
 
 typedef struct mohaa_pak_entry {
-    const char *name;  /* Canonical bytes, not NUL-terminated. Valid until mohaa_pak_free. */
+    const char *name;  /* Canonical NUL-terminated bytes. Valid until mohaa_pak_free. */
     size_t name_len;
     size_t uncompressed_size;
     size_t compressed_size;
@@ -81,18 +81,73 @@ typedef struct mohaa_pak_entry {
     int32_t is_dir;
 } mohaa_pak_entry_t;
 
+typedef struct mohaa_pak_path {
+    const char *path;
+    size_t path_len;
+} mohaa_pak_path_t;
+
+typedef struct mohaa_pak_summary {
+    size_t entry_count;
+    uint32_t checksum;
+    uint32_t pure_checksum;
+    uint32_t max_name_len;
+    uint32_t max_uncompressed_size;
+} mohaa_pak_summary_t;
+
+typedef struct mohaa_pak_dir_entry {
+    const char *name;  /* Canonical NUL-terminated bytes. Valid until mohaa_pak_free. */
+    size_t name_len;
+    size_t ordinal;
+    int32_t is_dir;
+} mohaa_pak_dir_entry_t;
+
 /* Paths are counted byte strings without the terminating NUL. The archive
  * path is native bytes on Unix and UTF-8 elsewhere. Keep the underlying file
  * unchanged while any archive or reader handle refers to it.
  */
 mohaa_status_t mohaa_pak_open(const char *path, size_t path_len, mohaa_pak_t **out_pak);
+/* Mount a PK3 using persistent mmap'd .pakidx cache (under cache_dir/v1/pak)
+ * and lazy local-header validation. Pass cache_dir == NULL or cache_dir_len == 0
+ * to disable on-disk caching.
+ */
+mohaa_status_t mohaa_pak_open_indexed(const char *path, size_t path_len,
+                                      const char *cache_dir, size_t cache_dir_len,
+                                      mohaa_pak_t **out_pak);
+/* Mount count PK3 archives in parallel. Each out_paks[i] is set to a live
+ * handle on success or NULL on failure. out_statuses may be NULL.
+ */
+mohaa_status_t mohaa_pak_open_indexed_batch(const mohaa_pak_path_t *paths, size_t count,
+                                            const char *cache_dir, size_t cache_dir_len,
+                                            mohaa_pak_t **out_paks,
+                                            mohaa_status_t *out_statuses);
 mohaa_status_t mohaa_pak_free(mohaa_pak_t *pak);
+mohaa_status_t mohaa_pak_summary(const mohaa_pak_t *pak, uint32_t feed,
+                                 mohaa_pak_summary_t *out_summary);
 /* Ordinals follow on-disk directory order and include directory records. */
 mohaa_status_t mohaa_pak_entry_count(const mohaa_pak_t *pak, size_t *out_count);
 mohaa_status_t mohaa_pak_entry_info(const mohaa_pak_t *pak, size_t ordinal,
                                     mohaa_pak_entry_t *out_entry);
 mohaa_status_t mohaa_pak_find(const mohaa_pak_t *pak, const char *qpath, size_t qpath_len,
                               size_t *out_ordinal);
+/* Lookup a pre-canonicalized qpath (lowercase, '/' separators, no leading '/',
+ * no ".." / "::" / NUL) using its precomputed FNV-1a 64-bit hash.
+ * out_uncompressed_size may be NULL.
+ */
+mohaa_status_t mohaa_pak_find_hashed(const mohaa_pak_t *pak,
+                                     const char *canon_qpath, size_t canon_len,
+                                     uint64_t fnv1a64_hash,
+                                     size_t *out_ordinal,
+                                     size_t *out_uncompressed_size);
+/* Enumerate entries under dir in O(log D + K) via sorted directory buckets.
+ * Writes total matching count to *out_count on both MOHAA_OK and
+ * MOHAA_ERR_CAPACITY, filling up to min(total, capacity) slots in out_entries.
+ */
+mohaa_status_t mohaa_pak_list_dir(const mohaa_pak_t *pak,
+                                  const char *dir, size_t dir_len,
+                                  int32_t allow_subdirs,
+                                  mohaa_pak_dir_entry_t *out_entries,
+                                  size_t capacity,
+                                  size_t *out_count);
 mohaa_status_t mohaa_pak_checksum(const mohaa_pak_t *pak, uint32_t *out_checksum);
 mohaa_status_t mohaa_pak_pure_checksum(const mohaa_pak_t *pak, uint32_t feed,
                                        uint32_t *out_checksum);

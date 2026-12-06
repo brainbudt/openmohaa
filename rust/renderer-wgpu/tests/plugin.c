@@ -88,7 +88,15 @@ static cvar_t *setting(const char *name,const char *value,int flags) {
     if (!strcmp(name, "r_ext_compressed_textures")) cvar.integer = compressed_textures;
     return &cvar;
 }
-static void start_input(void *native) { window = native; assert(window); ++input_starts; }
+static int is_headless(void) {
+    const char *v = getenv("MOHAA_HEADLESS");
+    return v && v[0] && strcmp(v, "0") != 0;
+}
+static void start_input(void *native) {
+    window = native;
+    if (!is_headless()) assert(window);
+    ++input_starts;
+}
 static void restart_input(void) { ++input_restarts; }
 static int read_int(const char *name) { assert(!strcmp(name, "in_nograb")); return nograb; }
 static void set_value(const char *name, const char *value) {
@@ -134,6 +142,7 @@ static void metal_frame(refexport_t *api) {
     printf("%s, window %d x %d, texture limit %d\n",cfg.vendor_string,cfg.vidWidth,cfg.vidHeight,cfg.maxTextureSize);
     int shader=api->RegisterShader("fixture");
     assert(shader>0 && api->RegisterShaderNoMip("fixture")==shader);
+    assert(api->ImageExists("fixture") && !api->ImageExists("missing"));
     assert(api->GetShaderWidth(shader)==2 && api->GetShaderHeight(shader)==1);
     assert(api->RegisterModel("fixture.spr") > 0 && !api->RegisterModel("missing.spr"));
     int old_reads = reads;
@@ -234,7 +243,7 @@ int main(int argc,char **argv) {
     assert(argc == 3 && !strcmp(argv[2], "--metal"));
     refexport_t *api=handshake(get);
     assert(input_starts == 1 && input_stops == 0);
-    assert(api->ImageExists("fixture") && !api->ImageExists("missing"));
+    assert(!api->ImageExists("fixture") && !api->ImageExists("missing"));
     assert(reads == 0);
     byte *pic=NULL; int width=-1,height=-1;
     assert(api->LoadRawImage("fixture",&pic,&width,&height));
@@ -253,7 +262,7 @@ int main(int argc,char **argv) {
     metal_frame(api);
     api->Shutdown(qfalse);
     metal_frame(api);
-    window_changes(api);
+    if (!is_headless()) window_changes(api);
     assert(input_starts==1 && input_stops==0);
     api->Shutdown(qfalse);
     api->Shutdown(qtrue);

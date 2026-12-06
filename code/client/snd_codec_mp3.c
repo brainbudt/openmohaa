@@ -540,47 +540,37 @@ S_MP3_CodecOpenStream
 */
 
 #ifdef USE_RUST_CORE
-static int S_MP3_ScanBlocks(snd_stream_t *stream, mohaa_mp3_metadata *out)
-{
-    byte buffer[MP3_DATA_BUFSIZ];
-    mohaa_mp3_scanner scan = {0};
-    int offset = 0;
-
-    while (offset < stream->length)
-    {
-        size_t count = stream->length - offset;
-        if (count > sizeof(buffer))
-            count = sizeof(buffer);
-        count = FS_Read(buffer, count, stream->file);
-        if (!count || count > sizeof(buffer) || count > (size_t)(stream->length - offset)
-            || mohaa_audio_mp3_scan_block(&scan, buffer, count, offset, stream->length) != 0)
-            return -1;
-        offset += (int)count;
-    }
-    *out = scan.info;
-    return 0;
-}
-
 static int S_MP3_GetMetadata(const char *filename, snd_stream_t *stream)
 {
     mohaa_mp3_metadata m;
-    // Hash the complete encoded file: identical tags and opening frames can
-    // still precede a different duration or channel layout in a replacement.
+    mohaa_mp3_scanner scan = {0};
+    // Hash and scan the complete encoded file in a single pass.
     byte block[MP3_DATA_BUFSIZ];
     uint64_t fingerprint = UINT64_C(14695981039346656037);
-    for (int remaining = stream->length; remaining > 0;) {
-        size_t n = (size_t)remaining < sizeof(block) ? (size_t)remaining : sizeof(block);
-        if (FS_Read(block, n, stream->file) != n) return -1;
+    int offset = 0;
+    int scan_ok = 1;
+
+    while (offset < stream->length) {
+        size_t n = (size_t)(stream->length - offset);
+        if (n > sizeof(block))
+            n = sizeof(block);
+        if (FS_Read(block, n, stream->file) != n)
+            return -1;
         for (size_t i = 0; i < n; ++i)
             fingerprint = (fingerprint ^ block[i]) * UINT64_C(1099511628211);
-        remaining -= (int)n;
+        if (scan_ok && mohaa_audio_mp3_scan_block(&scan, block, n, offset, stream->length) != 0)
+            scan_ok = 0;
+        offset += (int)n;
     }
-    if (FS_Seek(stream->file, 0, FS_SEEK_SET) < 0) return -1;
-    int scanned = 0;
+
     if (mohaa_audio_mp3_lookup(filename, stream->length, fingerprint, &m) != 0)
     {
-        scanned = 1;
-        if (S_MP3_ScanBlocks(stream, &m) != 0)
+        if (scan_ok)
+        {
+            m = scan.info;
+            (void)mohaa_audio_mp3_store(filename, stream->length, fingerprint, &m);
+        }
+        else
         {
             // libmad also supports free-format files and can recover lost sync.
             if (FS_Seek(stream->file, 0, FS_SEEK_SET) < 0 || S_MP3_Scanfile(stream) < 0)
@@ -595,10 +585,9 @@ static int S_MP3_GetMetadata(const char *filename, snd_stream_t *stream)
             (void)mohaa_audio_mp3_store(filename, stream->length, fingerprint, &m);
             return 0;
         }
-        (void)mohaa_audio_mp3_store(filename, stream->length, fingerprint, &m);
     }
 
-    if ((scanned || m.audio_start) && FS_Seek(stream->file, m.audio_start, FS_SEEK_SET) < 0)
+    if (FS_Seek(stream->file, m.audio_start, FS_SEEK_SET) < 0)
         return -1;
     stream->info.rate = m.rate;
     stream->info.channels = m.channels;
@@ -746,51 +735,272 @@ int S_MP3_CodecReadStream(snd_stream_t* stream, int bytes, void* buffer)
 
 /*
 =====================================================================
+S_MP3_ScanMemory
+
+Scan all MP3 frame headers from an in-memory buffer to compute PCM
+metadata without re-reading the file from disk/PK3.
+=====================================================================
+*/
+static int S_MP3_ScanMemory(const byte *rawbuf, int rawlen, snd_info_t *info)
+{
+    struct mad_stream madstream;
+    struct mad_header madheader;
+    int retval;
+    int samplecount;
+
+    memset(info, 0, sizeof(*info));
+    mad_stream_init(&madstream);
+    mad_header_init(&madheader);
+    mad_stream_buffer(&madstream, rawbuf, (unsigned long)rawlen + MAD_BUFFER_GUARD);
+
+    while (1)
+    {
+        if ((retval = mad_header_decode(&madheader, &madstream)) < 0)
+        {
+            if (madstream.error == MAD_ERROR_BUFLEN)
+                break;
+
+            if (!MAD_RECOVERABLE(madstream.error))
+            {
+                mad_header_finish(&madheader);
+                mad_stream_finish(&madstream);
+                return retval;
+            }
+
+            mad_stream_skip(&madstream, madstream.skiplen);
+            if (madstream.next_frame && madstream.next_frame >= rawbuf + rawlen)
+                break;
+            continue;
+        }
+
+        if (madheader.layer != MAD_LAYER_III)
+        {
+            mad_header_finish(&madheader);
+            mad_stream_finish(&madstream);
+            return -1;
+        }
+
+        if (!info->samples)
+        {
+            info->rate = madheader.samplerate;
+            info->width = MP3_SAMPLE_WIDTH;
+            info->channels = MAD_NCHANNELS(&madheader);
+            info->samples = 0;
+            info->size = 0;
+            info->dataofs = 0;
+            info->dataalign = 1;
+        }
+        else if (info->rate != (int)madheader.samplerate ||
+                 info->channels != MAD_NCHANNELS(&madheader))
+        {
+            mad_header_finish(&madheader);
+            mad_stream_finish(&madstream);
+            return -1;
+        }
+
+        samplecount = MAD_NSBSAMPLES(&madheader) * MP3_PCMSAMPLES_PERSLICE;
+        if (info->size > INT_MAX - samplecount * info->channels * MP3_SAMPLE_WIDTH)
+        {
+            mad_header_finish(&madheader);
+            mad_stream_finish(&madstream);
+            return -1;
+        }
+        info->samples += samplecount;
+        info->size += samplecount * info->channels * MP3_SAMPLE_WIDTH;
+    }
+
+    mad_header_finish(&madheader);
+    mad_stream_finish(&madstream);
+
+    return info->samples > 0 ? 0 : -1;
+}
+
+/*
+=====================================================================
 S_MP3_CodecLoad
 
-We handle S_MP3_CodecLoad as a special case of the streaming functions
-where we read the whole stream at once.
+Read the encoded MP3 file once into temporary memory, obtain metadata
+in-memory, and decode directly into a Hunk_AllocateTempMemory buffer
+(matching all other S_*_CodecLoad implementations).
 ======================================================================
 */
 void* S_MP3_CodecLoad(const char* filename, snd_info_t* info)
 {
-    snd_stream_t* stream;
+    fileHandle_t file = 0;
+    int rawlen;
+    byte* rawbuf;
     byte* pcmbuffer;
+    int audio_start = 0;
+    struct mad_stream madstream;
+    struct mad_frame madframe;
+    struct mad_synth madsynth;
+    int destlen = 0;
+    int decode_err = 0;
 
-    // check if input is valid
-    if (!filename)
+    if (!filename || !info)
         return NULL;
 
-    stream = S_MP3_CodecOpenStream(filename);
-
-    if (!stream)
+    rawlen = FS_FOpenFileRead(filename, &file, qtrue, qtrue);
+    if (!file || rawlen <= 0)
+    {
+        if (file)
+            FS_FCloseFile(file);
         return NULL;
+    }
 
-    // copy over the info
-    info->rate = stream->info.rate;
-    info->width = stream->info.width;
-    info->channels = stream->info.channels;
-    info->samples = stream->info.samples;
-    info->dataofs = stream->info.dataofs;
+    rawbuf = Hunk_AllocateTempMemory(rawlen + MAD_BUFFER_GUARD);
+    if (!rawbuf)
+    {
+        FS_FCloseFile(file);
+        return NULL;
+    }
 
-    // allocate enough buffer for all pcm data
-    pcmbuffer = Z_Malloc(stream->info.size);
+    if (FS_Read(rawbuf, rawlen, file) != (size_t)rawlen)
+    {
+        FS_FCloseFile(file);
+        Hunk_FreeTempMemory(rawbuf);
+        return NULL;
+    }
+    FS_FCloseFile(file);
+    memset(rawbuf + rawlen, 0, MAD_BUFFER_GUARD);
+
+    memset(info, 0, sizeof(*info));
+
+#ifdef USE_RUST_CORE
+    {
+        mohaa_mp3_metadata m;
+        uint64_t fingerprint = UINT64_C(14695981039346656037);
+        for (int i = 0; i < rawlen; ++i)
+            fingerprint = (fingerprint ^ rawbuf[i]) * UINT64_C(1099511628211);
+
+        if (mohaa_audio_mp3_lookup(filename, rawlen, fingerprint, &m) == 0)
+        {
+            info->rate = m.rate;
+            info->channels = m.channels;
+            info->width = m.width;
+            info->samples = m.samples;
+            info->size = m.size;
+            info->dataofs = m.dataofs;
+            info->dataalign = 1;
+            audio_start = m.audio_start;
+        }
+        else
+        {
+            mohaa_mp3_scanner scan = {0};
+            if (mohaa_audio_mp3_scan_block(&scan, rawbuf, (size_t)rawlen, 0, rawlen) == 0)
+            {
+                m = scan.info;
+                (void)mohaa_audio_mp3_store(filename, rawlen, fingerprint, &m);
+                info->rate = m.rate;
+                info->channels = m.channels;
+                info->width = m.width;
+                info->samples = m.samples;
+                info->size = m.size;
+                info->dataofs = m.dataofs;
+                info->dataalign = 1;
+                audio_start = m.audio_start;
+            }
+            else if (S_MP3_ScanMemory(rawbuf, rawlen, info) == 0)
+            {
+                m.rate = info->rate;
+                m.channels = info->channels;
+                m.width = MP3_SAMPLE_WIDTH;
+                m.samples = info->samples;
+                m.size = info->size;
+                m.dataofs = info->dataofs;
+                m.audio_start = 0;
+                (void)mohaa_audio_mp3_store(filename, rawlen, fingerprint, &m);
+                audio_start = 0;
+            }
+            else
+            {
+                Hunk_FreeTempMemory(rawbuf);
+                return NULL;
+            }
+        }
+    }
+#else
+    if (S_MP3_ScanMemory(rawbuf, rawlen, info) < 0)
+    {
+        Hunk_FreeTempMemory(rawbuf);
+        return NULL;
+    }
+#endif
+
+    if (audio_start < 0 || audio_start >= rawlen ||
+        info->size <= 0 || info->rate <= 0 ||
+        (info->channels != 1 && info->channels != 2))
+    {
+        Hunk_FreeTempMemory(rawbuf);
+        return NULL;
+    }
+
+    pcmbuffer = Hunk_AllocateTempMemory(info->size);
     if (!pcmbuffer)
     {
-        S_MP3_CodecCloseStream(stream);
+        Hunk_FreeTempMemory(rawbuf);
         return NULL;
     }
 
-    info->size = S_MP3_CodecReadStream(stream, stream->info.size, pcmbuffer);
+    mad_stream_init(&madstream);
+    mad_frame_init(&madframe);
+    mad_synth_init(&madsynth);
+    mad_stream_buffer(&madstream, rawbuf + audio_start, (unsigned long)(rawlen - audio_start) + MAD_BUFFER_GUARD);
 
-    if (info->size <= 0)
+    while (destlen < info->size)
     {
-        // we didn't read anything at all. darn.
-        Z_Free(pcmbuffer);
-        pcmbuffer = NULL;
+        int wrote = 0;
+
+        if (mad_frame_decode(&madframe, &madstream))
+        {
+            if (madstream.error == MAD_ERROR_BUFLEN)
+                break;
+
+            if (MAD_RECOVERABLE(madstream.error))
+            {
+                mad_stream_skip(&madstream, madstream.skiplen);
+                if (madstream.next_frame && madstream.next_frame >= rawbuf + rawlen)
+                    break;
+                continue;
+            }
+
+            decode_err = 1;
+            break;
+        }
+
+        if (madframe.header.layer != MAD_LAYER_III)
+        {
+            decode_err = 1;
+            break;
+        }
+
+        mad_synth_frame(&madsynth, &madframe);
+
+        if (info->rate != (int)madsynth.pcm.samplerate ||
+            info->channels != madsynth.pcm.channels)
+        {
+            decode_err = 1;
+            break;
+        }
+
+        S_MP3_PCMCopy(pcmbuffer, &madsynth.pcm, destlen, 0, info->size - destlen, &wrote);
+        destlen += wrote;
     }
 
-    S_MP3_CodecCloseStream(stream);
+    mad_synth_finish(&madsynth);
+    mad_frame_finish(&madframe);
+    mad_stream_finish(&madstream);
+    Hunk_FreeTempMemory(rawbuf);
+
+    if (decode_err || destlen <= 0)
+    {
+        Hunk_FreeTempMemory(pcmbuffer);
+        return NULL;
+    }
+
+    info->size = destlen;
+    info->samples = destlen / (info->channels * MP3_SAMPLE_WIDTH);
+    info->dataalign = 1;
 
     return pcmbuffer;
 }

@@ -5,7 +5,14 @@ use crate::{
     world::{Matrix, Vertex},
 };
 use bytemuck::{Pod, Zeroable};
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
 use wgpu::{self as w, util::DeviceExt};
 
 pub fn picture_layout(device: &w::Device) -> w::BindGroupLayout {
@@ -370,6 +377,92 @@ pub struct RtResources {
     pub sky_env: SkyEnvironment,
 }
 impl RtResources {
+    fn empty_dummy(d: &w::Device, q: &w::Queue, layout: &w::BindGroupLayout) -> Self {
+        let nodes_buf = d.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: Some("RT empty BVH nodes"),
+            contents: bytemuck::bytes_of(&BvhNode::default()),
+            usage: w::BufferUsages::STORAGE,
+        });
+        let tris_buf = d.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: Some("RT empty BVH triangles"),
+            contents: bytemuck::bytes_of(&BvhTri::default()),
+            usage: w::BufferUsages::STORAGE,
+        });
+        let uniform_buf = d.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: Some("RT empty scene"),
+            contents: bytemuck::bytes_of(&RtUniform::default()),
+            usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+        });
+        let sky_tex = d.create_texture_with_data(
+            q,
+            &w::TextureDescriptor {
+                label: Some("RT dummy sky probe"),
+                size: w::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: w::TextureDimension::D2,
+                format: w::TextureFormat::Rgba8Unorm,
+                usage: w::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            w::util::TextureDataOrder::LayerMajor,
+            &[0, 0, 0, 255],
+        );
+        let sky_view = sky_tex.create_view(&Default::default());
+        let sampler = d.create_sampler(&w::SamplerDescriptor {
+            address_mode_u: w::AddressMode::Repeat,
+            mag_filter: w::FilterMode::Linear,
+            min_filter: w::FilterMode::Linear,
+            ..Default::default()
+        });
+        let group = d.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("RT dummy world"),
+            layout,
+            entries: &[
+                w::BindGroupEntry {
+                    binding: 0,
+                    resource: nodes_buf.as_entire_binding(),
+                },
+                w::BindGroupEntry {
+                    binding: 1,
+                    resource: tris_buf.as_entire_binding(),
+                },
+                w::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                w::BindGroupEntry {
+                    binding: 3,
+                    resource: w::BindingResource::TextureView(&sky_view),
+                },
+                w::BindGroupEntry {
+                    binding: 4,
+                    resource: w::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+        Self {
+            group,
+            uniform_buf,
+            node_count: 0,
+            tri_count: 0,
+            sky_env: SkyEnvironment {
+                sun_dir: [0., 0., 1.],
+                sun_strength: 0.,
+                sun_disk: 0.,
+                sun_color: [0.; 3],
+                zenith: [0.; 3],
+                horizon: [0.; 3],
+                has_sky_tex: false,
+                rgba: Vec::new(),
+            },
+        }
+    }
+
     pub fn new(
         d: &w::Device,
         q: &w::Queue,
@@ -802,11 +895,403 @@ impl SceneSlot {
 
 type PipelineKey = (Blend, AlphaTest, Layer, Stage, CullMode, bool, bool);
 
+fn uses_rt_shader(stage: Stage, layer: Layer) -> bool {
+    stage != Stage::RasterOnly && layer != Layer::ShadowFinish
+}
+
+fn create_raster_shader(d: &w::Device) -> w::ShaderModule {
+    let common = include_str!("world.wgsl")
+        .split("override rt_enabled")
+        .next()
+        .expect("world.wgsl defines override rt_enabled");
+    let source = format!(
+        "{}{}{}",
+        include_str!("alpha.wgsl"),
+        common,
+        include_str!("world_raster.wgsl"),
+    );
+    d.create_shader_module(w::ShaderModuleDescriptor {
+        label: Some("world raster"),
+        source: w::ShaderSource::Wgsl(source.into()),
+    })
+}
+
+fn create_rt_shader(d: &w::Device) -> w::ShaderModule {
+    d.create_shader_module(w::ShaderModuleDescriptor {
+        label: Some("world RT"),
+        source: w::ShaderSource::Wgsl(
+            concat!(
+                include_str!("alpha.wgsl"),
+                include_str!("rt.wgsl"),
+                include_str!("world.wgsl")
+            )
+            .into(),
+        ),
+    })
+}
+
+fn create_pipeline(
+    d: &w::Device,
+    layout: &w::PipelineLayout,
+    shader: &w::ShaderModule,
+    format: w::TextureFormat,
+    samples: u32,
+    cache: Option<&w::PipelineCache>,
+    key: PipelineKey,
+) -> w::RenderPipeline {
+    let (blend, alpha, layer, stage, cull, polygon_offset, skinned) = key;
+    let seed = matches!(stage, Stage::ReflectionSeed | Stage::VisibilitySeed);
+    let shadow = layer == Layer::ShadowFinish;
+    let rt_shader = uses_rt_shader(stage, layer);
+    let constants: HashMap<String, f64> = if rt_shader {
+        HashMap::from([
+            ("alpha_test".into(), alpha as u8 as f64),
+            ("fog_mode".into(), blend.fog_mode().into()),
+            (
+                "rt_rough_cache".into(),
+                f64::from(stage == Stage::RoughReflection),
+            ),
+            (
+                "rt_cached".into(),
+                f64::from(matches!(
+                    stage,
+                    Stage::RoughReflection | Stage::SharpReflection
+                )),
+            ),
+            ("rt_enabled".into(), f64::from(stage != Stage::RasterOnly)),
+            (
+                "rt_reflective".into(),
+                f64::from(matches!(
+                    stage,
+                    Stage::Reflective | Stage::RoughReflection | Stage::SharpReflection
+                )),
+            ),
+        ])
+    } else {
+        HashMap::from([
+            ("alpha_test".into(), alpha as u8 as f64),
+            ("fog_mode".into(), blend.fog_mode().into()),
+        ])
+    };
+    let depth = if layer == Layer::Sky {
+        crate::sky::sky_depth_state(depth_format(d))
+    } else {
+        w::DepthStencilState {
+            format: if seed {
+                w::TextureFormat::Depth32Float
+            } else {
+                depth_format(d)
+            },
+            // The stencil finish quad shades the world but has no physical depth.
+            depth_write_enabled: seed
+                || blend == Blend::OPAQUE
+                || (shadow && matches!(stage, Stage::Color | Stage::RasterOnly)),
+            depth_compare: w::CompareFunction::LessEqual,
+            stencil: if shadow {
+                let face = w::StencilFaceState {
+                    compare: w::CompareFunction::NotEqual,
+                    ..Default::default()
+                };
+                w::StencilState {
+                    front: face,
+                    back: face,
+                    read_mask: 255,
+                    write_mask: 0,
+                }
+            } else {
+                Default::default()
+            },
+            bias: if polygon_offset {
+                w::DepthBiasState {
+                    constant: -2,
+                    slope_scale: -2.0,
+                    clamp: 0.0,
+                }
+            } else {
+                Default::default()
+            },
+        }
+    };
+    let static_attributes =
+        w::vertex_attr_array![0=>Float32x3, 1=>Float32x2, 2=>Float32x2, 3=>Unorm8x4];
+    let skinned_attributes = w::vertex_attr_array![
+        0=>Float32x4, 1=>Float32x4, 2=>Float32x4, 3=>Float32x4,
+        4=>Uint32x4, 5=>Float32x3, 6=>Float32x2
+    ];
+    let static_buffers = [w::VertexBufferLayout {
+        array_stride: size_of::<Vertex>() as u64,
+        step_mode: w::VertexStepMode::Vertex,
+        attributes: &static_attributes,
+    }];
+    let skinned_buffers = [w::VertexBufferLayout {
+        array_stride: size_of::<SkinnedVertex>() as u64,
+        step_mode: w::VertexStepMode::Vertex,
+        attributes: &skinned_attributes,
+    }];
+    let color_targets = [
+        Some(w::ColorTargetState {
+            format: if seed {
+                w::TextureFormat::Rgba32Float
+            } else {
+                format
+            },
+            blend: if seed { None } else { blend.state() },
+            write_mask: w::ColorWrites::ALL,
+        }),
+        Some(w::TextureFormat::Rgba16Float.into()),
+    ];
+    // Quake 3 / OpenMoHAA BSP, terrain, patch, and TIKI front faces wind clockwise in
+    // WebGPU screen space (matching GL1's GL_CCW + glCullFace(GL_FRONT) for CT_FRONT_SIDED).
+    // Skybox/clouds and shadow-finish quads disable culling.
+    let cull_mode = if matches!(layer, Layer::Sky | Layer::ShadowFinish) {
+        None
+    } else {
+        match cull {
+            CullMode::Back => Some(w::Face::Back),
+            CullMode::Front => Some(w::Face::Front),
+            CullMode::None => None,
+        }
+    };
+    d.create_render_pipeline(&w::RenderPipelineDescriptor {
+        label: Some(if skinned {
+            "world stage (skinned)"
+        } else {
+            "world stage"
+        }),
+        layout: Some(layout),
+        vertex: w::VertexState {
+            module: shader,
+            entry_point: Some(if skinned { "vs_skinned" } else { "vs" }),
+            compilation_options: Default::default(),
+            buffers: if skinned {
+                &skinned_buffers
+            } else {
+                &static_buffers
+            },
+        },
+        primitive: w::PrimitiveState {
+            topology: w::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: w::FrontFace::Cw,
+            cull_mode,
+            unclipped_depth: false,
+            polygon_mode: w::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(depth),
+        multisample: w::MultisampleState {
+            count: if seed { 1 } else { samples },
+            ..Default::default()
+        },
+        fragment: Some(w::FragmentState {
+            module: shader,
+            entry_point: Some(if stage == Stage::VisibilitySeed {
+                "visibility_seed"
+            } else if seed {
+                "reflection_seed"
+            } else if shadow {
+                "shadow_finish"
+            } else {
+                "fs"
+            }),
+            compilation_options: w::PipelineCompilationOptions {
+                constants: &constants,
+                ..Default::default()
+            },
+            targets: &color_targets[..if stage == Stage::VisibilitySeed { 2 } else { 1 }],
+        }),
+        multiview: None,
+        cache,
+    })
+}
+
+fn prewarm_keys() -> Vec<PipelineKey> {
+    let mut keys = Vec::with_capacity(38);
+    // Prioritize common opaque world + sky + viewmodel keys first so early frames hit warm PSOs.
+    for blend in [Blend::OPAQUE, Blend::ALPHA, Blend::ADD] {
+        keys.push((
+            blend,
+            AlphaTest::None,
+            Layer::Sky,
+            Stage::RasterOnly,
+            CullMode::None,
+            false,
+            false,
+        ));
+    }
+    for skinned in [false, true] {
+        for cull in [CullMode::Back, CullMode::None] {
+            for alpha in [
+                AlphaTest::None,
+                AlphaTest::GreaterZero,
+                AlphaTest::AtLeastHalf,
+            ] {
+                keys.push((
+                    Blend::OPAQUE,
+                    alpha,
+                    Layer::World,
+                    Stage::RasterOnly,
+                    cull,
+                    false,
+                    skinned,
+                ));
+            }
+            for alpha in [AlphaTest::None, AlphaTest::GreaterZero] {
+                keys.push((
+                    Blend::ALPHA,
+                    alpha,
+                    Layer::World,
+                    Stage::RasterOnly,
+                    cull,
+                    false,
+                    skinned,
+                ));
+            }
+            keys.push((
+                Blend::ADD,
+                AlphaTest::None,
+                Layer::World,
+                Stage::RasterOnly,
+                cull,
+                false,
+                skinned,
+            ));
+            keys.push((
+                Blend::ALPHA,
+                AlphaTest::None,
+                Layer::Viewmodel,
+                Stage::RasterOnly,
+                cull,
+                false,
+                skinned,
+            ));
+        }
+        keys.push((
+            Blend::OPAQUE,
+            AlphaTest::None,
+            Layer::Viewmodel,
+            Stage::RasterOnly,
+            CullMode::Back,
+            false,
+            skinned,
+        ));
+    }
+    for cull in [CullMode::Back, CullMode::None] {
+        keys.push((
+            Blend::FILTER,
+            AlphaTest::None,
+            Layer::World,
+            Stage::RasterOnly,
+            cull,
+            false,
+            false,
+        ));
+    }
+    for blend in [Blend::OPAQUE, Blend::ALPHA] {
+        keys.push((
+            blend,
+            AlphaTest::None,
+            Layer::World,
+            Stage::RasterOnly,
+            CullMode::Back,
+            true,
+            false,
+        ));
+    }
+    keys
+}
+
+struct PrewarmState {
+    compiled: Mutex<HashMap<PipelineKey, w::RenderPipeline>>,
+    claimed: Mutex<HashSet<PipelineKey>>,
+    cancel: AtomicBool,
+}
+
+struct BackgroundPrewarm {
+    state: Arc<PrewarmState>,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl BackgroundPrewarm {
+    fn spawn(
+        device: w::Device,
+        layout: w::PipelineLayout,
+        shader: w::ShaderModule,
+        format: w::TextureFormat,
+        samples: u32,
+        cache: Option<w::PipelineCache>,
+    ) -> Self {
+        let state = Arc::new(PrewarmState {
+            compiled: Mutex::new(HashMap::new()),
+            claimed: Mutex::new(HashSet::new()),
+            cancel: AtomicBool::new(false),
+        });
+        let queue = Arc::new((prewarm_keys(), AtomicUsize::new(0)));
+        let worker_count = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 4));
+        let mut workers = Vec::with_capacity(worker_count);
+        for worker_idx in 0..worker_count {
+            let device = device.clone();
+            let layout = layout.clone();
+            let shader = shader.clone();
+            let cache = cache.clone();
+            let state = Arc::clone(&state);
+            let queue = Arc::clone(&queue);
+            if let Ok(handle) = std::thread::Builder::new()
+                .name(format!("wgpu-prewarm-{worker_idx}"))
+                .spawn(move || {
+                    while !state.cancel.load(Ordering::Relaxed) {
+                        let idx = queue.1.fetch_add(1, Ordering::Relaxed);
+                        let Some(&key) = queue.0.get(idx) else {
+                            break;
+                        };
+                        {
+                            let mut claimed =
+                                state.claimed.lock().unwrap_or_else(|e| e.into_inner());
+                            if !claimed.insert(key) {
+                                continue;
+                            }
+                        }
+                        let pipeline = create_pipeline(
+                            &device,
+                            &layout,
+                            &shader,
+                            format,
+                            samples,
+                            cache.as_ref(),
+                            key,
+                        );
+                        if state.cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let mut compiled = state.compiled.lock().unwrap_or_else(|e| e.into_inner());
+                        compiled.entry(key).or_insert(pipeline);
+                    }
+                })
+            {
+                workers.push(handle);
+            }
+        }
+        Self { state, workers }
+    }
+}
+
+impl Drop for BackgroundPrewarm {
+    fn drop(&mut self) {
+        self.state.cancel.store(true, Ordering::Relaxed);
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
 pub struct Pipelines {
     pub rt_layout: w::BindGroupLayout,
-    empty_rt: RtResources,
-    layout: w::PipelineLayout,
-    shader: w::ShaderModule,
+    empty_rt: Option<RtResources>,
+    raster_layout: w::PipelineLayout,
+    rt_pipeline_layout: w::PipelineLayout,
+    raster_shader: w::ShaderModule,
+    rt_shader: Option<w::ShaderModule>,
+    pipeline_cache: Option<w::PipelineCache>,
     format: w::TextureFormat,
     uniforms: w::BindGroupLayout,
     empty_hits: w::TextureView,
@@ -814,6 +1299,7 @@ pub struct Pipelines {
     reflections: Option<ReflectionTargets>,
     visibility: Option<ReflectionTargets>,
     pipelines: HashMap<PipelineKey, w::RenderPipeline>,
+    prewarm: Option<BackgroundPrewarm>,
     slots: Vec<SceneSlot>,
     ring_cursor: usize,
     submission_used: usize,
@@ -824,12 +1310,24 @@ pub struct Pipelines {
     screen: Option<crate::rt_screen::ScreenRt>,
 }
 impl Pipelines {
+    #[allow(dead_code)]
     pub fn new(
         d: &w::Device,
         q: &w::Queue,
         format: w::TextureFormat,
         picture: &w::BindGroupLayout,
         samples: u32,
+    ) -> Self {
+        Self::new_with_cache(d, q, format, picture, samples, None)
+    }
+
+    pub fn new_with_cache(
+        d: &w::Device,
+        q: &w::Queue,
+        format: w::TextureFormat,
+        picture: &w::BindGroupLayout,
+        samples: u32,
+        pipeline_cache: Option<w::PipelineCache>,
     ) -> Self {
         let sampled = |binding| w::BindGroupLayoutEntry {
             binding,
@@ -909,30 +1407,17 @@ impl Pipelines {
                 entry(4, w::BindingType::Sampler(w::SamplerBindingType::Filtering)),
             ],
         });
-        let empty_rt = RtResources::new(
-            d,
-            q,
-            &rt_layout,
-            Bvh::build(vec![]),
-            rt_bvh::build_sky_environment(None, &[None; 6], [0.; 3]),
-        )
-        .expect("device supports sentinel storage buffers");
-        let layout = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
-            label: Some("world materials"),
+        let raster_layout = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("world raster materials"),
+            bind_group_layouts: &[picture, picture, &uniforms],
+            push_constant_ranges: &[],
+        });
+        let rt_pipeline_layout = d.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("world RT materials"),
             bind_group_layouts: &[picture, picture, &uniforms, &rt_layout],
             push_constant_ranges: &[],
         });
-        let shader = d.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("world"),
-            source: w::ShaderSource::Wgsl(
-                concat!(
-                    include_str!("alpha.wgsl"),
-                    include_str!("rt.wgsl"),
-                    include_str!("world.wgsl")
-                )
-                .into(),
-            ),
-        });
+        let raster_shader = create_raster_shader(d);
         let empty_hits = reflection_texture(
             d,
             [1, 1],
@@ -947,14 +1432,26 @@ impl Pipelines {
         let slots = (0..RING_SLOTS)
             .map(|_| SceneSlot::new(d, q, &uniforms, &empty_hits, &empty_prop_colors))
             .collect();
-        let mut this = Self {
+        let prewarm = BackgroundPrewarm::spawn(
+            d.clone(),
+            raster_layout.clone(),
+            raster_shader.clone(),
+            format,
+            samples,
+            pipeline_cache.clone(),
+        );
+        Self {
             rt_layout,
-            empty_rt,
-            layout,
-            shader,
+            empty_rt: None,
+            raster_layout,
+            rt_pipeline_layout,
+            raster_shader,
+            rt_shader: None,
+            pipeline_cache,
             format,
             uniforms,
             pipelines: HashMap::new(),
+            prewarm: Some(prewarm),
             empty_hits,
             empty_prop_colors,
             reflections: None,
@@ -967,9 +1464,14 @@ impl Pipelines {
             depth: None,
             screen: None,
             samples,
-        };
-        this.prewarm(d);
-        this
+        }
+    }
+
+    #[cfg(test)]
+    fn replace_raster_shader(&mut self, shader: w::ShaderModule) {
+        self.prewarm = None;
+        self.pipelines.clear();
+        self.raster_shader = shader;
     }
 
     /// Marks the start of a new command encoder submission so previously submitted ring slots
@@ -978,121 +1480,27 @@ impl Pipelines {
         self.submission_used = 0;
     }
 
-    /// Precompiles the most common gameplay render pipelines up front to avoid mid-frame PSO hitches.
-    pub fn prewarm(&mut self, d: &w::Device) {
-        for skinned in [false, true] {
-            for cull in [CullMode::Back, CullMode::None] {
-                for alpha in [
-                    AlphaTest::None,
-                    AlphaTest::GreaterZero,
-                    AlphaTest::AtLeastHalf,
-                ] {
-                    self.prepare(
-                        d,
-                        (
-                            Blend::OPAQUE,
-                            alpha,
-                            Layer::World,
-                            Stage::RasterOnly,
-                            cull,
-                            false,
-                            skinned,
-                        ),
-                    );
-                }
-                for alpha in [AlphaTest::None, AlphaTest::GreaterZero] {
-                    self.prepare(
-                        d,
-                        (
-                            Blend::ALPHA,
-                            alpha,
-                            Layer::World,
-                            Stage::RasterOnly,
-                            cull,
-                            false,
-                            skinned,
-                        ),
-                    );
-                }
-                self.prepare(
-                    d,
-                    (
-                        Blend::ADD,
-                        AlphaTest::None,
-                        Layer::World,
-                        Stage::RasterOnly,
-                        cull,
-                        false,
-                        skinned,
-                    ),
-                );
-                self.prepare(
-                    d,
-                    (
-                        Blend::ALPHA,
-                        AlphaTest::None,
-                        Layer::Viewmodel,
-                        Stage::RasterOnly,
-                        cull,
-                        false,
-                        skinned,
-                    ),
-                );
+    fn drain_prewarm(&mut self) {
+        let Some(prewarm) = &self.prewarm else {
+            return;
+        };
+        if let Ok(mut compiled) = prewarm.state.compiled.try_lock() {
+            for (key, pipeline) in compiled.drain() {
+                self.pipelines.entry(key).or_insert(pipeline);
             }
-            self.prepare(
-                d,
-                (
-                    Blend::OPAQUE,
-                    AlphaTest::None,
-                    Layer::Viewmodel,
-                    Stage::RasterOnly,
-                    CullMode::Back,
-                    false,
-                    skinned,
-                ),
-            );
         }
-        for cull in [CullMode::Back, CullMode::None] {
-            self.prepare(
-                d,
-                (
-                    Blend::FILTER,
-                    AlphaTest::None,
-                    Layer::World,
-                    Stage::RasterOnly,
-                    cull,
-                    false,
-                    false,
-                ),
-            );
-        }
-        for blend in [Blend::OPAQUE, Blend::ALPHA] {
-            self.prepare(
-                d,
-                (
-                    blend,
-                    AlphaTest::None,
-                    Layer::World,
-                    Stage::RasterOnly,
-                    CullMode::Back,
-                    true,
-                    false,
-                ),
-            );
-        }
-        for blend in [Blend::OPAQUE, Blend::ALPHA, Blend::ADD] {
-            self.prepare(
-                d,
-                (
-                    blend,
-                    AlphaTest::None,
-                    Layer::Sky,
-                    Stage::RasterOnly,
-                    CullMode::None,
-                    false,
-                    false,
-                ),
-            );
+        if prewarm.workers.iter().all(|h| h.is_finished()) {
+            let prewarm = self.prewarm.take().unwrap();
+            let mut compiled = prewarm
+                .state
+                .compiled
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (key, pipeline) in compiled.drain() {
+                self.pipelines.entry(key).or_insert(pipeline);
+            }
+            drop(compiled);
+            drop(prewarm);
         }
     }
 
@@ -1100,162 +1508,39 @@ impl Pipelines {
         if self.pipelines.contains_key(&key) {
             return;
         }
-        let (blend, alpha, layer, stage, cull, polygon_offset, skinned) = key;
-        let seed = matches!(stage, Stage::ReflectionSeed | Stage::VisibilitySeed);
-        let shadow = layer == Layer::ShadowFinish;
-        let constants = HashMap::from([
-            ("alpha_test".into(), alpha as u8 as f64),
-            ("fog_mode".into(), blend.fog_mode().into()),
-            (
-                "rt_rough_cache".into(),
-                f64::from(stage == Stage::RoughReflection),
-            ),
-            (
-                "rt_cached".into(),
-                f64::from(matches!(
-                    stage,
-                    Stage::RoughReflection | Stage::SharpReflection
-                )),
-            ),
-            ("rt_enabled".into(), f64::from(stage != Stage::RasterOnly)),
-            (
-                "rt_reflective".into(),
-                f64::from(matches!(
-                    stage,
-                    Stage::Reflective | Stage::RoughReflection | Stage::SharpReflection
-                )),
-            ),
-        ]);
-        let depth = if layer == Layer::Sky {
-            crate::sky::sky_depth_state(depth_format(d))
-        } else {
-            w::DepthStencilState {
-                format: if seed {
-                    w::TextureFormat::Depth32Float
-                } else {
-                    depth_format(d)
-                },
-                // The stencil finish quad shades the world but has no physical depth.
-                depth_write_enabled: seed
-                    || blend == Blend::OPAQUE
-                    || (shadow && matches!(stage, Stage::Color | Stage::RasterOnly)),
-                depth_compare: w::CompareFunction::LessEqual,
-                stencil: if shadow {
-                    let face = w::StencilFaceState {
-                        compare: w::CompareFunction::NotEqual,
-                        ..Default::default()
-                    };
-                    w::StencilState {
-                        front: face,
-                        back: face,
-                        read_mask: 255,
-                        write_mask: 0,
-                    }
-                } else {
-                    Default::default()
-                },
-                bias: if polygon_offset {
-                    w::DepthBiasState {
-                        constant: -2,
-                        slope_scale: -2.0,
-                        clamp: 0.0,
-                    }
-                } else {
-                    Default::default()
-                },
+        if let Some(prewarm) = &self.prewarm {
+            if let Ok(mut compiled) = prewarm.state.compiled.lock()
+                && let Some(pipeline) = compiled.remove(&key)
+            {
+                self.pipelines.insert(key, pipeline);
+                return;
             }
-        };
-        let static_attributes =
-            w::vertex_attr_array![0=>Float32x3, 1=>Float32x2, 2=>Float32x2, 3=>Unorm8x4];
-        let skinned_attributes = w::vertex_attr_array![
-            0=>Float32x4, 1=>Float32x4, 2=>Float32x4, 3=>Float32x4,
-            4=>Uint32x4, 5=>Float32x3, 6=>Float32x2
-        ];
-        let static_buffers = [w::VertexBufferLayout {
-            array_stride: size_of::<Vertex>() as u64,
-            step_mode: w::VertexStepMode::Vertex,
-            attributes: &static_attributes,
-        }];
-        let skinned_buffers = [w::VertexBufferLayout {
-            array_stride: size_of::<SkinnedVertex>() as u64,
-            step_mode: w::VertexStepMode::Vertex,
-            attributes: &skinned_attributes,
-        }];
-        let color_targets = [
-            Some(w::ColorTargetState {
-                format: if seed {
-                    w::TextureFormat::Rgba32Float
-                } else {
-                    self.format
-                },
-                blend: if seed { None } else { blend.state() },
-                write_mask: w::ColorWrites::ALL,
-            }),
-            Some(w::TextureFormat::Rgba16Float.into()),
-        ];
-        // Quake 3 / OpenMoHAA BSP, terrain, patch, and TIKI front faces wind clockwise in
-        // WebGPU screen space (matching GL1's GL_CCW + glCullFace(GL_FRONT) for CT_FRONT_SIDED).
-        // Skybox/clouds and shadow-finish quads disable culling.
-        let cull_mode = if matches!(layer, Layer::Sky | Layer::ShadowFinish) {
-            None
-        } else {
-            match cull {
-                CullMode::Back => Some(w::Face::Back),
-                CullMode::Front => Some(w::Face::Front),
-                CullMode::None => None,
+            if let Ok(mut claimed) = prewarm.state.claimed.lock() {
+                claimed.insert(key);
             }
+        }
+        let pipeline = if uses_rt_shader(key.3, key.2) {
+            let rt_shader = self.rt_shader.get_or_insert_with(|| create_rt_shader(d));
+            create_pipeline(
+                d,
+                &self.rt_pipeline_layout,
+                rt_shader,
+                self.format,
+                self.samples,
+                self.pipeline_cache.as_ref(),
+                key,
+            )
+        } else {
+            create_pipeline(
+                d,
+                &self.raster_layout,
+                &self.raster_shader,
+                self.format,
+                self.samples,
+                self.pipeline_cache.as_ref(),
+                key,
+            )
         };
-        let pipeline = d.create_render_pipeline(&w::RenderPipelineDescriptor {
-            label: Some(if skinned {
-                "world stage (skinned)"
-            } else {
-                "world stage"
-            }),
-            layout: Some(&self.layout),
-            vertex: w::VertexState {
-                module: &self.shader,
-                entry_point: Some(if skinned { "vs_skinned" } else { "vs" }),
-                compilation_options: Default::default(),
-                buffers: if skinned {
-                    &skinned_buffers
-                } else {
-                    &static_buffers
-                },
-            },
-            primitive: w::PrimitiveState {
-                topology: w::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: w::FrontFace::Cw,
-                cull_mode,
-                unclipped_depth: false,
-                polygon_mode: w::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: Some(depth),
-            multisample: w::MultisampleState {
-                count: if seed { 1 } else { self.samples },
-                ..Default::default()
-            },
-            fragment: Some(w::FragmentState {
-                module: &self.shader,
-                entry_point: Some(if stage == Stage::VisibilitySeed {
-                    "visibility_seed"
-                } else if seed {
-                    "reflection_seed"
-                } else if shadow {
-                    "shadow_finish"
-                } else {
-                    "fs"
-                }),
-                compilation_options: w::PipelineCompilationOptions {
-                    constants: &constants,
-                    ..Default::default()
-                },
-                targets: &color_targets[..if stage == Stage::VisibilitySeed { 2 } else { 1 }],
-            }),
-            multiview: None,
-            cache: None,
-        });
         self.pipelines.insert(key, pipeline);
     }
     pub fn encode(
@@ -1267,6 +1552,7 @@ impl Pipelines {
         scene: &Scene,
         previous: bool,
     ) {
+        self.drain_prewarm();
         let [width, height] = size;
         let new_depth = self.depth.as_ref().is_none_or(|depth| depth.size != size);
         if new_depth {
@@ -1329,7 +1615,7 @@ impl Pipelines {
                 draw.layer,
                 if settings.is_some() && draw.layer == Layer::ShadowFinish {
                     Stage::ShadowOverlay
-                } else if rt.counts[0] == 0 || draw.rt_mat[3] == 0. {
+                } else if rt.counts[0] == 0 || (draw.rt_mat[3] == 0. && draw.rt_mat[2] != 1.0) {
                     Stage::RasterOnly
                 } else if rt.params[2] > 0.001 && draw.rt_mat[0] > 0.01 {
                     if cached && draw.rt_mat[2] == 2. {
@@ -1543,7 +1829,13 @@ impl Pipelines {
 
         let screen = settings.as_ref().map(|settings| {
             let screen = self.screen.get_or_insert_with(|| {
-                crate::rt_screen::ScreenRt::new(d, &self.rt_layout, self.format, self.samples)
+                crate::rt_screen::ScreenRt::new_with_cache(
+                    d,
+                    &self.rt_layout,
+                    self.format,
+                    self.samples,
+                    self.pipeline_cache.as_ref(),
+                )
             });
             let local = visibility.and_then(|r| r.local.as_ref());
             screen.prepare_scaled(
@@ -1560,10 +1852,23 @@ impl Pipelines {
             );
             &*screen
         });
+        let needs_rt_group = rt.counts[0] != 0 || settings.is_some() || cached || shade_cache;
+        let rt_group = if needs_rt_group {
+            Some(match &scene.rt {
+                Some(res) => &res.group,
+                None => {
+                    &self
+                        .empty_rt
+                        .get_or_insert_with(|| RtResources::empty_dummy(d, q, &self.rt_layout))
+                        .group
+                }
+            })
+        } else {
+            None
+        };
         let slot = &self.slots[slot_idx];
         let pipelines = &self.pipelines;
         let scratch_ranges = &self.scratch_ranges;
-        let rt_group = &scene.rt.as_deref().unwrap_or(&self.empty_rt).group;
         let split = screen.is_some() && scene.draws.iter().any(|d| d.layer == Layer::Viewmodel);
         let draw_scene =
             |pass: &mut w::RenderPass<'_>, area: [u32; 4], stage: Stage, viewmodels: bool| {
@@ -1573,7 +1878,9 @@ impl Pipelines {
                 if !instances_ok {
                     return;
                 }
-                pass.set_bind_group(3, rt_group, &[]);
+                if let Some(rt_group) = rt_group {
+                    pass.set_bind_group(3, rt_group, &[]);
+                }
                 let mut bound_layer: Option<Layer> = None;
                 let mut bound_vb: Option<&w::Buffer> = None;
                 let mut bound_ib: Option<&w::Buffer> = None;
@@ -1772,7 +2079,10 @@ impl Pipelines {
             });
             draw_scene(&mut pass, scene.viewport, Stage::Color, viewmodels);
             drop(pass);
-            if !viewmodels && let Some(screen) = screen {
+            if !viewmodels
+                && let Some(screen) = screen
+                && let Some(rt_group) = rt_group
+            {
                 screen.encode(
                     encoder,
                     rt_group,
@@ -2480,11 +2790,12 @@ mod gpu_tests {
                         );
                         let mut baseline =
                             Pipelines::new(&device, &queue, target.format(), &layout, 1);
-                        baseline.pipelines.clear();
-                        baseline.shader = device.create_shader_module(w::ShaderModuleDescriptor {
-                            label: Some("pre-RT fragment reference"),
-                            source: w::ShaderSource::Wgsl(reference.into()),
-                        });
+                        baseline.replace_raster_shader(device.create_shader_module(
+                            w::ShaderModuleDescriptor {
+                                label: Some("pre-RT fragment reference"),
+                                source: w::ShaderSource::Wgsl(reference.into()),
+                            },
+                        ));
                         let expected = read(&mut baseline, &scene);
                         assert_eq!(off, expected);
                     }
@@ -3028,6 +3339,45 @@ mod gpu_tests {
                     "scene {i} wrong on reused 6-slot ring: got {got:?}, expected {expected:?}"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn raster_only_defers_rt_shader_and_empty_rt_until_needed() {
+        test_scene(|device, queue, mut pipelines, mut scene, target, _, _| {
+            assert!(pipelines.rt_shader.is_none());
+            assert!(pipelines.empty_rt.is_none());
+
+            // Raster-only encode must not instantiate RT shader or empty_rt.
+            let mut encoder = device.create_command_encoder(&Default::default());
+            pipelines.encode(
+                (&device, &queue),
+                &mut encoder,
+                (&target.create_view(&Default::default()), None),
+                [4, 4],
+                &scene,
+                false,
+            );
+            queue.submit([encoder.finish()]);
+            assert!(pipelines.rt_shader.is_none());
+            assert!(pipelines.empty_rt.is_none());
+
+            // Enabling RT without scene.rt lazily instantiates both rt_shader and 1x1 empty_rt.
+            scene.rt = None;
+            scene.rt_uniform.counts = [1, 0, 0, 0];
+            scene.draws[0].rt_mat = [0.0, 0.04, 0.0, 1.0];
+            let mut encoder = device.create_command_encoder(&Default::default());
+            pipelines.encode(
+                (&device, &queue),
+                &mut encoder,
+                (&target.create_view(&Default::default()), None),
+                [4, 4],
+                &scene,
+                false,
+            );
+            queue.submit([encoder.finish()]);
+            assert!(pipelines.rt_shader.is_some());
+            assert!(pipelines.empty_rt.is_some());
         });
     }
 }

@@ -11,9 +11,6 @@ pub(crate) fn identity() -> orientation_t {
 pub unsafe extern "C" fn RegisterSkin(_: *const c_char) -> qhandle_t {
     guard(0, || 0)
 }
-pub unsafe extern "C" fn EndRegistration() {
-    guard_void(|| {});
-}
 pub unsafe extern "C" fn LerpTag(
     tag: *mut orientation_t,
     _: qhandle_t,

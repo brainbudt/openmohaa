@@ -32,6 +32,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "cl_uigamespy.h"
 
 #include <chrono>
+#include <string>
 
 typedef struct {
     float             fadetime;
@@ -3826,20 +3827,22 @@ CL_EndRegistration
 */
 void CL_EndRegistration(void)
 {
-    int start, end;
+    int     start, end;
+    cvar_t *com_touchMemory;
 
     start = Sys_Milliseconds();
 
     S_EndRegistration();
     re.EndRegistration();
 
-    if (!Sys_LowPhysicalMemory()) {
+    com_touchMemory = Cvar_Get("com_touchMemory", "0", 0);
+    if (com_touchMemory->integer && !Sys_LowPhysicalMemory()) {
         Com_TouchMemory();
     }
 
     end = Sys_Milliseconds();
 
-    Com_Printf("CL_EndRegistration: %5.2f seconds\n", (float)(start - end) / 1000.0);
+    Com_Printf("CL_EndRegistration: %5.2f seconds\n", (float)(end - start) / 1000.0);
 }
 
 /*
@@ -4639,7 +4642,6 @@ static void UI_CreateRendererOptionsMenu(void)
     UILabel *valRenderer = makeValueBox(y, "val_renderer", "cl_renderer", false);
     UI_AddLinkString(valRenderer, "wgpu", "wgpu");
     UI_AddLinkString(valRenderer, "opengl1", "opengl1");
-    UI_AddLinkString(valRenderer, "opengl2", "opengl2");
     UI_MakeRendererButton(container, 340, y, 116, 24, "btn_rend_wgpu", "wgpu", "set cl_renderer wgpu", "cl_renderer", "wgpu");
     UI_MakeRendererButton(
         container, 466, y, 116, 24, "btn_rend_gl1", "opengl1", "set cl_renderer opengl1", "cl_renderer", "opengl1"
@@ -5247,7 +5249,7 @@ void CL_FinishedStartStage(void)
         intro_stage.alpha_start = 1.0;
         intro_stage.alpha_end   = 1.0;
 
-        wait                  = ui_legalscreen_stay->value * 1000.0;
+        wait                  = ui_titlescreen_stay->value * 1000.0;
         intro_stage.fadetime  = 0.0;
         intro_stage.starttime = cls.realtime;
         intro_stage.endtime   = cls.realtime + wait;
@@ -5366,8 +5368,12 @@ CL_TryStartIntro
 */
 void CL_TryStartIntro(void)
 {
-    if (developer->integer || !cl_playintro->integer) {
-        UI_ToggleConsole();
+    qboolean skipForStartupCmd = Com_HasStartupMapOrConnectCommand();
+
+    if (developer->integer || !cl_playintro->integer || Sys_IsHeadless() || skipForStartupCmd) {
+        if (!Sys_IsHeadless() && (!skipForStartupCmd || developer->integer)) {
+            UI_ToggleConsole();
+        }
     } else {
         // FIXME: no intro from now
         Cvar_Set(cl_playintro->name, "0");
@@ -5753,7 +5759,7 @@ void CL_InitializeUI(void)
     ui_legalscreen_fadeout = Cvar_Get("ui_legalscreen_fadeout", "1", 0);
     ui_legalscreen_stay    = Cvar_Get("ui_legalscreen_stay", "3", 0);
     cl_greenfps            = Cvar_Get("cl_greenfps", "0", 1);
-    cl_playintro           = Cvar_Get("cl_playintro", "1", 0);
+    cl_playintro           = Cvar_Get("cl_playintro", Sys_IsHeadless() ? "0" : "1", 0);
     cl_movieaudio          = Cvar_Get("cl_movieaudio", "1", 0);
     Cvar_Get("ui_startmap", "", 1);
     Cvar_Get("dlg_badsave", "This save game is invalid", 0);
@@ -5888,14 +5894,64 @@ void CL_InitializeUI(void)
         dmbox->setBorderStyle(border_outline);
     }
 
-    // Load all urc files
+    // Load all urc files (deferring clearly modal menus to on-demand ForceLoad;
+    // keep main, hud_*, connecting, loading*, console, dialog*, StatsScreen,
+    // video options, scoreboards, vote*, and any custom mod URCs eager).
+    const auto shouldDeferURC = [](const char *fname) -> bool {
+        if (!fname || !fname[0]) {
+            return false;
+        }
+        // Modal options / controls / audio (never defer "video options.urc")
+        if (!Q_stricmp(fname, "options_main.urc") || !Q_stricmp(fname, "audio options.urc")
+            || !Q_stricmp(fname, "advancedoptions.urc") || !Q_stricmp(fname, "controls.urc")
+            || !Q_stricmp(fname, "calibrate_monitor.urc")) {
+            return true;
+        }
+        // Modal multiplayer / server browser / load-save / team select menus
+        if (!Q_stricmpn(fname, "multiplayer", 11) || !Q_stricmpn(fname, "join", 4)
+            || !Q_stricmp(fname, "FilterMenu.urc") || !Q_stricmp(fname, "map_rotation_setup.urc")
+            || !Q_stricmp(fname, "instant_action_menu.urc") || !Q_stricmpn(fname, "loadsave", 8)
+            || !Q_stricmp(fname, "dm_ffamodelselect.urc") || !Q_stricmpn(fname, "dm_primaryselect", 16)
+            || !Q_stricmp(fname, "dm_teamselect.urc") || !Q_stricmp(fname, "obj_teamselect.urc")) {
+            return true;
+        }
+        // Modal SP briefings / mission difficulty / debrief / medals / credits
+        if (!Q_stricmpn(fname, "briefing", 8) || !Q_stricmpn(fname, "mission", 7)
+            || !Q_stricmpn(fname, "bastogne", 8) || !Q_stricmpn(fname, "dday", 4)
+            || !Q_stricmpn(fname, "e1l", 3) || !Q_stricmpn(fname, "e2l", 3) || !Q_stricmpn(fname, "e3l", 3)
+            || !Q_stricmpn(fname, "t1l", 3) || !Q_stricmpn(fname, "t2l", 3) || !Q_stricmpn(fname, "t3l", 3)
+            || !Q_stricmp(fname, "credits1.urc") || !Q_stricmp(fname, "medals.urc")
+            || !Q_stricmp(fname, "war_records.urc") || !Q_stricmp(fname, "demohelp.urc")) {
+            return true;
+        }
+        // Modal error / disconnect / splash / dev tool dialogs
+        if (!Q_stricmp(fname, "badserveraddy.urc") || !Q_stricmp(fname, "disconnected.urc")
+            || !Q_stricmp(fname, "serverdisconnected.urc") || !Q_stricmp(fname, "serverfull.urc")
+            || !Q_stricmp(fname, "servertimeout.urc") || !Q_stricmp(fname, "wrongversion.urc")
+            || !Q_stricmp(fname, "patch_available.urc") || !Q_stricmp(fname, "errormessage.urc")
+            || !Q_stricmp(fname, "eascreen.urc") || !Q_stricmp(fname, "EMITTER.URC")
+            || !Q_stricmp(fname, "LODTool.URC") || !Q_stricmp(fname, "ZOUND.URC")
+            || !Q_stricmp(fname, "decals.URC") || !Q_stricmp(fname, "smoke.URC")
+            || !Q_stricmp(fname, "leveldesign.urc") || !Q_stricmp(fname, "greytest.urc")
+            || !Q_stricmp(fname, "animate2.urc") || !Q_stricmp(fname, "cinematicmenu.urc")
+            || !Q_stricmp(fname, "cinemaquickmenu.urc")) {
+            return true;
+        }
+        return false;
+    };
+
     filenames = FS_ListFiles("ui/", "urc", qfalse, &nfiles);
 
     for (i = 0; i < nfiles; i++) {
         char szFilename[MAX_QPATH];
 
         Com_sprintf(szFilename, sizeof(szFilename), "ui/%s", filenames[i]);
-        new UILayout(szFilename);
+        if (shouldDeferURC(filenames[i])) {
+            UILayout *layout = new UILayout();
+            layout->Load(szFilename, false);
+        } else {
+            new UILayout(szFilename);
+        }
     }
 
     FS_FreeFileList(filenames);
@@ -5967,8 +6023,9 @@ static unsigned int  loadCountHigh;
 std::chrono::time_point<std::chrono::steady_clock> startCount;
 
 static unsigned int  loadCount;
-static unsigned int  lastTime   = 0;
-static unsigned int  updateTime = 0;
+static unsigned int  lastTime      = 0;
+static unsigned int  loadStartTime = 0;
+static unsigned int  updateTime    = 0;
 static unsigned int  loadNumber;
 static unsigned int  totalLoadTime;
 static unsigned int  currentLoadTime;
@@ -6129,8 +6186,17 @@ void UI_TestUpdateScreen(unsigned int timeout)
     unsigned int newTime = Sys_Milliseconds();
     unsigned int startRenderTime, endRenderTime;
 
-    if (timeout > 0 && (newTime - lastTime) < (timeout + updateTime)) {
-        return;
+    if (timeout > 0) {
+        if (cls.loading != LOAD_PROGRESS_FALSE && (newTime - loadStartTime) < 150) {
+            return;
+        }
+        if ((newTime - lastTime) < (timeout + updateTime)) {
+            return;
+        }
+    }
+
+    if (cls.loading == LOAD_PROGRESS_LOAD && totalLoadTime > 0) {
+        Cvar_SetValue("loadingbar", (float)currentLoadTime / (float)totalLoadTime);
     }
 
     startRenderTime = Sys_Milliseconds();
@@ -6154,7 +6220,7 @@ void UI_ClearResource(void)
     }
 
     UI_BeginLoadResource();
-    UI_TestUpdateScreen(0);
+    UI_TestUpdateScreen(150);
 }
 
 /*
@@ -6174,10 +6240,9 @@ void UI_LoadResource(const char *name)
         UI_BeginLoadResource();
     } else if (cls.loading == LOAD_PROGRESS_LOAD) {
         UI_RegisterLoadResource(name);
-        Cvar_SetValue("loadingbar", (float)currentLoadTime / (float)totalLoadTime);
     }
 
-    UI_TestUpdateScreen(33);
+    UI_TestUpdateScreen(150);
 }
 
 /*
@@ -6385,14 +6450,18 @@ void UI_BeginLoad(const char *pszMapName)
 
         L_ProcessPendingEvents();
 
-        lastTime = Sys_Milliseconds();
+        lastTime      = Sys_Milliseconds();
+        loadStartTime = lastTime;
+        updateTime    = 0;
     } else {
         cls.loading = LOAD_PROGRESS_DEFAULT;
 
         // process all events
         L_ProcessPendingEvents();
 
-        lastTime = Sys_Milliseconds();
+        lastTime      = Sys_Milliseconds();
+        loadStartTime = lastTime;
+        updateTime    = 0;
     }
 
     if (com_sv_running->integer) {
@@ -6464,18 +6533,24 @@ void UI_EndLoad(void)
             }
 
             file = FS_FOpenFileWrite_HomeData(loadName);
-            Com_sprintf(buf, sizeof(buf), "%d\n%d %d\n", MAP_INFO_VERSION, loadNumber, size);
-            FS_Write(buf, strlen(buf), file);
+            if (file) {
+                std::string outBuf;
+                outBuf.reserve((size_t)size + (size_t)loadNumber * 16 + 64);
 
-            //
-            // Save individual resources (name and time)
-            //
-            for (i = 0; i < loadNumber; i++) {
-                Com_sprintf(buf, sizeof(buf), "%s\n%d\n", base[i]->name, base[i]->loadCount);
-                FS_Write(buf, strlen(buf), file);
+                Com_sprintf(buf, sizeof(buf), "%d\n%d %d\n", MAP_INFO_VERSION, loadNumber, size);
+                outBuf.append(buf);
+
+                //
+                // Save individual resources (name and time)
+                //
+                for (i = 0; i < loadNumber; i++) {
+                    Com_sprintf(buf, sizeof(buf), "%s\n%d\n", base[i]->name, base[i]->loadCount);
+                    outBuf.append(buf);
+                }
+
+                FS_Write(outBuf.data(), (int)outBuf.size(), file);
+                FS_FCloseFile(file);
             }
-
-            FS_FCloseFile(file);
             Z_Free(base);
         }
         UI_DeleteLoadInfo();

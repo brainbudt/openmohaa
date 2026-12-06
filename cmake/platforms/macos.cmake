@@ -72,11 +72,6 @@ function(finish_macos_app)
             add_dependencies(${CLIENT_BINARY} ${RENDERER_GL1_BINARY})
         endif()
 
-        if(BUILD_RENDERER_GL2)
-            set_output_dirs(${RENDERER_GL2_BINARY} SUBDIRECTORY ${MACOS_APP_BINARY_DIR})
-            add_dependencies(${CLIENT_BINARY} ${RENDERER_GL2_BINARY})
-        endif()
-
         if(BUILD_RENDERER_WGPU AND TARGET ${RENDERER_WGPU_BINARY})
             set(RENDERER_WGPU_APP_DIR "${CMAKE_BINARY_DIR}/$<CONFIG>/${MACOS_APP_BINARY_DIR}")
             add_custom_command(TARGET ${RENDERER_WGPU_BINARY} POST_BUILD

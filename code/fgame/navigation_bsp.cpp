@@ -1041,23 +1041,17 @@ NavigationBSP::ProcessBSPForNavigation
 */
 void NavigationBSP::ProcessBSPForNavigation(const char *mapname)
 {
-    int                  length;
-    int                  i;
-    qhandle_t            handle;
     Container<cshader_t> shaders;
 
-    // load it
-    length = gi.FS_FOpenFile(mapname, &handle, qtrue, qtrue);
-    if (length <= 0) {
+    navMap.worldMap.surfaces.FreeObjectList();
+    navMap.subModels.FreeObjectList();
+    ClearBounds(navMap.worldMap.bounds[0], navMap.worldMap.bounds[1]);
+
+    // Read the entire BSP once via FS_ReadFile (hits retained BspCache in RAM)
+    // and slice lumps directly from memory without backward-seek re-inflation.
+    bspMap_c bspMap(mapname, 0, 0);
+    if (bspMap.length <= 0) {
         return;
-    }
-
-    bspMap_c bspMap(mapname, handle, length);
-
-    gi.FS_Read(&bspMap.header, sizeof(dheader_t), bspMap.h);
-
-    for (i = 0; i < sizeof(dheader_t) / 4; i++) {
-        ((int *)&bspMap.header)[i] = LittleLong(((int *)&bspMap.header)[i]);
     }
 
     LoadShaders(bspMap.LoadLump(LUMP_SHADERS), shaders);

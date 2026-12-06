@@ -155,10 +155,6 @@ void SetTeam(gentity_t *ent, char *s);
 void Cmd_FollowCycle_f(gentity_t *ent, int dir);
 
 //
-// g_items.c
-//
-
-//
 // g_utils.c
 //
 
@@ -286,9 +282,6 @@ qboolean G_RadiusDamage(vec3_t origin, gentity_t *attacker, float damage, float 
 int      G_InvulnerabilityEffect(gentity_t *targ, vec3_t dir, vec3_t point, vec3_t impactpoint, vec3_t bouncedir);
 void     body_die(gentity_t *self, gentity_t *inflictor, gentity_t *attacker, int damage, int meansOfDeath);
 void     TossClientItems(gentity_t *self);
-#ifdef MISSIONPACK
-void TossClientPersistantPowerups(gentity_t *self);
-#endif
 void TossClientCubes(gentity_t *self);
 
 // damage flags
@@ -312,10 +305,6 @@ gentity_t *fire_grenade(gentity_t *self, vec3_t start, vec3_t aimdir);
 gentity_t *fire_rocket(gentity_t *self, vec3_t start, vec3_t dir);
 gentity_t *fire_bfg(gentity_t *self, vec3_t start, vec3_t dir);
 gentity_t *fire_grapple(gentity_t *self, vec3_t start, vec3_t dir);
-#ifdef MISSIONPACK
-gentity_t *fire_nail(gentity_t *self, vec3_t start, vec3_t forward, vec3_t right, vec3_t up);
-gentity_t *fire_prox(gentity_t *self, vec3_t start, vec3_t aimdir);
-#endif
 
 //
 // g_mover.c
@@ -333,20 +322,6 @@ void trigger_teleporter_touch(gentity_t *self, gentity_t *other, trace_t *trace)
 // g_misc.c
 //
 void TeleportPlayer(gentity_t *player, vec3_t origin, vec3_t angles);
-#ifdef MISSIONPACK
-void DropPortalSource(gentity_t *ent);
-void DropPortalDestination(gentity_t *ent);
-#endif
-
-//
-// g_weapon.c
-//
-qboolean LogAccuracyHit(gentity_t *target, gentity_t *attacker);
-void     SnapVectorTowards(vec3_t v, vec3_t to);
-qboolean CheckGauntletAttack(gentity_t *ent);
-void     Weapon_HookFree(gentity_t *ent);
-void     Weapon_HookThink(gentity_t *ent);
-void     CalcMuzzlePoint(gentity_t *ent, vec3_t forward, vec3_t right, vec3_t up, vec3_t muzzlePoint);
 
 //
 // g_client.c
@@ -374,14 +349,6 @@ void               CalculateRanks(void);
 qboolean G_ConsoleCommand(void);
 void     G_ProcessIPBans(void);
 qboolean G_FilterPacket(char *from);
-
-//
-// g_weapon.c
-//
-void FireWeapon(gentity_t *ent);
-#ifdef MISSIONPACK
-void G_StartKamikaze(gentity_t *ent);
-#endif
 
 //
 // p_hud.c
@@ -442,13 +409,6 @@ void     Team_CheckDroppedItem(gentity_t *dropped);
 qboolean CheckObeliskAttack(gentity_t *obelisk, gentity_t *attacker);
 
 //
-// g_mem.c
-//
-void *G_Alloc(int size);
-void  G_InitMemory(void);
-void  Svcmd_GameMem_f(void);
-
-//
 // g_session.c
 //
 void G_ReadClientSessionData(gclient_t *client);
@@ -456,13 +416,6 @@ void G_InitClientPersistant(gclient_t *client, const char *userinfo);
 
 void G_InitWorldSession(void);
 void G_WriteSessionData(void);
-
-//
-// g_arenas.c
-//
-void UpdateTournamentInfo(void);
-void SpawnModelsOnVictoryPads(void);
-void Svcmd_AbortPodium_f(void);
 
 //
 // g_bot.c

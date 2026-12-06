@@ -77,7 +77,7 @@ protected:
 protected:
     void        InitConstStrings(void);
     void        CloseGameScript();
-    GameScript *GetGameScriptInternal(str& filename);
+    GameScript *GetGameScriptInternal(str& filename, bool recompile = false);
     void        ExecuteRunning();
     void        Cache(Event *ev);
     void        RegisterAliasAndCache(Event *ev);

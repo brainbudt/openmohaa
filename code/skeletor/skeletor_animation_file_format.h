@@ -83,6 +83,7 @@ typedef struct skelAnimDataGameHeader_s {
     bool                 bHasDelta;
     bool                 bHasMorph;
     bool                 bHasUpper;
+    bool                 bContiguousSlab;
     int                  numFrames;
     SkelVec3             totalDelta;
     float                totalAngleDelta;

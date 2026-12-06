@@ -170,6 +170,7 @@ enum sfx_flags_t {
     SFX_FLAG_STREAMED      = 4,
     SFX_FLAG_NO_OFFSET     = 8,
     SFX_FLAG_NULL          = 16,
+    SFX_FLAG_DEFERRED      = 32,
 };
 
 enum loopsound_flags_t {
@@ -206,8 +207,10 @@ void load_sfx_info();
 // snd_dma_new.cpp
 //
 
-sfx_t *S_FindName(const char *name, int sequenceNumber);
-void   S_DefaultSound(sfx_t *sfx);
+sfx_t   *S_FindName(const char *name, int sequenceNumber);
+void     S_DefaultSound(sfx_t *sfx);
+qboolean S_EnsureSoundLoaded(sfx_t *sfx);
+void     S_BuildSfxInfoMap(void);
 
 void S_LoadData(soundsystemsavegame_t *pSave);
 void S_SaveData(soundsystemsavegame_t *pSave);

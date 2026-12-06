@@ -35,6 +35,28 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "entity.h"
 #include "misc.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+static inline uint64_t PackJumpFallGridCell(int32_t cx, int32_t cy) noexcept
+{
+    return (static_cast<uint64_t>(static_cast<uint32_t>(cx)) << 32)
+         | static_cast<uint64_t>(static_cast<uint32_t>(cy));
+}
+
+struct JumpFallCandidatePair {
+    int i;
+    int j;
+};
+
+} // namespace
+
 CLASS_DECLARATION(Class, INavigationMapExtension, NULL) {
     {NULL, NULL}
 };
@@ -191,78 +213,151 @@ bool NavigationMapExtension_JumpFall::AreVertsValid(const vec3_t pos1, const vec
 
 void NavigationMapExtension_JumpFall::Handle(Container<offMeshNavigationPoint>& points, const rcPolyMesh *polyMesh)
 {
-    int             i, j;
-    vec3_t         *vertpos;
-    Vector          pos1, pos2;
-    bool           *walkableVert;
-    unsigned short *vertreg;
-    unsigned char  *verttype;
-
-    walkableVert = new bool[polyMesh->nverts];
-    vertpos      = new vec3_t[polyMesh->nverts];
-    vertreg      = new unsigned short[polyMesh->nverts];
-    verttype     = new unsigned char[polyMesh->nverts];
-
-    for (i = 0; i < polyMesh->nverts; i++) {
-        walkableVert[i] = false;
-        vertreg[i]      = 0;
-        verttype[i]     = 0;
-
-        GetPolyMeshVertPosition(polyMesh, i, vertpos[i]);
-        FixupPoint(vertpos[i]);
+    if (!polyMesh || polyMesh->nverts <= 0) {
+        return;
     }
 
-    for (i = 0; i < polyMesh->npolys; i++) {
+    const int nverts = polyMesh->nverts;
+
+    std::vector<uint8_t>        walkableVert(static_cast<size_t>(nverts), 0);
+    std::vector<unsigned short> vertreg(static_cast<size_t>(nverts), 0);
+    std::vector<unsigned char>  verttype(static_cast<size_t>(nverts), 0);
+    std::unique_ptr<vec3_t[]>   vertpos(new vec3_t[static_cast<size_t>(nverts)]);
+
+    for (int i = 0; i < polyMesh->npolys; i++) {
         const unsigned short *poly = &polyMesh->polys[i * polyMesh->nvp * 2];
 
         if (polyMesh->areas[i] != RC_WALKABLE_AREA) {
             continue;
         }
 
-        for (j = 0; j < polyMesh->nvp; j++) {
+        for (int j = 0; j < polyMesh->nvp; j++) {
             if (poly[j] == RC_MESH_NULL_IDX) {
                 break;
             }
 
-            assert(poly[j] < polyMesh->nverts);
-            walkableVert[poly[j]] = true;
+            assert(poly[j] < nverts);
+            walkableVert[poly[j]] = 1;
             vertreg[poly[j]]      = polyMesh->regs[i];
         }
     }
 
-    for (i = 0; i < polyMesh->nverts; i++) {
+    static constexpr float kGridCellSize = 256.0f;
+    std::vector<int32_t>   cellX(static_cast<size_t>(nverts), 0);
+    std::vector<int32_t>   cellY(static_cast<size_t>(nverts), 0);
+    int                    walkableCount = 0;
+
+    for (int i = 0; i < nverts; i++) {
         if (!walkableVert[i]) {
             continue;
         }
 
-        for (j = i + 1; j < polyMesh->nverts; j++) {
-            if (!walkableVert[j]) {
-                continue;
+        GetPolyMeshVertPosition(polyMesh, i, vertpos[i]);
+        FixupPoint(vertpos[i]);
+
+        cellX[i] = static_cast<int32_t>(floorf(vertpos[i][0] / kGridCellSize));
+        cellY[i] = static_cast<int32_t>(floorf(vertpos[i][1] / kGridCellSize));
+        walkableCount++;
+    }
+
+    if (walkableCount < 2) {
+        return;
+    }
+
+    // Build a 256-unit 2D spatial hash grid with intrusive per-cell linked lists.
+    // Because AreVertsValid requires XY distance <= 256 (an exact power of two),
+    // any valid neighbor j must lie in the 3x3 cells surrounding (cellX[i], cellY[i]).
+    std::vector<int>                  nextVert(static_cast<size_t>(nverts), -1);
+    std::unordered_map<uint64_t, int> cellHead;
+    cellHead.reserve(static_cast<size_t>(walkableCount));
+
+    for (int i = nverts - 1; i >= 0; i--) {
+        if (!walkableVert[i]) {
+            continue;
+        }
+
+        const uint64_t key = PackJumpFallGridCell(cellX[i], cellY[i]);
+        auto           it  = cellHead.find(key);
+        if (it != cellHead.end()) {
+            nextVert[i] = it->second;
+            it->second  = i;
+        } else {
+            cellHead.emplace(key, i);
+        }
+    }
+
+    std::vector<int>                   neighbors;
+    std::vector<JumpFallCandidatePair> pass2Candidates;
+    neighbors.reserve(64);
+    pass2Candidates.reserve(static_cast<size_t>(walkableCount) * 4);
+
+    for (int i = 0; i < nverts; i++) {
+        if (!walkableVert[i]) {
+            continue;
+        }
+
+        const unsigned short regI = vertreg[i];
+        const int32_t        cx   = cellX[i];
+        const int32_t        cy   = cellY[i];
+
+        neighbors.clear();
+        for (int32_t dx = -1; dx <= 1; dx++) {
+            for (int32_t dy = -1; dy <= 1; dy++) {
+                const auto it = cellHead.find(PackJumpFallGridCell(cx + dx, cy + dy));
+                if (it == cellHead.end()) {
+                    continue;
+                }
+
+                for (int j = it->second; j != -1; j = nextVert[j]) {
+                    if (j <= i) {
+                        continue;
+                    }
+                    if (vertreg[j] == regI) {
+                        continue;
+                    }
+                    if (!AreVertsValid(vertpos[i], vertpos[j])) {
+                        continue;
+                    }
+                    neighbors.push_back(j);
+                }
             }
+        }
 
-            if (vertreg[j] == vertreg[i]) {
-                continue;
-            }
+        if (neighbors.empty()) {
+            continue;
+        }
 
-            if (!AreVertsValid(vertpos[i], vertpos[j])) {
-                continue;
-            }
-            pos1 = vertpos[i];
-            pos2 = vertpos[j];
+        // Preserve exact ascending (i, j) iteration order of the original nested loop
+        std::sort(neighbors.begin(), neighbors.end());
 
-            offMeshNavigationPoint point;
+        const Vector pos1(vertpos[i]);
+        for (const int j : neighbors) {
+            const Vector pos2(vertpos[j]);
+            const float  dx       = pos2.x - pos1.x;
+            const float  dy       = pos2.y - pos1.y;
+            const float  dz       = pos2.z - pos1.z;
+            const float  absDz    = fabsf(dz);
+            const float  dist2DSq = dx * dx + dy * dy;
 
-            if (AddPoint(points, CanConnectStraightPoint(polyMesh, pos1, pos2))) {
+            if (absDz <= STEPSIZE && AddPoint(points, CanConnectStraightPoint(polyMesh, pos1, pos2))) {
                 verttype[i] = verttype[j] = 1;
                 continue;
             }
-            if (AddPoint(points, CanConnectJumpPoint(polyMesh, pos1, pos2))) {
+            if (absDz <= NavigationMapExtensionConfiguration::agentJumpHeight
+                && (dist2DSq + dz * dz) <= Square(128.0f) + 0.01f
+                && AddPoint(points, CanConnectJumpPoint(polyMesh, pos1, pos2))) {
                 verttype[i] = verttype[j] = 2;
                 continue;
             }
-            if (AddPoint(points, CanConnectFallPoint(polyMesh, pos1, pos2))) {
+            if (absDz <= 600.0f && dist2DSq <= Square(absDz + 0.01f)
+                && AddPoint(points, CanConnectFallPoint(polyMesh, pos1, pos2))) {
                 verttype[i] = verttype[j] = 3;
                 continue;
+            }
+
+            if (absDz <= 600.0f
+                && dist2DSq <= Square(absDz + NavigationMapExtensionConfiguration::agentJumpHeight + 0.01f)) {
+                pass2Candidates.push_back({i, j});
             }
         }
     }
@@ -273,43 +368,19 @@ void NavigationMapExtension_JumpFall::Handle(Container<offMeshNavigationPoint>& 
     //  that would allow the bot to get around the obstacle or exit an area
     //
 
-    for (i = 0; i < polyMesh->nverts; i++) {
-        if (!walkableVert[i]) {
+    for (const JumpFallCandidatePair& pair : pass2Candidates) {
+        if (verttype[pair.i] && verttype[pair.j]) {
             continue;
         }
 
-        for (j = i + 1; j < polyMesh->nverts; j++) {
-            if (!walkableVert[j]) {
-                continue;
-            }
+        const Vector pos1(vertpos[pair.i]);
+        const Vector pos2(vertpos[pair.j]);
 
-            if (vertreg[j] == vertreg[i]) {
-                continue;
-            }
-
-            if (verttype[i] && verttype[j]) {
-                continue;
-            }
-
-            if (!AreVertsValid(vertpos[i], vertpos[j])) {
-                continue;
-            }
-            pos1 = vertpos[i];
-            pos2 = vertpos[j];
-
-            offMeshNavigationPoint point;
-
-            if (AddPoint(points, CanConnectJumpOverLedgePoint(polyMesh, pos1, pos2))) {
-                verttype[i] = verttype[j] = 4;
-                continue;
-            }
+        if (AddPoint(points, CanConnectJumpOverLedgePoint(polyMesh, pos1, pos2))) {
+            verttype[pair.i] = verttype[pair.j] = 4;
+            continue;
         }
     }
-
-    delete[] verttype;
-    delete[] vertreg;
-    delete[] vertpos;
-    delete[] walkableVert;
 }
 
 void NavigationMapExtension_JumpFall::FixupPoint(vec3_t pos)
@@ -706,6 +777,13 @@ offMeshNavigationPoint NavigationMapExtension_JumpFall::CanConnectJumpOverLedgeP
     dir    = delta;
     dir.z  = 0;
     length = dir.normalize();
+
+    // Since startInAir.z <= start.z + agentJumpHeight and startInAir.xy == start.xy,
+    // fallheight = startInAir.z - end.z <= heightDiff + agentJumpHeight.
+    // Reject impossible XY spans before issuing any world traces.
+    if (length > heightDiff + NavigationMapExtensionConfiguration::agentJumpHeight + 0.01f) {
+        return {};
+    }
 
     // Check for this situation:
     //

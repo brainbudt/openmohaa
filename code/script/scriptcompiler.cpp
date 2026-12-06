@@ -69,7 +69,128 @@ void ScriptCompiler::Reset()
     bCanBreak    = false;
     bCanContinue = false;
 
-    prev_opcode_pos = 0;
+    prev_opcode_pos      = 0;
+    hasUnsupportedOpcode = false;
+}
+
+bool ScriptCompiler::IsCacheableOpcode(int opcode)
+{
+    switch (opcode) {
+    case OP_DONE:
+    case OP_BOOL_JUMP_FALSE4:
+    case OP_BOOL_JUMP_TRUE4:
+    case OP_VAR_JUMP_FALSE4:
+    case OP_VAR_JUMP_TRUE4:
+    case OP_BOOL_LOGICAL_AND:
+    case OP_BOOL_LOGICAL_OR:
+    case OP_VAR_LOGICAL_AND:
+    case OP_VAR_LOGICAL_OR:
+    case OP_JUMP4:
+    case OP_JUMP_BACK4:
+    case OP_STORE_INT0:
+    case OP_STORE_INT1:
+    case OP_STORE_INT2:
+    case OP_STORE_INT3:
+    case OP_STORE_INT4:
+    case OP_BOOL_STORE_FALSE:
+    case OP_BOOL_STORE_TRUE:
+    case OP_STORE_STRING:
+    case OP_STORE_FLOAT:
+    case OP_STORE_VECTOR:
+    case OP_CALC_VECTOR:
+    case OP_STORE_NULL:
+    case OP_STORE_NIL:
+    case OP_EXEC_CMD0:
+    case OP_EXEC_CMD1:
+    case OP_EXEC_CMD2:
+    case OP_EXEC_CMD3:
+    case OP_EXEC_CMD4:
+    case OP_EXEC_CMD5:
+    case OP_EXEC_CMD_COUNT1:
+    case OP_EXEC_CMD_METHOD0:
+    case OP_EXEC_CMD_METHOD1:
+    case OP_EXEC_CMD_METHOD2:
+    case OP_EXEC_CMD_METHOD3:
+    case OP_EXEC_CMD_METHOD4:
+    case OP_EXEC_CMD_METHOD5:
+    case OP_EXEC_CMD_METHOD_COUNT1:
+    case OP_EXEC_METHOD0:
+    case OP_EXEC_METHOD1:
+    case OP_EXEC_METHOD2:
+    case OP_EXEC_METHOD3:
+    case OP_EXEC_METHOD4:
+    case OP_EXEC_METHOD5:
+    case OP_EXEC_METHOD_COUNT1:
+    case OP_LOAD_GAME_VAR:
+    case OP_LOAD_LEVEL_VAR:
+    case OP_LOAD_LOCAL_VAR:
+    case OP_LOAD_PARM_VAR:
+    case OP_LOAD_SELF_VAR:
+    case OP_LOAD_GROUP_VAR:
+    case OP_LOAD_OWNER_VAR:
+    case OP_LOAD_FIELD_VAR:
+    case OP_LOAD_ARRAY_VAR:
+    case OP_LOAD_CONST_ARRAY1:
+    case OP_STORE_FIELD_REF:
+    case OP_STORE_ARRAY_REF:
+    case OP_MARK_STACK_POS:
+    case OP_STORE_PARAM:
+    case OP_RESTORE_STACK_POS:
+    case OP_LOAD_STORE_GAME_VAR:
+    case OP_LOAD_STORE_LEVEL_VAR:
+    case OP_LOAD_STORE_LOCAL_VAR:
+    case OP_LOAD_STORE_PARM_VAR:
+    case OP_LOAD_STORE_SELF_VAR:
+    case OP_LOAD_STORE_GROUP_VAR:
+    case OP_LOAD_STORE_OWNER_VAR:
+    case OP_STORE_GAME_VAR:
+    case OP_STORE_LEVEL_VAR:
+    case OP_STORE_LOCAL_VAR:
+    case OP_STORE_PARM_VAR:
+    case OP_STORE_SELF_VAR:
+    case OP_STORE_GROUP_VAR:
+    case OP_STORE_OWNER_VAR:
+    case OP_STORE_FIELD:
+    case OP_STORE_ARRAY:
+    case OP_STORE_GAME:
+    case OP_STORE_LEVEL:
+    case OP_STORE_LOCAL:
+    case OP_STORE_PARM:
+    case OP_STORE_SELF:
+    case OP_STORE_GROUP:
+    case OP_STORE_OWNER:
+    case OP_BIN_BITWISE_AND:
+    case OP_BIN_BITWISE_OR:
+    case OP_BIN_BITWISE_EXCL_OR:
+    case OP_BIN_EQUALITY:
+    case OP_BIN_INEQUALITY:
+    case OP_BIN_LESS_THAN:
+    case OP_BIN_GREATER_THAN:
+    case OP_BIN_LESS_THAN_OR_EQUAL:
+    case OP_BIN_GREATER_THAN_OR_EQUAL:
+    case OP_BIN_PLUS:
+    case OP_BIN_MINUS:
+    case OP_BIN_MULTIPLY:
+    case OP_BIN_DIVIDE:
+    case OP_BIN_PERCENTAGE:
+    case OP_UN_MINUS:
+    case OP_UN_COMPLEMENT:
+    case OP_UN_TARGETNAME:
+    case OP_BOOL_UN_NOT:
+    case OP_VAR_UN_NOT:
+    case OP_UN_CAST_BOOLEAN:
+    case OP_UN_INC:
+    case OP_UN_DEC:
+    case OP_UN_SIZE:
+    case OP_SWITCH:
+    case OP_NOP:
+    case OP_BIN_SHIFT_LEFT:
+    case OP_BIN_SHIFT_RIGHT:
+        return true;
+
+    default:
+        return false;
+    }
 }
 
 unsigned char ScriptCompiler::PrevOpcode()
@@ -854,12 +975,18 @@ void ScriptCompiler::EmitOpcode(int opcode, unsigned int sourcePos)
         return;
     }
 
+    if (!IsCacheableOpcode(opcode)) {
+        hasUnsupportedOpcode = true;
+    }
+
     if (script->m_ProgToSource) {
         sourceinfo_t info;
 
         info.sourcePos = sourcePos;
 
-        script->GetSourceAt(sourcePos, NULL, info.column, info.line);
+        if (sourcePos < script->m_SourceLength) {
+            script->GetSourceAt(sourcePos, NULL, info.column, info.line);
+        }
         script->m_ProgToSource->addKeyValue(code_pos) = info;
     }
 
@@ -1577,6 +1704,16 @@ bool ScriptCompiler::Compile(GameScript *gameScript, unsigned char *progBuffer, 
     prog_ptr = progBuffer;
 
     gameScript->m_ProgToSource = new con_set<const unsigned char *, sourceinfo_t>;
+    if (parsedata.total_length >= 64) {
+        int estEntries = static_cast<int>(parsedata.total_length / 4);
+        if (estEntries > 16384) {
+            estEntries = 16384;
+        }
+        if (estEntries & 1) {
+            estEntries++;
+        }
+        gameScript->m_ProgToSource->resize(estEntries);
+    }
 
     compileSuccess = true;
 
@@ -1696,24 +1833,10 @@ void CompileAssemble(const char *filename, const char *outputfile)
 
 bool GetCompiledScript(GameScript *scr)
 {
-    /*
-    Archiver arc;
-
-    arc.SetSilent(true);
-    arc.Read(scr->Filename(), false);
-
-    if (!arc.NoErrors()) {
+    if (!scr || scr->ConstFilename() == STRING_NULL) {
         return false;
     }
 
-    arc.SetSilent(false);
-
-    scr->Archive(arc);
-
-    arc.Close();
-
-    return true;
-    */
-    // FIXME: not used?
-    return false;
+    bool manifestFastPath = false;
+    return scr->LoadFromDiskCache(scr->Filename().c_str(), manifestFastPath);
 }

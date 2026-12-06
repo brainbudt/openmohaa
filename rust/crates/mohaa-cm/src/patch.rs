@@ -19,19 +19,23 @@ const SIDE_FRONT: u8 = 0;
 const SIDE_BACK: u8 = 1;
 const SIDE_ON: u8 = 2;
 
-#[derive(Clone, Copy, Debug)]
+const PLANE_HASH_BUCKETS: usize = 1024;
+const PLANE_HASH_MASK: usize = PLANE_HASH_BUCKETS - 1;
+const EMPTY_LINK: u16 = u16::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct PatchPlane {
     plane: [f32; 4],
     signbits: u8,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct PatchFacet {
     surface_plane: u16,
     borders: Range<u32>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct PatchCollide {
     bounds: [Vec3; 2],
     planes: Vec<PatchPlane>,
@@ -39,20 +43,140 @@ pub(crate) struct PatchCollide {
     borders: Vec<(u16, bool)>,
 }
 
-struct Grid {
+struct PlaneHash {
+    bucket_head: [u16; PLANE_HASH_BUCKETS],
+    bucket_epoch: [u16; PLANE_HASH_BUCKETS],
+    next: Vec<u16>,
+    epoch: u16,
+    has_overflow_plane: bool,
+}
+
+impl PlaneHash {
+    fn new() -> Self {
+        Self {
+            bucket_head: [EMPTY_LINK; PLANE_HASH_BUCKETS],
+            bucket_epoch: [0; PLANE_HASH_BUCKETS],
+            next: Vec::with_capacity(256),
+            epoch: 1,
+            has_overflow_plane: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.next.clear();
+        self.has_overflow_plane = false;
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.bucket_epoch.fill(0);
+            self.epoch = 1;
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, idx: u16, plane: [f32; 4]) {
+        if !plane[0].is_finite()
+            || !plane[1].is_finite()
+            || !plane[2].is_finite()
+            || !plane[3].is_finite()
+            || plane[3].abs() > 1e12
+        {
+            self.has_overflow_plane = true;
+            self.next.push(EMPTY_LINK);
+            return;
+        }
+        let bx = ((f64::from(plane[0].abs()) + 0.125) * 4.0).floor() as i32;
+        let by = ((f64::from(plane[1].abs()) + 0.125) * 4.0).floor() as i32;
+        let bz = ((f64::from(plane[2].abs()) + 0.125) * 4.0).floor() as i32;
+        let bd = ((f64::from(plane[3].abs()) + 0.25) * 2.0).floor() as i64;
+        let bucket = plane_bucket(bx, by, bz, bd);
+        let prev = if self.bucket_epoch[bucket] == self.epoch {
+            self.bucket_head[bucket]
+        } else {
+            self.bucket_epoch[bucket] = self.epoch;
+            EMPTY_LINK
+        };
+        self.next.push(prev);
+        self.bucket_head[bucket] = idx;
+    }
+}
+
+#[inline]
+fn quantize_normal(v: f32) -> ([i32; 2], usize) {
+    let s = (f64::from(v.abs()) + 0.125) * 4.0;
+    let c = s.floor() as i32;
+    let frac = s - f64::from(c);
+    if frac < 0.001 {
+        ([c, c - 1], 2)
+    } else if frac > 0.999 {
+        ([c, c + 1], 2)
+    } else {
+        ([c, c], 1)
+    }
+}
+
+#[inline]
+fn quantize_dist(d: f32) -> ([i64; 2], usize) {
+    let s = (f64::from(d.abs()) + 0.25) * 2.0;
+    let c = s.floor() as i64;
+    let frac = s - c as f64;
+    if frac < 0.05 {
+        ([c, c - 1], 2)
+    } else if frac > 0.95 {
+        ([c, c + 1], 2)
+    } else {
+        ([c, c], 1)
+    }
+}
+
+#[inline]
+fn plane_bucket(bx: i32, by: i32, bz: i32, bd: i64) -> usize {
+    let mut h = (bx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= (by as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= (bz as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h ^= (bd as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    ((h ^ (h >> 32)) as usize) & PLANE_HASH_MASK
+}
+
+/// Reusable per-thread scratch workspace for `PatchCollide::generate_with_workspace`.
+pub(crate) struct PatchWorkspace {
+    grid_points: Vec<Vec3>,
+    grid_planes: Vec<[i32; 2]>,
+    facet_borders: Vec<(i32, bool)>,
+    plane_hash: PlaneHash,
+    plane_nx: Vec<f32>,
+    plane_ny: Vec<f32>,
+    plane_nz: Vec<f32>,
+    plane_d: Vec<f32>,
+}
+
+impl PatchWorkspace {
+    pub(crate) fn new() -> Self {
+        Self {
+            grid_points: vec![[0.0; 3]; MAX_GRID_SIZE * MAX_GRID_SIZE],
+            grid_planes: Vec::with_capacity(256),
+            facet_borders: Vec::with_capacity(32),
+            plane_hash: PlaneHash::new(),
+            plane_nx: Vec::with_capacity(256),
+            plane_ny: Vec::with_capacity(256),
+            plane_nz: Vec::with_capacity(256),
+            plane_d: Vec::with_capacity(256),
+        }
+    }
+}
+
+struct Grid<'a> {
     width: usize,
     height: usize,
     wrap_width: bool,
     wrap_height: bool,
-    points: Vec<Vec3>, // [i * MAX_GRID_SIZE + j] -> stored densely as [i * stride + j] or Vec<Vec<Vec3>>
+    points: &'a mut [Vec3],
 }
 
-impl Grid {
-    fn new(width: usize, height: usize, points: &[Vec3]) -> Self {
-        let mut grid = vec![[0.0; 3]; MAX_GRID_SIZE * MAX_GRID_SIZE];
+impl<'a> Grid<'a> {
+    fn init(storage: &'a mut [Vec3], width: usize, height: usize, points: &[Vec3]) -> Self {
         for i in 0..width {
             for j in 0..height {
-                grid[i * MAX_GRID_SIZE + j] = points[j * width + i];
+                storage[i * MAX_GRID_SIZE + j] = points[j * width + i];
             }
         }
         Self {
@@ -60,7 +184,7 @@ impl Grid {
             height,
             wrap_width: false,
             wrap_height: false,
-            points: grid,
+            points: storage,
         }
     }
 
@@ -279,7 +403,20 @@ fn snap_vector(normal: &mut Vec3) {
     }
 }
 
-fn base_winding_for_plane(normal: Vec3, dist: f32) -> Option<Vec<Vec3>> {
+#[derive(Clone, Copy)]
+struct Winding {
+    points: [Vec3; MAX_POINTS_ON_WINDING],
+    len: usize,
+}
+
+impl Winding {
+    #[inline]
+    fn as_slice(&self) -> &[Vec3] {
+        &self.points[..self.len]
+    }
+}
+
+fn base_winding_for_plane(normal: Vec3, dist: f32) -> Option<Winding> {
     let mut max = -MAP_SIZE;
     let mut major = None;
     for (i, &c) in normal.iter().enumerate() {
@@ -312,13 +449,19 @@ fn base_winding_for_plane(normal: Vec3, dist: f32) -> Option<Vec<Vec3>> {
     let p1 = std::array::from_fn(|i| org[i] + vright[i] + vup[i]);
     let p2 = std::array::from_fn(|i| org[i] + vright[i] - vup[i]);
     let p3 = std::array::from_fn(|i| org[i] - vright[i] - vup[i]);
-    Some(vec![p0, p1, p2, p3])
+    let mut points = [[0.0_f32; 3]; MAX_POINTS_ON_WINDING];
+    points[0] = p0;
+    points[1] = p1;
+    points[2] = p2;
+    points[3] = p3;
+    Some(Winding { points, len: 4 })
 }
 
-fn chop_winding_in_place(winding: &mut Option<Vec<Vec3>>, normal: Vec3, dist: f32, epsilon: f32) {
-    let Some(points) = winding.as_ref() else {
+fn chop_winding_in_place(winding: &mut Option<Winding>, normal: Vec3, dist: f32, epsilon: f32) {
+    let Some(w) = winding.as_ref() else {
         return;
     };
+    let points = w.as_slice();
     let n = points.len();
     let mut dists = [0.0_f32; MAX_POINTS_ON_WINDING + 4];
     let mut sides = [0_u8; MAX_POINTS_ON_WINDING + 4];
@@ -348,15 +491,26 @@ fn chop_winding_in_place(winding: &mut Option<Vec<Vec3>>, normal: Vec3, dist: f3
         return;
     }
 
-    let mut out = Vec::with_capacity(n + 4);
+    let mut out = [[0.0_f32; 3]; MAX_POINTS_ON_WINDING];
+    let mut out_len = 0usize;
     for i in 0..n {
         let p1 = points[i];
         if sides[i] == SIDE_ON {
-            out.push(p1);
+            if out_len == MAX_POINTS_ON_WINDING {
+                *winding = None;
+                return;
+            }
+            out[out_len] = p1;
+            out_len += 1;
             continue;
         }
         if sides[i] == SIDE_FRONT {
-            out.push(p1);
+            if out_len == MAX_POINTS_ON_WINDING {
+                *winding = None;
+                return;
+            }
+            out[out_len] = p1;
+            out_len += 1;
         }
         if sides[i + 1] == SIDE_ON || sides[i + 1] == sides[i] {
             continue;
@@ -372,13 +526,16 @@ fn chop_winding_in_place(winding: &mut Option<Vec<Vec3>>, normal: Vec3, dist: f3
                 p1[j] + t * (p2[j] - p1[j])
             }
         });
-        out.push(mid);
+        if out_len == MAX_POINTS_ON_WINDING {
+            *winding = None;
+            return;
+        }
+        out[out_len] = mid;
+        out_len += 1;
     }
-    if out.len() > MAX_POINTS_ON_WINDING {
-        *winding = None;
-        return;
-    }
-    *winding = Some(out);
+    let dst = winding.as_mut().unwrap();
+    dst.points[..out_len].copy_from_slice(&out[..out_len]);
+    dst.len = out_len;
 }
 
 fn winding_bounds(points: &[Vec3]) -> [Vec3; 2] {
@@ -397,65 +554,178 @@ fn winding_bounds(points: &[Vec3]) -> [Vec3; 2] {
     [mins, maxs]
 }
 
-struct BuildFacet {
-    surface_plane: i32,
-    borders: Vec<(i32, bool)>,
-}
-
-struct PatchBuilder {
+struct PatchBuilder<'a> {
     planes: Vec<PatchPlane>,
+    plane_hash: &'a mut PlaneHash,
+    plane_nx: &'a mut Vec<f32>,
+    plane_ny: &'a mut Vec<f32>,
+    plane_nz: &'a mut Vec<f32>,
+    plane_d: &'a mut Vec<f32>,
 }
 
-impl PatchBuilder {
+impl<'a> PatchBuilder<'a> {
+    fn new(
+        plane_hash: &'a mut PlaneHash,
+        plane_nx: &'a mut Vec<f32>,
+        plane_ny: &'a mut Vec<f32>,
+        plane_nz: &'a mut Vec<f32>,
+        plane_d: &'a mut Vec<f32>,
+    ) -> Self {
+        plane_hash.reset();
+        plane_nx.clear();
+        plane_ny.clear();
+        plane_nz.clear();
+        plane_d.clear();
+        Self {
+            planes: Vec::new(),
+            plane_hash,
+            plane_nx,
+            plane_ny,
+            plane_nz,
+            plane_d,
+        }
+    }
+
+    #[inline]
+    fn push_plane(&mut self, plane: [f32; 4]) -> Option<i32> {
+        if self.planes.len() >= MAX_PATCH_PLANES {
+            return None;
+        }
+        let idx = self.planes.len();
+        self.planes.push(PatchPlane {
+            plane,
+            signbits: signbits_for_normal([plane[0], plane[1], plane[2]]),
+        });
+        self.plane_nx.push(plane[0]);
+        self.plane_ny.push(plane[1]);
+        self.plane_nz.push(plane[2]);
+        self.plane_d.push(plane[3]);
+        self.plane_hash.insert(idx as u16, plane);
+        Some(idx as i32)
+    }
+
     fn find_plane(&mut self, p1: Vec3, p2: Vec3, p3: Vec3) -> Option<i32> {
         let Some(plane) = plane_from_points(p1, p2, p3) else {
             return Some(-1);
         };
         let pn = [plane[0], plane[1], plane[2]];
-        for (i, existing) in self.planes.iter().enumerate() {
-            let en = [existing.plane[0], existing.plane[1], existing.plane[2]];
+        let len = self.planes.len();
+        let nx = &self.plane_nx[..len];
+        let ny = &self.plane_ny[..len];
+        let nz = &self.plane_nz[..len];
+        let pd = &self.plane_d[..len];
+
+        const FILTER_EPS: f32 = 0.100001;
+        let chunks = len / 4;
+        let mut base = 0;
+        for _ in 0..chunks {
+            let mut mask = 0u8;
+            for lane in 0..4 {
+                let i = base + lane;
+                let dp = pn[0] * nx[i] + pn[1] * ny[i] + pn[2] * nz[i];
+                let d1 = p1[0] * nx[i] + p1[1] * ny[i] + p1[2] * nz[i] - pd[i];
+                if dp >= 0.0 && d1.abs() <= FILTER_EPS {
+                    mask |= 1u8 << lane;
+                }
+            }
+            if mask != 0 {
+                for lane in 0..4 {
+                    if mask & (1u8 << lane) != 0 {
+                        let i = base + lane;
+                        let en = [nx[i], ny[i], nz[i]];
+                        let d = pd[i];
+                        let d1 = f64::from(dot(p1, en) - d);
+                        if !(-PLANE_TRI_EPSILON..=PLANE_TRI_EPSILON).contains(&d1) {
+                            continue;
+                        }
+                        let d2 = f64::from(dot(p2, en) - d);
+                        if !(-PLANE_TRI_EPSILON..=PLANE_TRI_EPSILON).contains(&d2) {
+                            continue;
+                        }
+                        let d3 = f64::from(dot(p3, en) - d);
+                        if !(-PLANE_TRI_EPSILON..=PLANE_TRI_EPSILON).contains(&d3) {
+                            continue;
+                        }
+                        return Some(i as i32);
+                    }
+                }
+            }
+            base += 4;
+        }
+        for i in base..len {
+            let en = [nx[i], ny[i], nz[i]];
             if dot(pn, en) < 0.0 {
                 continue;
             }
-            let d1 = f64::from(dot(p1, en) - existing.plane[3]);
+            let d = pd[i];
+            let d1 = f64::from(dot(p1, en) - d);
             if !(-PLANE_TRI_EPSILON..=PLANE_TRI_EPSILON).contains(&d1) {
                 continue;
             }
-            let d2 = f64::from(dot(p2, en) - existing.plane[3]);
+            let d2 = f64::from(dot(p2, en) - d);
             if !(-PLANE_TRI_EPSILON..=PLANE_TRI_EPSILON).contains(&d2) {
                 continue;
             }
-            let d3 = f64::from(dot(p3, en) - existing.plane[3]);
+            let d3 = f64::from(dot(p3, en) - d);
             if !(-PLANE_TRI_EPSILON..=PLANE_TRI_EPSILON).contains(&d3) {
                 continue;
             }
             return Some(i as i32);
         }
-        if self.planes.len() >= MAX_PATCH_PLANES {
-            return None;
-        }
-        let idx = self.planes.len() as i32;
-        self.planes.push(PatchPlane {
-            plane,
-            signbits: signbits_for_normal(pn),
-        });
-        Some(idx)
+        self.push_plane(plane)
     }
 
     fn find_plane2(&mut self, plane: [f32; 4]) -> Option<(i32, bool)> {
-        for (i, existing) in self.planes.iter().enumerate() {
-            if let Some(flipped) = plane_equal(existing, plane) {
-                return Some((i as i32, flipped));
+        if self.planes.len() < 16
+            || self.plane_hash.has_overflow_plane
+            || !plane[0].is_finite()
+            || !plane[1].is_finite()
+            || !plane[2].is_finite()
+            || !plane[3].is_finite()
+            || plane[3].abs() > 1e12
+        {
+            for (i, existing) in self.planes.iter().enumerate() {
+                if let Some(flipped) = plane_equal(existing, plane) {
+                    return Some((i as i32, flipped));
+                }
+            }
+            let idx = self.push_plane(plane)?;
+            return Some((idx, false));
+        }
+
+        let (xs, x_len) = quantize_normal(plane[0]);
+        let (ys, y_len) = quantize_normal(plane[1]);
+        let (zs, z_len) = quantize_normal(plane[2]);
+        let (ds, d_len) = quantize_dist(plane[3]);
+
+        let mut best: Option<(usize, bool)> = None;
+        let epoch = self.plane_hash.epoch;
+        for &bx in &xs[..x_len] {
+            for &by in &ys[..y_len] {
+                for &bz in &zs[..z_len] {
+                    for &bd in &ds[..d_len] {
+                        let bucket = plane_bucket(bx, by, bz, bd);
+                        if self.plane_hash.bucket_epoch[bucket] != epoch {
+                            continue;
+                        }
+                        let mut cur = self.plane_hash.bucket_head[bucket];
+                        while cur != EMPTY_LINK {
+                            let idx = cur as usize;
+                            if best.is_none_or(|(b, _)| idx < b)
+                                && let Some(flipped) = plane_equal(&self.planes[idx], plane)
+                            {
+                                best = Some((idx, flipped));
+                            }
+                            cur = self.plane_hash.next[idx];
+                        }
+                    }
+                }
             }
         }
-        if self.planes.len() >= MAX_PATCH_PLANES {
-            return None;
+        if let Some((idx, flipped)) = best {
+            return Some((idx as i32, flipped));
         }
-        let idx = self.planes.len() as i32;
-        self.planes.push(PatchPlane {
-            plane,
-            signbits: signbits_for_normal([plane[0], plane[1], plane[2]]),
-        });
+        let idx = self.push_plane(plane)?;
         Some((idx, false))
     }
 
@@ -476,7 +746,7 @@ impl PatchBuilder {
 
     fn edge_plane_num(
         &mut self,
-        grid: &Grid,
+        grid: &Grid<'_>,
         grid_planes: &[[i32; 2]],
         stride: usize,
         i: usize,
@@ -514,8 +784,8 @@ impl PatchBuilder {
 
     fn set_border_inward(
         &self,
-        facet: &mut BuildFacet,
-        grid: &Grid,
+        borders: &mut [(i32, bool)],
+        grid: &Grid<'_>,
         i: usize,
         j: usize,
         which: i32,
@@ -530,7 +800,7 @@ impl PatchBuilder {
             0 => &[grid.get(i, j), grid.get(i + 1, j), grid.get(i + 1, j + 1)],
             _ => &[grid.get(i + 1, j + 1), grid.get(i, j + 1), grid.get(i, j)],
         };
-        for (bp, inward) in &mut facet.borders {
+        for (bp, inward) in borders {
             let mut front = 0;
             let mut back = 0;
             for &p in pts {
@@ -552,18 +822,22 @@ impl PatchBuilder {
         }
     }
 
-    fn validate_facet(&self, facet: &BuildFacet) -> bool {
-        if facet.surface_plane < 0 {
-            return false;
+    fn validate_facet(
+        &self,
+        surface_plane: i32,
+        borders: &[(i32, bool)],
+    ) -> Option<(Winding, [Vec3; 2])> {
+        if surface_plane < 0 {
+            return None;
         }
-        let sp = self.planes[facet.surface_plane as usize].plane;
+        let sp = self.planes[surface_plane as usize].plane;
         let mut w = base_winding_for_plane([sp[0], sp[1], sp[2]], sp[3]);
-        for &(bp, inward) in &facet.borders {
+        for &(bp, inward) in borders {
             if w.is_none() {
                 break;
             }
             if bp < 0 {
-                return false;
+                return None;
             }
             let p = self.planes[bp as usize].plane;
             let (n, d) = if inward {
@@ -573,35 +847,48 @@ impl PatchBuilder {
             };
             chop_winding_in_place(&mut w, n, d, 0.1);
         }
-        let Some(w) = w else {
-            return false;
-        };
-        let [mins, maxs] = winding_bounds(&w);
-        (0..3).all(|j| maxs[j] - mins[j] <= MAP_SIZE)
+        let w = w?;
+        let bounds = winding_bounds(w.as_slice());
+        if (0..3).all(|j| bounds[1][j] - bounds[0][j] <= MAP_SIZE) {
+            Some((w, bounds))
+        } else {
+            None
+        }
     }
 
-    fn add_facet_bevels(&mut self, facet: &mut BuildFacet) -> Option<()> {
-        let sp = self.planes[facet.surface_plane as usize].plane;
-        let mut w = base_winding_for_plane([sp[0], sp[1], sp[2]], sp[3]);
-        for &(bp, inward) in &facet.borders {
-            if w.is_none() {
-                break;
+    fn add_facet_bevels(
+        &mut self,
+        surface_plane: i32,
+        borders: &mut Vec<(i32, bool)>,
+        precomputed: Option<(Winding, [Vec3; 2])>,
+    ) -> Option<()> {
+        let (w, [mins, maxs]) = if let Some(pair) = precomputed {
+            pair
+        } else {
+            let sp = self.planes[surface_plane as usize].plane;
+            let mut w = base_winding_for_plane([sp[0], sp[1], sp[2]], sp[3]);
+            for &(bp, inward) in borders.iter() {
+                if w.is_none() {
+                    break;
+                }
+                if bp == surface_plane {
+                    continue;
+                }
+                let p = self.planes[bp as usize].plane;
+                let (n, d) = if inward {
+                    ([p[0], p[1], p[2]], p[3])
+                } else {
+                    ([-p[0], -p[1], -p[2]], -p[3])
+                };
+                chop_winding_in_place(&mut w, n, d, 0.1);
             }
-            if bp == facet.surface_plane {
-                continue;
-            }
-            let p = self.planes[bp as usize].plane;
-            let (n, d) = if inward {
-                ([p[0], p[1], p[2]], p[3])
-            } else {
-                ([-p[0], -p[1], -p[2]], -p[3])
+            let Some(w) = w else {
+                return Some(());
             };
-            chop_winding_in_place(&mut w, n, d, 0.1);
-        }
-        let Some(w) = w else {
-            return Some(());
+            let bounds = winding_bounds(w.as_slice());
+            (w, bounds)
         };
-        let [mins, maxs] = winding_bounds(&w);
+        let w_pts = w.as_slice();
 
         // Axial planes.
         for axis in 0..3 {
@@ -609,25 +896,24 @@ impl PatchBuilder {
                 let mut plane = [0.0_f32; 4];
                 plane[axis] = dir;
                 plane[3] = if dir == 1.0 { maxs[axis] } else { -mins[axis] };
-                if plane_equal(&self.planes[facet.surface_plane as usize], plane).is_some() {
+                if plane_equal(&self.planes[surface_plane as usize], plane).is_some() {
                     continue;
                 }
-                if facet
-                    .borders
+                if borders
                     .iter()
                     .any(|&(bp, _)| plane_equal(&self.planes[bp as usize], plane).is_some())
                 {
                     continue;
                 }
                 let (bp, flipped) = self.find_plane2(plane)?;
-                facet.borders.push((bp, flipped));
+                borders.push((bp, flipped));
             }
         }
 
         // Edge bevels for non-axial edges.
-        for j in 0..w.len() {
-            let k = (j + 1) % w.len();
-            let mut vec = sub(w[j], w[k]);
+        for j in 0..w_pts.len() {
+            let k = (j + 1) % w_pts.len();
+            let mut vec = sub(w_pts[j], w_pts[k]);
             if vector_normalize(&mut vec) < 0.5 {
                 continue;
             }
@@ -643,23 +929,22 @@ impl PatchBuilder {
                     if vector_normalize(&mut n) < 0.5 {
                         continue;
                     }
-                    let d = dot(w[j], n);
+                    let d = dot(w_pts[j], n);
                     let plane = [n[0], n[1], n[2], d];
-                    if w.iter().any(|&p| f64::from(dot(p, n) - d) > 0.1) {
+                    if w_pts.iter().any(|&p| f64::from(dot(p, n) - d) > 0.1) {
                         continue;
                     }
-                    if plane_equal(&self.planes[facet.surface_plane as usize], plane).is_some() {
+                    if plane_equal(&self.planes[surface_plane as usize], plane).is_some() {
                         continue;
                     }
-                    if facet
-                        .borders
+                    if borders
                         .iter()
                         .any(|&(bp, _)| plane_equal(&self.planes[bp as usize], plane).is_some())
                     {
                         continue;
                     }
                     let (bp, flipped) = self.find_plane2(plane)?;
-                    let mut w2 = Some(w.clone());
+                    let mut w2 = Some(w);
                     let p = self.planes[bp as usize].plane;
                     let (cn, cd) = if flipped {
                         ([p[0], p[1], p[2]], p[3])
@@ -670,23 +955,35 @@ impl PatchBuilder {
                     if w2.is_none() {
                         continue;
                     }
-                    facet.borders.push((bp, flipped));
+                    borders.push((bp, flipped));
                 }
             }
         }
 
         // Add opposite surface plane (always last border; trace ignores hits on it).
-        facet.borders.push((facet.surface_plane, true));
+        borders.push((surface_plane, true));
         Some(())
     }
 }
 
 impl PatchCollide {
+    #[allow(dead_code)]
     pub(crate) fn generate(
         width: usize,
         height: usize,
         points: &[Vec3],
         subdivisions: f32,
+    ) -> Option<Self> {
+        let mut ws = PatchWorkspace::new();
+        Self::generate_with_workspace(width, height, points, subdivisions, &mut ws)
+    }
+
+    pub(crate) fn generate_with_workspace(
+        width: usize,
+        height: usize,
+        points: &[Vec3],
+        subdivisions: f32,
+        ws: &mut PatchWorkspace,
     ) -> Option<Self> {
         if !(3..=MAX_GRID_SIZE).contains(&width)
             || !(3..=MAX_GRID_SIZE).contains(&height)
@@ -701,7 +998,7 @@ impl PatchCollide {
             return None;
         }
 
-        let mut grid = Grid::new(width, height, points);
+        let mut grid = Grid::init(&mut ws.grid_points, width, height, points);
         grid.set_wrap_width();
         grid.subdivide_columns(subdivisions)?;
         grid.remove_degenerate_columns();
@@ -729,9 +1026,17 @@ impl PatchCollide {
         bounds[0] = bounds[0].map(|v| v - 1.0);
         bounds[1] = bounds[1].map(|v| v + 1.0);
 
-        let mut builder = PatchBuilder { planes: Vec::new() };
+        let mut builder = PatchBuilder::new(
+            &mut ws.plane_hash,
+            &mut ws.plane_nx,
+            &mut ws.plane_ny,
+            &mut ws.plane_nz,
+            &mut ws.plane_d,
+        );
         let stride = grid.height;
-        let mut grid_planes = vec![[-1_i32; 2]; grid.width * stride];
+        ws.grid_planes.clear();
+        ws.grid_planes.resize(grid.width * stride, [-1_i32; 2]);
+        let grid_planes = &mut ws.grid_planes;
         for i in 0..grid.width.saturating_sub(1) {
             for j in 0..grid.height.saturating_sub(1) {
                 grid_planes[i * stride + j][0] = builder.find_plane(
@@ -749,6 +1054,7 @@ impl PatchCollide {
 
         let mut facets = Vec::new();
         let mut flat_borders = Vec::new();
+        let facet_borders = &mut ws.facet_borders;
         for i in 0..grid.width.saturating_sub(1) {
             for j in 0..grid.height.saturating_sub(1) {
                 let cell = grid_planes[i * stride + j];
@@ -761,7 +1067,7 @@ impl PatchCollide {
                     -1
                 };
                 if top == -1 || top == cell[0] {
-                    top = builder.edge_plane_num(&grid, &grid_planes, stride, i, j, 0)?;
+                    top = builder.edge_plane_num(&grid, grid_planes, stride, i, j, 0)?;
                 }
 
                 let mut bottom = if j + 2 < grid.height {
@@ -772,7 +1078,7 @@ impl PatchCollide {
                     -1
                 };
                 if bottom == -1 || bottom == cell[1] {
-                    bottom = builder.edge_plane_num(&grid, &grid_planes, stride, i, j, 2)?;
+                    bottom = builder.edge_plane_num(&grid, grid_planes, stride, i, j, 2)?;
                 }
 
                 let mut left = if i > 0 {
@@ -783,7 +1089,7 @@ impl PatchCollide {
                     -1
                 };
                 if left == -1 || left == cell[1] {
-                    left = builder.edge_plane_num(&grid, &grid_planes, stride, i, j, 3)?;
+                    left = builder.edge_plane_num(&grid, grid_planes, stride, i, j, 3)?;
                 }
 
                 let mut right = if i + 2 < grid.width {
@@ -794,53 +1100,64 @@ impl PatchCollide {
                     -1
                 };
                 if right == -1 || right == cell[0] {
-                    right = builder.edge_plane_num(&grid, &grid_planes, stride, i, j, 1)?;
+                    right = builder.edge_plane_num(&grid, grid_planes, stride, i, j, 1)?;
                 }
 
-                let mut emit =
-                    |builder: &mut PatchBuilder, mut f: BuildFacet, which: i32| -> Option<()> {
-                        if facets.len() >= MAX_FACETS {
-                            return None;
+                let mut emit = |builder: &mut PatchBuilder<'_>,
+                                surface_plane: i32,
+                                initial_borders: &[(i32, bool)],
+                                which: i32|
+                 -> Option<()> {
+                    if facets.len() >= MAX_FACETS {
+                        return None;
+                    }
+                    facet_borders.clear();
+                    facet_borders.extend_from_slice(initial_borders);
+                    builder.set_border_inward(facet_borders, &grid, i, j, which);
+                    if let Some((w, wbounds)) = builder.validate_facet(surface_plane, facet_borders)
+                    {
+                        let has_surface_border =
+                            facet_borders.iter().any(|&(bp, _)| bp == surface_plane);
+                        builder.add_facet_bevels(
+                            surface_plane,
+                            facet_borders,
+                            (!has_surface_border).then_some((w, wbounds)),
+                        )?;
+                        let start = flat_borders.len() as u32;
+                        for &(bp, inward) in facet_borders.iter() {
+                            flat_borders.push((bp as u16, inward));
                         }
-                        builder.set_border_inward(&mut f, &grid, i, j, which);
-                        if builder.validate_facet(&f) {
-                            builder.add_facet_bevels(&mut f)?;
-                            let start = flat_borders.len() as u32;
-                            for &(bp, inward) in &f.borders {
-                                flat_borders.push((bp as u16, inward));
-                            }
-                            let end = flat_borders.len() as u32;
-                            facets.push(PatchFacet {
-                                surface_plane: f.surface_plane as u16,
-                                borders: start..end,
-                            });
-                        }
-                        Some(())
-                    };
+                        let end = flat_borders.len() as u32;
+                        facets.push(PatchFacet {
+                            surface_plane: surface_plane as u16,
+                            borders: start..end,
+                        });
+                    }
+                    Some(())
+                };
 
                 if cell[0] == cell[1] {
                     if cell[0] == -1 {
                         continue;
                     }
-                    let f = BuildFacet {
-                        surface_plane: cell[0],
-                        borders: vec![(top, false), (right, false), (bottom, false), (left, false)],
-                    };
-                    emit(&mut builder, f, -1)?;
+                    emit(
+                        &mut builder,
+                        cell[0],
+                        &[(top, false), (right, false), (bottom, false), (left, false)],
+                        -1,
+                    )?;
                 } else {
                     let mut diag0 = cell[1];
                     if diag0 == -1 {
                         diag0 = bottom;
                         if diag0 == -1 {
-                            diag0 = builder.edge_plane_num(&grid, &grid_planes, stride, i, j, 4)?;
+                            diag0 = builder.edge_plane_num(&grid, grid_planes, stride, i, j, 4)?;
                         }
                     }
                     emit(
                         &mut builder,
-                        BuildFacet {
-                            surface_plane: cell[0],
-                            borders: vec![(top, false), (right, false), (diag0, false)],
-                        },
+                        cell[0],
+                        &[(top, false), (right, false), (diag0, false)],
                         0,
                     )?;
 
@@ -848,15 +1165,13 @@ impl PatchCollide {
                     if diag1 == -1 {
                         diag1 = top;
                         if diag1 == -1 {
-                            diag1 = builder.edge_plane_num(&grid, &grid_planes, stride, i, j, 5)?;
+                            diag1 = builder.edge_plane_num(&grid, grid_planes, stride, i, j, 5)?;
                         }
                     }
                     emit(
                         &mut builder,
-                        BuildFacet {
-                            surface_plane: cell[1],
-                            borders: vec![(bottom, false), (left, false), (diag1, false)],
-                        },
+                        cell[1],
+                        &[(bottom, false), (left, false), (diag1, false)],
                         1,
                     )?;
                 }
@@ -1119,4 +1434,128 @@ fn check_facet_plane(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plane_hash_matches_linear_scan_including_boundaries() {
+        let mut ws = PatchWorkspace::new();
+        let mut builder = PatchBuilder::new(
+            &mut ws.plane_hash,
+            &mut ws.plane_nx,
+            &mut ws.plane_ny,
+            &mut ws.plane_nz,
+            &mut ws.plane_d,
+        );
+        let mut linear: Vec<PatchPlane> = Vec::new();
+        fn check_plane2(
+            builder: &mut PatchBuilder<'_>,
+            linear: &mut Vec<PatchPlane>,
+            plane: [f32; 4],
+        ) {
+            let expected = linear
+                .iter()
+                .enumerate()
+                .find_map(|(i, p)| plane_equal(p, plane).map(|f| (i as i32, f)))
+                .unwrap_or_else(|| {
+                    let idx = linear.len() as i32;
+                    linear.push(PatchPlane {
+                        plane,
+                        signbits: signbits_for_normal([plane[0], plane[1], plane[2]]),
+                    });
+                    (idx, false)
+                });
+            let actual = builder.find_plane2(plane).unwrap();
+            assert_eq!(actual, expected, "mismatch for plane {plane:?}");
+        }
+
+        // Insert > 16 base planes so the spatial hash path activates, including boundary values.
+        for i in 0..64 {
+            let angle = (i as f32) * 0.19;
+            let mut n = [angle.cos(), angle.sin(), ((i % 7) as f32 - 3.0) * 0.125];
+            vector_normalize(&mut n);
+            let d = (i as f32) * 0.25 - 4.0;
+            check_plane2(&mut builder, &mut linear, [n[0], n[1], n[2], d]);
+        }
+
+        // Explicitly straddle normal quantization boundary (0.125) and dist boundary (0.25).
+        let boundary_n = {
+            let mut n = [0.12497_f32, 0.37502_f32, 0.91855_f32];
+            vector_normalize(&mut n);
+            n
+        };
+        check_plane2(
+            &mut builder,
+            &mut linear,
+            [boundary_n[0], boundary_n[1], boundary_n[2], 0.249],
+        );
+        check_plane2(
+            &mut builder,
+            &mut linear,
+            [
+                boundary_n[0] + 0.00004,
+                boundary_n[1] - 0.00004,
+                boundary_n[2],
+                0.255,
+            ],
+        );
+        check_plane2(
+            &mut builder,
+            &mut linear,
+            [
+                -(boundary_n[0] + 0.00004),
+                -(boundary_n[1] - 0.00004),
+                -boundary_n[2],
+                -0.255,
+            ],
+        );
+
+        // Query flipped and slightly perturbed variants of every inserted plane.
+        let snapshot: Vec<[f32; 4]> = linear.iter().map(|p| p.plane).collect();
+        for p in snapshot {
+            check_plane2(&mut builder, &mut linear, [p[0], p[1], p[2], p[3] + 0.015]);
+            check_plane2(
+                &mut builder,
+                &mut linear,
+                [-p[0], -p[1], -p[2], -(p[3] - 0.015)],
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_reuse_matches_fresh_generation() {
+        let mut arch = Vec::new();
+        for y in 0..5 {
+            for x in 0..5 {
+                let xf = x as f32 * 32.0;
+                let yf = y as f32 * 32.0;
+                let zf = if x == 2 { 48.0 } else { (x % 2) as f32 * 24.0 };
+                arch.push([xf, yf, zf]);
+            }
+        }
+        let mut tube = Vec::new();
+        for y in 0..3 {
+            for x in 0..9 {
+                let theta = (x % 8) as f32 * std::f32::consts::FRAC_PI_4;
+                tube.push([theta.cos() * 40.0, theta.sin() * 40.0, y as f32 * 32.0]);
+            }
+        }
+
+        let fresh_arch = PatchCollide::generate(5, 5, &arch, 16.0).unwrap();
+        let fresh_tube = PatchCollide::generate(9, 3, &tube, 16.0).unwrap();
+
+        let mut ws = PatchWorkspace::new();
+        // Force epoch wraparound right across patch builds.
+        ws.plane_hash.epoch = u16::MAX;
+        let reused_arch =
+            PatchCollide::generate_with_workspace(5, 5, &arch, 16.0, &mut ws).unwrap();
+        let reused_tube =
+            PatchCollide::generate_with_workspace(9, 3, &tube, 16.0, &mut ws).unwrap();
+
+        assert_eq!(reused_arch, fresh_arch);
+        assert_eq!(reused_tube, fresh_tube);
+    }
 }

@@ -87,7 +87,6 @@ cvar_t	*com_fixedtime;
 cvar_t	*com_dropsim;		// 0.0 to 1.0, simulated packet drops
 cvar_t	*com_journal;
 cvar_t	*com_maxfps;
-cvar_t	*com_altivec;
 cvar_t	*com_timedemo;
 cvar_t	*com_sv_running;
 cvar_t	*com_cl_running;
@@ -557,14 +556,8 @@ void Com_Quit_f( void ) {
 	// don't try to shutdown if we are in a recursive error
 	char *p = Cmd_Args( );
 	if ( !com_errorEntered ) {
-		// Some VMs might execute "quit" command directly,
-		// which would trigger an unload of active VM error.
-		// Sys_Quit will kill this process anyways, so
-		// a corrupt call stack makes no difference
-		VM_Forced_Unload_Start();
 		SV_Shutdown(p[0] ? p : "Server quit");
 		CL_Shutdown(p[0] ? p : "Client quit", qtrue, qtrue);
-		VM_Forced_Unload_Done();
 		Com_Shutdown ();
 		FS_Shutdown(qtrue);
 	}
@@ -593,6 +586,123 @@ quake3 set test blah + map test
 #define	MAX_CONSOLE_LINES	32
 int		com_numConsoleLines;
 char	*com_consoleLines[MAX_CONSOLE_LINES];
+
+static int64_t com_bootTimeUs = 0;
+
+/*
+==================
+Com_SetBootTimeUs
+==================
+*/
+void Com_SetBootTimeUs( int64_t us ) {
+	com_bootTimeUs = us;
+}
+
+/*
+==================
+Com_TimingEnabled
+==================
+*/
+qboolean Com_TimingEnabled( void ) {
+	const char *env = getenv( "MOHAA_TIMING" );
+	if ( env && env[0] != '\0' ) {
+		return strcmp( env, "0" ) != 0 ? qtrue : qfalse;
+	}
+	return Sys_IsHeadless();
+}
+
+/*
+==================
+Com_RecordTiming
+==================
+*/
+void Com_RecordTiming( const char *phase, int64_t startUs, int64_t endUs, const char *detail ) {
+	char escaped[512];
+	size_t out = 0;
+	const char *p;
+	double startMs;
+	double durationMs;
+
+	if ( !Com_TimingEnabled() ) {
+		return;
+	}
+	if ( !phase ) {
+		phase = "";
+	}
+	if ( !detail ) {
+		detail = "";
+	}
+	if ( com_bootTimeUs == 0 ) {
+		com_bootTimeUs = startUs;
+	}
+
+	for ( p = detail; *p && out + 2 < sizeof( escaped ); p++ ) {
+		unsigned char c = (unsigned char)*p;
+		if ( c == '"' || c == '\\' ) {
+			escaped[out++] = '\\';
+			escaped[out++] = (char)c;
+		} else if ( c == '\n' ) {
+			escaped[out++] = '\\';
+			escaped[out++] = 'n';
+		} else if ( c == '\r' ) {
+			escaped[out++] = '\\';
+			escaped[out++] = 'r';
+		} else if ( c == '\t' ) {
+			escaped[out++] = '\\';
+			escaped[out++] = 't';
+		} else if ( c < 0x20 ) {
+			continue;
+		} else {
+			escaped[out++] = (char)c;
+		}
+	}
+	escaped[out] = '\0';
+
+	startMs = (double)( startUs - com_bootTimeUs ) / 1000.0;
+	durationMs = (double)( endUs - startUs ) / 1000.0;
+	Com_Printf( "MOHAA_TIMING {\"phase\":\"%s\",\"start_ms\":%.3f,\"duration_ms\":%.3f,\"detail\":\"%s\"}\n",
+		phase, startMs, durationMs, escaped );
+}
+
+/*
+==================
+Com_HasStartupMapOrConnectCommand
+==================
+*/
+qboolean Com_HasStartupMapOrConnectCommand( void ) {
+	int i;
+
+	for ( i = 0; i < com_numConsoleLines; i++ ) {
+		const char *p = com_consoleLines[i];
+		const char *cmd;
+		size_t len;
+
+		if ( !p || !p[0] ) {
+			continue;
+		}
+		while ( *p == ' ' || *p == '\t' ) {
+			p++;
+		}
+		if ( !*p ) {
+			continue;
+		}
+		cmd = p;
+		while ( *p && *p != ' ' && *p != '\t' && *p != ';' && *p != '\n' && *p != '\r' ) {
+			p++;
+		}
+		len = (size_t)( p - cmd );
+		if ( ( len == 3 && !Q_stricmpn( cmd, "map", 3 ) ) ||
+		     ( len == 5 && !Q_stricmpn( cmd, "spmap", 5 ) ) ||
+		     ( len == 6 && !Q_stricmpn( cmd, "devmap", 6 ) ) ||
+		     ( len == 8 && !Q_stricmpn( cmd, "spdevmap", 8 ) ) ||
+		     ( len == 7 && !Q_stricmpn( cmd, "connect", 7 ) ) ||
+		     ( len == 4 && !Q_stricmpn( cmd, "demo", 4 ) ) ||
+		     ( len == 8 && !Q_stricmpn( cmd, "timedemo", 8 ) ) ) {
+			return qtrue;
+		}
+	}
+	return qfalse;
+}
 
 /*
 ==================
@@ -1287,15 +1397,29 @@ int Com_EventLoop( void ) {
 
 		// if no more events are available
 		if ( ev.evType == SE_NONE ) {
-			// manually send packet events for the loopback channel
-			while ( NET_GetLoopPacket( NS_CLIENT, &evFrom, &buf ) ) {
-				CL_PacketEvent( evFrom, &buf );
-			}
+			int pass;
 
-			while ( NET_GetLoopPacket( NS_SERVER, &evFrom, &buf ) ) {
-				// if the server just shut down, flush the events
-				if ( com_sv_running->integer ) {
-					Com_RunAndTimeServerPacket( &evFrom, &buf );
+			// manually send packet events for the loopback channel;
+			// drain bounded passes so client<->server loopback replies
+			// complete without sleeping across frames
+			for ( pass = 0; pass < 8; pass++ ) {
+				qboolean hadPacket = qfalse;
+
+				while ( NET_GetLoopPacket( NS_CLIENT, &evFrom, &buf ) ) {
+					hadPacket = qtrue;
+					CL_PacketEvent( evFrom, &buf );
+				}
+
+				while ( NET_GetLoopPacket( NS_SERVER, &evFrom, &buf ) ) {
+					hadPacket = qtrue;
+					// if the server just shut down, flush the events
+					if ( com_sv_running->integer ) {
+						Com_RunAndTimeServerPacket( &evFrom, &buf );
+					}
+				}
+
+				if ( !hadPacket ) {
+					break;
 				}
 			}
 
@@ -1658,23 +1782,6 @@ out:
 
 #endif // STANDALONE
 
-static void Com_DetectAltivec(void)
-{
-	// Only detect if user hasn't forcibly disabled it.
-	if (com_altivec->integer) {
-		static qboolean altivec = qfalse;
-		static qboolean detected = qfalse;
-		if (!detected) {
-			altivec = !!( Sys_GetProcessorFeatures( ) & CF_ALTIVEC );
-			detected = qtrue;
-		}
-
-		if (!altivec) {
-			Cvar_Set( "com_altivec", "0" );  // we don't have it! Disable support!
-		}
-	}
-}
-
 /*
 =================
 Com_InitRand
@@ -1715,11 +1822,14 @@ Com_Init
 void Com_Init( char *commandLine ) {
 	int			iStart;
 	int			iEnd;
+	int64_t		initStartUs;
+	int64_t		phaseStartUs;
 	const char	*s;
 	char		configname[ 128 ];
 	int			qport;
 	qboolean	configExists;
 
+	initStartUs = Sys_Microseconds();
 	Com_Printf( "--- Common Initialization ---\n" );
 
 	iStart = Sys_Milliseconds();
@@ -1773,12 +1883,15 @@ void Com_Init( char *commandLine ) {
 	    com_homepath = Cvar_Get("com_homepath", "", CVAR_INIT|CVAR_PROTECTED);
     }
 
+	phaseStartUs = Sys_Microseconds();
 	FS_InitFilesystem ();
+	Com_RecordTiming( "fs_init", phaseStartUs, Sys_Microseconds(), "" );
 
 	Com_InitJournaling();
 
 	TIKI_Begin();
 
+	phaseStartUs = Sys_Microseconds();
 	Cbuf_Execute( 0 );
 
 	Cbuf_AddText( "exec default.cfg\n" );
@@ -1861,6 +1974,7 @@ void Com_Init( char *commandLine ) {
 	Cbuf_Execute( 0 );
 	Com_StartupVariable( NULL );
 	Cvar_Set( "config", configname );
+	Com_RecordTiming( "cfg_exec", phaseStartUs, Sys_Microseconds(), configname );
 
 	// if any archived cvars are modified after this, we will trigger a writing
 	// of the config file
@@ -1890,7 +2004,9 @@ void Com_Init( char *commandLine ) {
 	Cvar_CheckRange( com_dedicated, 0, 2, qtrue );
 #endif
 	// allocate the stack based hunk allocator
+	phaseStartUs = Sys_Microseconds();
 	Com_InitHunkMemory();
+	Com_RecordTiming( "hunk_init", phaseStartUs, Sys_Microseconds(), "" );
 
 	// if any archived cvars are modified after this, we will trigger a writing
 	// of the config file
@@ -1904,7 +2020,6 @@ void Com_Init( char *commandLine ) {
 	low_anim_memory = Cvar_Get( "low_anim_memory", "0", 0 );
 	showLoad = Cvar_Get( "showLoad", "0", 0 );
 	convertAnims = Cvar_Get( "convertAnim", "0", 0 );
-	com_altivec = Cvar_Get ("com_altivec", "1", CVAR_ARCHIVE);
 	com_maxfps = Cvar_Get( "com_maxfps", "85", CVAR_ARCHIVE );
 	deathmatch = Cvar_Get( "deathmatch", "0", 0 );
 	paused = Cvar_Get( "paused", "0", 64 );
@@ -2004,12 +2119,6 @@ void Com_Init( char *commandLine ) {
 
 	com_fullyInitialized = qtrue;
 
-	// always set the cvar, but only print the info if it makes sense.
-	Com_DetectAltivec();
-#if idppc
-	Com_Printf ("Altivec support is %s\n", com_altivec->integer ? "enabled" : "disabled");
-#endif
-
 	com_pipefile = Cvar_Get( "com_pipefile", "", CVAR_ARCHIVE|CVAR_LATCH );
 	if( com_pipefile->string[0] )
 	{
@@ -2023,6 +2132,7 @@ void Com_Init( char *commandLine ) {
     Com_InitGameSpy();
 
 	iEnd = Sys_Milliseconds();
+	Com_RecordTiming( "com_init_total", initStartUs, Sys_Microseconds(), "" );
 	Com_Printf( "--- Common Initialization Complete --- %i ms\n", iEnd - iStart );
 }
 
@@ -2225,6 +2335,21 @@ static void Com_WaitForFrame(void)
 	static int64_t lastFrameStart;
 	int64_t now = Sys_Microseconds();
 	int fpsLimit = 0;
+#ifndef DEDICATED
+	qboolean fastHandshake = (!com_dedicated->integer && com_sv_running->integer && CL_IsLocalHandshake()) ? qtrue : qfalse;
+#else
+	qboolean fastHandshake = qfalse;
+#endif
+
+	if (NET_HasPendingLoopback() || fastHandshake) {
+		if (com_sv_running->integer) {
+			SV_SendQueuedPackets();
+		}
+		now = Sys_Microseconds();
+		deadline = now;
+		lastFrameStart = now;
+		return;
+	}
 
 	if (!com_timedemo->integer && !com_dedicated->integer) {
 		if (com_minimized->integer && com_maxfpsMinimized->integer > 0)
@@ -2251,6 +2376,11 @@ static void Com_WaitForFrame(void)
 
 	for (;;) {
 		int packetWait = com_sv_running->integer ? SV_SendQueuedPackets() : INT_MAX;
+		if (NET_HasPendingLoopback()) {
+			now = Sys_Microseconds();
+			deadline = now;
+			break;
+		}
 		now = Sys_Microseconds();
 		double remaining = deadline - now;
 		int wait = remaining > 0 ? (int)ceil(remaining / 1000.0) : 0;
@@ -2346,12 +2476,6 @@ void Com_Frame( void ) {
 	//   Therefore, the delta time has to be specified here for wait commands to work
 	Cbuf_Execute(msec);
 #endif
-
-    if (com_altivec->modified)
-    {
-        Com_DetectAltivec();
-        com_altivec->modified = qfalse;
-    }
 
     // mess with msec if needed
     msec = Com_ModifyMsec(msec);
@@ -2939,36 +3063,6 @@ void Com_RandomBytes( byte *string, int len )
 		string[i] = (unsigned char)( rand() % 256 );
 }
 
-
-/*
-==================
-Com_IsVoipTarget
-
-Returns non-zero if given clientNum is enabled in voipTargets, zero otherwise.
-If clientNum is negative return if any bit is set.
-==================
-*/
-qboolean Com_IsVoipTarget(uint8_t *voipTargets, int voipTargetsSize, int clientNum)
-{
-	int index;
-	if(clientNum < 0)
-	{
-		for(index = 0; index < voipTargetsSize; index++)
-		{
-			if(voipTargets[index])
-				return qtrue;
-		}
-		
-		return qfalse;
-	}
-
-	index = clientNum >> 3;
-	
-	if(index < voipTargetsSize)
-		return (voipTargets[index] & (1 << (clientNum & 0x07)));
-
-	return qfalse;
-}
 
 /*
 ===============

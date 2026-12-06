@@ -1,7 +1,11 @@
 use crate::{assets::Blend, platform::*};
 use bytemuck::{Pod, Zeroable};
-use std::collections::HashMap;
-use std::ffi::{CStr, c_void};
+use std::{
+    collections::HashMap,
+    ffi::{CStr, c_void},
+    path::PathBuf,
+    ptr,
+};
 use wgpu as w;
 
 #[repr(C)]
@@ -30,9 +34,110 @@ pub struct PictureTexture {
     pub bytes: usize,
 }
 
-pub struct Gpu {
+enum Output {
     // Rust drops fields in declaration order. SDL's layer outlives the surface.
-    surface: w::Surface<'static>,
+    Surface {
+        surface: w::Surface<'static>,
+        config: w::SurfaceConfiguration,
+        native: Window,
+        unsynced_mode: w::PresentMode,
+    },
+    Offscreen {
+        texture: w::Texture,
+        view: w::TextureView,
+        format: w::TextureFormat,
+        size: [u32; 2],
+        last_submission: Option<w::SubmissionIndex>,
+    },
+}
+
+#[derive(Default)]
+struct TextureUploadBatch {
+    active: bool,
+    pending: Vec<(w::Texture, bool)>,
+}
+
+fn pipeline_cache_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("openmohaa").join("wgpu-pipelines"));
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(dir) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("openmohaa").join("wgpu-pipelines"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return Some(
+            PathBuf::from(home)
+                .join(".cache")
+                .join("openmohaa")
+                .join("wgpu-pipelines"),
+        );
+    }
+    None
+}
+
+struct PipelineCacheStore {
+    cache: w::PipelineCache,
+    path: PathBuf,
+}
+
+impl PipelineCacheStore {
+    fn load(device: &w::Device, adapter_info: &w::AdapterInfo) -> Option<Self> {
+        if !device.features().contains(w::Features::PIPELINE_CACHE) {
+            return None;
+        }
+        let key = w::util::pipeline_cache_key(adapter_info)?;
+        let dir = pipeline_cache_dir()?;
+        let path = dir.join(format!("{key}.bin"));
+        let initial = std::fs::read(&path).ok();
+        // SAFETY: data was produced by PipelineCache::get_data for this adapter key,
+        // and fallback=true instructs wgpu/the driver to ignore incompatible blobs safely.
+        let cache = unsafe {
+            device.create_pipeline_cache(&w::PipelineCacheDescriptor {
+                label: Some("wgpu pipeline cache"),
+                data: initial.as_deref(),
+                fallback: true,
+            })
+        };
+        Some(Self { cache, path })
+    }
+}
+
+impl Drop for PipelineCacheStore {
+    fn drop(&mut self) {
+        let Some(data) = self.cache.get_data() else {
+            return;
+        };
+        if data.is_empty() {
+            return;
+        }
+        let Some(parent) = self.path.parent() else {
+            return;
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let mut tmp_name = self.path.as_os_str().to_owned();
+        tmp_name.push(format!(".{}.tmp", std::process::id()));
+        let tmp = PathBuf::from(tmp_name);
+        if std::fs::write(&tmp, &data).is_ok() {
+            if std::fs::rename(&tmp, &self.path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
+pub struct Gpu {
+    // Rust drops fields in declaration order:
+    // 1. output (Surface drops before native Window; Offscreen drops before device)
+    // 2. world (joins background prewarm workers before persisting pipeline_cache)
+    // 3. pipeline_cache (saves cache data while device is still alive)
+    output: Output,
+    pub world: crate::world_gpu::Pipelines,
+    pipeline_cache: Option<PipelineCacheStore>,
     pub device: w::Device,
     pub queue: w::Queue,
     pipelines: HashMap<Blend, w::RenderPipeline>,
@@ -43,18 +148,15 @@ pub struct Gpu {
     ui_sampler: w::Sampler,
     ui_clamp: w::Sampler,
     mipgen: crate::mipgen::MipGenerator,
+    upload_batch: TextureUploadBatch,
     post: crate::post::Post,
     targets: crate::post::Targets,
     picture_layout: w::BindGroupLayout,
-    pub world: crate::world_gpu::Pipelines,
     pub backend: String,
     vertex_buffer: Option<w::Buffer>,
     max_buffer_size: u64,
-    config: w::SurfaceConfiguration,
-    native: Window,
     pub logical: [i32; 2],
     pub adapter_name: String,
-    unsynced_mode: w::PresentMode,
 }
 fn unsynced_present_mode(supported: &[w::PresentMode]) -> w::PresentMode {
     use w::PresentMode::{Fifo, Immediate, Mailbox};
@@ -97,6 +199,7 @@ pub fn texture_bytes(width: u32, height: u32, mip_levels: u32) -> usize {
 }
 
 impl Gpu {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         width: i32,
         height: i32,
@@ -105,71 +208,166 @@ impl Gpu {
         vsync: bool,
         samples: u32,
         anisotropy: u16,
+        headless: bool,
     ) -> Result<Self, String> {
-        let native = Window::new(width, height, fullscreen, resizable)?;
         let instance = w::Instance::new(&w::InstanceDescriptor {
             backends: BACKEND,
             ..Default::default()
         });
-        let surface = native.surface(&instance)?;
-        let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))
-        .ok_or("no compatible GPU adapter")?;
-        let (device, queue) = pollster::block_on(adapter.request_device(
-            &w::DeviceDescriptor {
-                required_limits: w::Limits::default().using_resolution(adapter.limits()),
-                required_features: adapter.features() & w::Features::DEPTH32FLOAT_STENCIL8,
+        let wanted_features = w::Features::DEPTH32FLOAT_STENCIL8 | w::Features::PIPELINE_CACHE;
+        let (adapter, device, queue, output, logical, [dw, dh], format, samples) = if headless {
+            let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
+                compatible_surface: None,
                 ..Default::default()
-            },
-            None,
-        ))
-        .map_err(|e| e.to_string())?;
-        let samples = if samples > 1
-            && adapter
-                .get_texture_format_features(crate::post::FORMAT)
-                .flags
-                .sample_count_supported(samples)
-        {
-            samples
+            }))
+            .ok_or("no compatible GPU adapter")?;
+            let (device, queue) = pollster::block_on(adapter.request_device(
+                &w::DeviceDescriptor {
+                    required_limits: w::Limits::default().using_resolution(adapter.limits()),
+                    required_features: adapter.features() & wanted_features,
+                    ..Default::default()
+                },
+                None,
+            ))
+            .map_err(|e| e.to_string())?;
+            let samples = if samples > 1
+                && adapter
+                    .get_texture_format_features(crate::post::FORMAT)
+                    .flags
+                    .sample_count_supported(samples)
+            {
+                samples
+            } else {
+                1
+            };
+            let logical = [
+                if width > 0 { width } else { 1280 },
+                if height > 0 { height } else { 720 },
+            ];
+            let dw = logical[0] as u32;
+            let dh = logical[1] as u32;
+            crate::log(&format!(
+                "wgpu: {dw}x{dh} offscreen (headless), {samples}x MSAA\n"
+            ));
+            let max_dim = device.limits().max_texture_dimension_2d;
+            if dw > max_dim || dh > max_dim {
+                return Err("GPU drawable exceeds device texture limit".into());
+            }
+            let format = w::TextureFormat::Bgra8Unorm;
+            let texture = device.create_texture(&w::TextureDescriptor {
+                label: Some("offscreen framebuffer"),
+                size: w::Extent3d {
+                    width: dw,
+                    height: dh,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: w::TextureDimension::D2,
+                format,
+                usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            let output = Output::Offscreen {
+                texture,
+                view,
+                format,
+                size: [dw, dh],
+                last_submission: None,
+            };
+            (
+                adapter,
+                device,
+                queue,
+                output,
+                logical,
+                [dw, dh],
+                format,
+                samples,
+            )
         } else {
-            1
+            let native = Window::new(width, height, fullscreen, resizable)?;
+            let surface = native.surface(&instance)?;
+            let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            }))
+            .ok_or("no compatible GPU adapter")?;
+            let (device, queue) = pollster::block_on(adapter.request_device(
+                &w::DeviceDescriptor {
+                    required_limits: w::Limits::default().using_resolution(adapter.limits()),
+                    required_features: adapter.features() & wanted_features,
+                    ..Default::default()
+                },
+                None,
+            ))
+            .map_err(|e| e.to_string())?;
+            let samples = if samples > 1
+                && adapter
+                    .get_texture_format_features(crate::post::FORMAT)
+                    .flags
+                    .sample_count_supported(samples)
+            {
+                samples
+            } else {
+                1
+            };
+            let (logical, [dw, dh]) = native.sizes();
+            crate::log(&format!(
+                "wgpu: {}x{} window, {dw}x{dh} drawable, {samples}x MSAA\n",
+                logical[0], logical[1]
+            ));
+            let max_dim = device.limits().max_texture_dimension_2d;
+            let dw = dw.max(1);
+            let dh = dh.max(1);
+            if dw > max_dim || dh > max_dim {
+                return Err("GPU drawable exceeds device texture limit".into());
+            }
+            let mut config = surface
+                .get_default_config(&adapter, dw, dh)
+                .ok_or("no presentation format")?;
+            config.desired_maximum_frame_latency = 1;
+            let capabilities = surface.get_capabilities(&adapter);
+            config.usage |= capabilities.usages & w::TextureUsages::COPY_SRC;
+            let unsynced_mode = unsynced_present_mode(&capabilities.present_modes);
+            config.present_mode = if vsync {
+                w::PresentMode::Fifo
+            } else {
+                unsynced_mode
+            };
+            // Match the original UI's byte-space texture and color modulation.
+            config.format = [
+                w::TextureFormat::Bgra8Unorm,
+                w::TextureFormat::Rgba8Unorm,
+                w::TextureFormat::Bgra8UnormSrgb,
+                w::TextureFormat::Rgba8UnormSrgb,
+            ]
+            .into_iter()
+            .find(|fmt| capabilities.formats.contains(fmt))
+            .ok_or("presentation requires an 8-bit RGBA or BGRA surface")?;
+            let format = config.format;
+            surface.configure(&device, &config);
+            let output = Output::Surface {
+                surface,
+                config,
+                native,
+                unsynced_mode,
+            };
+            (
+                adapter,
+                device,
+                queue,
+                output,
+                logical,
+                [dw, dh],
+                format,
+                samples,
+            )
         };
-        let (logical, [dw, dh]) = native.sizes();
-        crate::log(&format!(
-            "wgpu: {}x{} window, {dw}x{dh} drawable, {samples}x MSAA\n",
-            logical[0], logical[1]
-        ));
-        let max_dim = device.limits().max_texture_dimension_2d;
-        let width = dw.max(1);
-        let height = dh.max(1);
-        if width > max_dim || height > max_dim {
-            return Err("GPU drawable exceeds device texture limit".into());
-        }
-        let mut config = surface
-            .get_default_config(&adapter, width, height)
-            .ok_or("no presentation format")?;
-        config.desired_maximum_frame_latency = 1;
-        let capabilities = surface.get_capabilities(&adapter);
-        config.usage |= capabilities.usages & w::TextureUsages::COPY_SRC;
-        let unsynced_mode = unsynced_present_mode(&capabilities.present_modes);
-        config.present_mode = if vsync {
-            w::PresentMode::Fifo
-        } else {
-            unsynced_mode
-        };
-        // Match the original UI's byte-space texture and color modulation.
-        config.format = [
-            w::TextureFormat::Bgra8Unorm,
-            w::TextureFormat::Rgba8Unorm,
-            w::TextureFormat::Bgra8UnormSrgb,
-            w::TextureFormat::Rgba8UnormSrgb,
-        ]
-        .into_iter()
-        .find(|fmt| capabilities.formats.contains(fmt))
-        .ok_or("presentation requires an 8-bit RGBA or BGRA surface")?;
-        surface.configure(&device, &config);
+        let adapter_info = adapter.get_info();
+        let pipeline_cache = PipelineCacheStore::load(&device, &adapter_info);
+        let cache_ref = pipeline_cache.as_ref().map(|c| &c.cache);
         let shader = device.create_shader_module(w::ShaderModuleDescriptor {
             label: Some("UI"),
             source: w::ShaderSource::Wgsl(
@@ -182,16 +380,17 @@ impl Gpu {
             bind_group_layouts: &[&picture_layout],
             push_constant_ranges: &[],
         });
-        let world = crate::world_gpu::Pipelines::new(
+        let world = crate::world_gpu::Pipelines::new_with_cache(
             &device,
             &queue,
             crate::post::FORMAT,
             &picture_layout,
             samples,
+            cache_ref.cloned(),
         );
-        let mipgen = crate::mipgen::MipGenerator::new(&device);
-        let post = crate::post::Post::new(&device, config.format, samples);
-        let targets = post.targets(&device, width, height);
+        let mipgen = crate::mipgen::MipGenerator::new_with_cache(&device, cache_ref);
+        let post = crate::post::Post::new_with_cache(&device, format, samples, cache_ref);
+        let targets = post.targets(&device, dw, dh);
         let filtering = |address, anisotropy_clamp| {
             device.create_sampler(&w::SamplerDescriptor {
                 address_mode_u: address,
@@ -209,7 +408,9 @@ impl Gpu {
         let ui_clamp = filtering(w::AddressMode::ClampToEdge, 1);
         let max_buffer_size = device.limits().max_buffer_size;
         Ok(Self {
-            surface,
+            output,
+            world,
+            pipeline_cache,
             device,
             queue,
             pipelines: HashMap::new(),
@@ -220,18 +421,15 @@ impl Gpu {
             ui_sampler,
             ui_clamp,
             mipgen,
+            upload_batch: TextureUploadBatch::default(),
             post,
             targets,
             picture_layout,
-            world,
-            backend: format!("{:?}", adapter.get_info().backend),
+            backend: format!("{:?}", adapter_info.backend),
             vertex_buffer: None,
             max_buffer_size,
-            config,
-            native,
             logical,
-            adapter_name: adapter.get_info().name,
-            unsynced_mode,
+            adapter_name: adapter_info.name,
         })
     }
     fn ui_pipeline(
@@ -240,6 +438,7 @@ impl Gpu {
         shader: &w::ShaderModule,
         format: w::TextureFormat,
         blend: Blend,
+        cache: Option<&w::PipelineCache>,
     ) -> w::RenderPipeline {
         device.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: Some("UI quads"),
@@ -268,18 +467,30 @@ impl Gpu {
                     })],
                 }),
                 multiview: None,
-                cache: None,
+                cache,
             })
     }
     pub fn window(&self) -> *mut c_void {
-        self.native.window
+        match &self.output {
+            Output::Surface { native, .. } => native.window,
+            Output::Offscreen { .. } => ptr::null_mut(),
+        }
+    }
+    pub fn is_offscreen(&self) -> bool {
+        matches!(self.output, Output::Offscreen { .. })
     }
     pub fn fullscreen(&self) -> bool {
-        unsafe { renderer_fullscreen(self.window()) != 0 }
+        match &self.output {
+            Output::Surface { native, .. } => unsafe { renderer_fullscreen(native.window) != 0 },
+            Output::Offscreen { .. } => false,
+        }
     }
     pub fn set_fullscreen(&self, enabled: bool) -> Result<(), String> {
+        let Output::Surface { native, .. } = &self.output else {
+            return Ok(());
+        };
         unsafe {
-            if renderer_set_fullscreen(self.window(), enabled.into()) != 0 {
+            if renderer_set_fullscreen(native.window, enabled.into()) != 0 {
                 let err = renderer_error();
                 let msg = if err.is_null() {
                     "SDL fullscreen switch failed".to_string()
@@ -292,56 +503,83 @@ impl Gpu {
         Ok(())
     }
     pub fn set_vsync(&mut self, enabled: bool) {
+        let Output::Surface {
+            surface,
+            config,
+            unsynced_mode,
+            ..
+        } = &mut self.output
+        else {
+            return;
+        };
         let mode = if enabled {
             w::PresentMode::Fifo
         } else {
-            self.unsynced_mode
+            *unsynced_mode
         };
-        if self.config.present_mode != mode {
-            self.config.present_mode = mode;
-            self.surface.configure(&self.device, &self.config);
+        if config.present_mode != mode {
+            config.present_mode = mode;
+            surface.configure(&self.device, config);
         }
     }
     pub fn max_texture(&self) -> u32 {
         self.device.limits().max_texture_dimension_2d
     }
+    pub fn format(&self) -> w::TextureFormat {
+        match &self.output {
+            Output::Surface { config, .. } => config.format,
+            Output::Offscreen { format, .. } => *format,
+        }
+    }
     pub fn capture_target(&self) -> w::Texture {
+        let [width, height] = self.drawable();
         self.device.create_texture(&w::TextureDescriptor {
             label: Some("screenshot framebuffer"),
             size: w::Extent3d {
-                width: self.config.width,
-                height: self.config.height,
+                width,
+                height,
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
             sample_count: 1,
             dimension: w::TextureDimension::D2,
-            format: self.config.format,
+            format: self.format(),
             usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
             view_formats: &[],
         })
     }
     pub fn drawable(&self) -> [u32; 2] {
-        [self.config.width, self.config.height]
+        match &self.output {
+            Output::Surface { config, .. } => [config.width, config.height],
+            Output::Offscreen { size, .. } => *size,
+        }
     }
     pub fn resize(&mut self) -> bool {
-        let (logical, [w, h]) = self.native.sizes();
-        if logical.contains(&0)
-            || w == 0
-            || h == 0
-            || w > self.max_texture()
-            || h > self.max_texture()
-        {
-            return false;
+        let max_tex = self.max_texture();
+        match &mut self.output {
+            Output::Offscreen { size, .. } => {
+                size[0] > 0 && size[1] > 0 && size[0] <= max_tex && size[1] <= max_tex
+            }
+            Output::Surface {
+                surface,
+                config,
+                native,
+                ..
+            } => {
+                let (logical, [w, h]) = native.sizes();
+                if logical.contains(&0) || w == 0 || h == 0 || w > max_tex || h > max_tex {
+                    return false;
+                }
+                // The engine keeps its registered logical dimensions until vid_restart.
+                if [config.width, config.height] != [w, h] {
+                    config.width = w;
+                    config.height = h;
+                    self.targets = self.post.targets(&self.device, w, h);
+                    surface.configure(&self.device, config);
+                }
+                true
+            }
         }
-        // The engine keeps its registered logical dimensions until vid_restart.
-        if self.drawable() != [w, h] {
-            self.config.width = w;
-            self.config.height = h;
-            self.targets = self.post.targets(&self.device, w, h);
-            self.surface.configure(&self.device, &self.config);
-        }
-        true
     }
     pub fn valid_picture(&self, wid: u32, ht: u32, data: &[u8]) -> bool {
         wid > 0
@@ -353,14 +591,30 @@ impl Gpu {
                 .and_then(|pixels| pixels.checked_mul(4))
                 == Some(data.len())
     }
-    pub fn create_picture(&self, wid: u32, ht: u32, clamp: bool) -> PictureTexture {
-        self.picture(wid, ht, clamp, 1)
-    }
     pub fn material_picture(&self, wid: u32, ht: u32, clamp: bool) -> PictureTexture {
         let max_dim = wid.max(ht).max(1);
-        self.picture(wid, ht, clamp, max_dim.ilog2() + 1)
+        self.picture(wid, ht, clamp, max_dim.ilog2() + 1, true)
     }
-    fn picture(&self, wid: u32, ht: u32, clamp: bool, mip_levels: u32) -> PictureTexture {
+    pub fn picture_precomputed_mips(
+        &self,
+        wid: u32,
+        ht: u32,
+        clamp: bool,
+        mip_levels: u32,
+    ) -> PictureTexture {
+        self.picture(wid, ht, clamp, mip_levels, false)
+    }
+    pub fn create_picture(&self, wid: u32, ht: u32, clamp: bool) -> PictureTexture {
+        self.picture(wid, ht, clamp, 1, false)
+    }
+    fn picture(
+        &self,
+        wid: u32,
+        ht: u32,
+        clamp: bool,
+        mip_levels: u32,
+        gpu_mipgen: bool,
+    ) -> PictureTexture {
         let limit = self.max_texture().max(1);
         let wid = wid.clamp(1, limit);
         let ht = ht.clamp(1, limit);
@@ -372,7 +626,7 @@ impl Gpu {
             depth_or_array_layers: 1,
         };
         let mut usage = w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST;
-        if mip_levels > 1 {
+        if gpu_mipgen && mip_levels > 1 {
             usage |= w::TextureUsages::RENDER_ATTACHMENT;
         }
         let t = self.device.create_texture(&w::TextureDescriptor {
@@ -415,7 +669,94 @@ impl Gpu {
             bytes: texture_bytes(wid, ht, mip_levels),
         }
     }
-    pub fn write_picture(&self, picture: &PictureTexture, data: &[u8]) {
+    pub fn begin_upload_batch(&mut self) {
+        self.upload_batch.active = true;
+    }
+    pub fn is_upload_batch_active(&self) -> bool {
+        self.upload_batch.active
+    }
+    pub fn flush_upload_batch(&mut self) -> usize {
+        if self.upload_batch.pending.is_empty() {
+            return 0;
+        }
+        let pending = std::mem::take(&mut self.upload_batch.pending);
+        let count = pending.len();
+        let mut encoder = self
+            .device
+            .create_command_encoder(&w::CommandEncoderDescriptor {
+                label: Some("batched mipgen"),
+            });
+        for (texture, transparent) in pending {
+            self.mipgen
+                .generate(&self.device, &mut encoder, &texture, transparent);
+        }
+        self.queue.submit([encoder.finish()]);
+        count
+    }
+    pub fn end_upload_batch(&mut self) {
+        self.upload_batch.active = false;
+        self.flush_upload_batch();
+    }
+    pub fn clear_upload_batch(&mut self) {
+        self.upload_batch.active = false;
+        self.upload_batch.pending.clear();
+    }
+    /// Upload all precomputed RGBA8 mip levels directly via `queue.write_texture`
+    /// without scheduling any GPU mipgen render passes.
+    pub fn write_picture_mip_chain(
+        &self,
+        picture: &PictureTexture,
+        mip_data: &[u8],
+        mip_offsets: &[u32],
+    ) {
+        let levels = picture.texture.mip_level_count();
+        if mip_offsets.len() != levels as usize + 1 {
+            return;
+        }
+        let width = picture.texture.width();
+        let height = picture.texture.height();
+        for level in 0..levels {
+            let lw = (width >> level).max(1);
+            let lh = (height >> level).max(1);
+            let start = mip_offsets[level as usize] as usize;
+            let end = mip_offsets[level as usize + 1] as usize;
+            let Some(expected) = (lw as usize)
+                .checked_mul(lh as usize)
+                .and_then(|p| p.checked_mul(4))
+            else {
+                return;
+            };
+            if end > mip_data.len() || end.saturating_sub(start) != expected {
+                return;
+            }
+            self.queue.write_texture(
+                w::TexelCopyTextureInfo {
+                    mip_level: level,
+                    ..picture.texture.as_image_copy()
+                },
+                &mip_data[start..end],
+                w::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * lw),
+                    rows_per_image: None,
+                },
+                w::Extent3d {
+                    width: lw,
+                    height: lh,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+    pub fn write_picture(&mut self, picture: &PictureTexture, data: &[u8]) {
+        self.write_picture_with_transparency(picture, data, None);
+    }
+    pub fn write_picture_with_transparency(
+        &mut self,
+        picture: &PictureTexture,
+        data: &[u8],
+        transparent: Option<bool>,
+    ) {
         let width = picture.texture.width();
         let height = picture.texture.height();
         let expected = (width as usize)
@@ -435,21 +776,45 @@ impl Gpu {
             picture.texture.size(),
         );
         if picture.texture.mip_level_count() > 1 {
-            let transparent = crate::mipgen::has_transparency(data);
-            let mut encoder = self.device.create_command_encoder(&Default::default());
-            self.mipgen
-                .generate(&self.device, &mut encoder, &picture.texture, transparent);
-            self.queue.submit([encoder.finish()]);
+            let transparent = transparent.unwrap_or_else(|| crate::mipgen::has_transparency(data));
+            if self.upload_batch.active {
+                if let Some((_, existing)) = self
+                    .upload_batch
+                    .pending
+                    .iter_mut()
+                    .find(|(tex, _)| *tex == picture.texture)
+                {
+                    *existing = transparent;
+                } else {
+                    self.upload_batch
+                        .pending
+                        .push((picture.texture.clone(), transparent));
+                }
+            } else {
+                let mut encoder = self.device.create_command_encoder(&Default::default());
+                self.mipgen
+                    .generate(&self.device, &mut encoder, &picture.texture, transparent);
+                self.queue.submit([encoder.finish()]);
+            }
         }
     }
     pub fn acquire_frame(&self) -> Result<w::SurfaceTexture, w::SurfaceError> {
-        match self.surface.get_current_texture() {
+        let Output::Surface {
+            surface, config, ..
+        } = &self.output
+        else {
+            return Err(w::SurfaceError::Lost);
+        };
+        match surface.get_current_texture() {
             Err(w::SurfaceError::Outdated | w::SurfaceError::Lost) => {
-                self.surface.configure(&self.device, &self.config);
-                self.surface.get_current_texture()
+                surface.configure(&self.device, config);
+                surface.get_current_texture()
             }
             other => other,
         }
+    }
+    pub fn wait_idle(&self) {
+        self.device.poll(w::Maintain::Wait);
     }
     pub fn copy_presented_frame(&self, view: &w::TextureView) {
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -490,7 +855,9 @@ impl Gpu {
         batches: &[Batch],
         scenes: &[(usize, crate::world_gpu::Scene)],
         effects: crate::post::Effects,
-    ) -> Result<(), w::SurfaceError> {
+    ) -> Result<w::SubmissionIndex, w::SurfaceError> {
+        self.flush_upload_batch();
+        let cache_ref = self.pipeline_cache.as_ref().map(|c| &c.cache);
         for batch in batches {
             self.pipelines.entry(batch.blend).or_insert_with(|| {
                 Self::ui_pipeline(
@@ -499,6 +866,7 @@ impl Gpu {
                     &self.ui_shader,
                     crate::post::FORMAT,
                     batch.blend,
+                    cache_ref,
                 )
             });
         }
@@ -614,8 +982,35 @@ impl Gpu {
             draw_ui(&mut encoder, &batches[start..], previous);
         }
         self.post.present(&mut encoder, &self.targets, view);
-        self.queue.submit([encoder.finish()]);
-        Ok(())
+        Ok(self.queue.submit([encoder.finish()]))
+    }
+    pub(crate) fn present_offscreen(
+        &mut self,
+        vertices: &[Vertex],
+        batches: &[Batch],
+        scenes: &[(usize, crate::world_gpu::Scene)],
+        effects: crate::post::Effects,
+    ) -> Result<w::Texture, w::SurfaceError> {
+        let (prev, view, texture) = match &mut self.output {
+            Output::Offscreen {
+                texture,
+                view,
+                last_submission,
+                ..
+            } => (last_submission.take(), view.clone(), texture.clone()),
+            Output::Surface { .. } => return Err(w::SurfaceError::Lost),
+        };
+        if let Some(sub) = prev {
+            self.device.poll(w::Maintain::WaitForSubmissionIndex(sub));
+        }
+        let sub = self.draw_to(&view, vertices, batches, scenes, effects)?;
+        if let Output::Offscreen {
+            last_submission, ..
+        } = &mut self.output
+        {
+            *last_submission = Some(sub);
+        }
+        Ok(texture)
     }
 }
 
@@ -706,5 +1101,207 @@ mod tests {
         );
         assert_eq!(unsynced_present_mode(&[Fifo, Mailbox]), Mailbox);
         assert_eq!(unsynced_present_mode(&[Fifo]), Fifo);
+    }
+
+    #[test]
+    fn headless_offscreen_gpu_renders_and_reads_back_without_sdl() {
+        let mut gpu = match Gpu::new(64, 32, false, false, false, 1, 1, true) {
+            Ok(gpu) => gpu,
+            Err(err) => {
+                assert_ne!(
+                    std::env::var("MOHAA_TEST_METAL").as_deref(),
+                    Ok("1"),
+                    "headless Metal GPU required: {err}"
+                );
+                return;
+            }
+        };
+        assert!(gpu.is_offscreen());
+        assert!(gpu.window().is_null());
+        assert!(!gpu.fullscreen());
+        assert!(gpu.set_fullscreen(true).is_ok());
+        assert_eq!(gpu.logical, [64, 32]);
+        assert_eq!(gpu.drawable(), [64, 32]);
+        assert_eq!(gpu.format(), w::TextureFormat::Bgra8Unorm);
+        assert!(gpu.resize());
+
+        let white = gpu.create_picture(1, 1, false);
+        gpu.write_picture(&white, &[255, 255, 255, 255]);
+        let effects = crate::post::Effects {
+            gamma: 1.0,
+            bloom: 0.0,
+            sharpen: 0.0,
+        };
+        let fullscreen_quad = |color: [f32; 4]| {
+            [
+                [-1.0, -1.0],
+                [1.0, -1.0],
+                [-1.0, 1.0],
+                [-1.0, 1.0],
+                [1.0, -1.0],
+                [1.0, 1.0],
+            ]
+            .map(|xy| Vertex {
+                xy,
+                uv: [0.5, 0.5],
+                color,
+                alpha_test: 0,
+                foliage: [0.75, 0.75],
+            })
+        };
+        let batch = Batch {
+            group: white.groups.ui.clone(),
+            blend: Blend::OPAQUE,
+            clip: [0, 0, 64, 32],
+            range: 0..6,
+        };
+
+        // Frame 1: teal quad rendered purely offscreen and read back.
+        let verts1 = fullscreen_quad([64.0 / 255.0, 192.0 / 255.0, 128.0 / 255.0, 1.0]);
+        let tex1 = gpu
+            .present_offscreen(&verts1, &[batch], &[], effects)
+            .expect("offscreen frame 1");
+        let img1 = crate::capture::read(&gpu.device, &gpu.queue, &tex1).unwrap();
+        assert_eq!(img1.dimensions(), (64, 32));
+        let px1 = img1.get_pixel(32, 16).0;
+        assert!(
+            px1[0].abs_diff(64) <= 1 && px1[1].abs_diff(192) <= 1 && px1[2].abs_diff(128) <= 1,
+            "unexpected frame 1 pixel: {px1:?}"
+        );
+
+        // Frame 2: exercises the 1-frame latency SubmissionIndex poll and wait_idle().
+        let batch2 = Batch {
+            group: white.groups.ui,
+            blend: Blend::OPAQUE,
+            clip: [0, 0, 64, 32],
+            range: 0..6,
+        };
+        let verts2 = fullscreen_quad([240.0 / 255.0, 32.0 / 255.0, 80.0 / 255.0, 1.0]);
+        let tex2 = gpu
+            .present_offscreen(&verts2, &[batch2], &[], effects)
+            .expect("offscreen frame 2");
+        gpu.wait_idle();
+        let img2 = crate::capture::read(&gpu.device, &gpu.queue, &tex2).unwrap();
+        let px2 = img2.get_pixel(10, 10).0;
+        assert!(
+            px2[0].abs_diff(240) <= 1 && px2[1].abs_diff(32) <= 1 && px2[2].abs_diff(80) <= 1,
+            "unexpected frame 2 pixel: {px2:?}"
+        );
+    }
+
+    #[test]
+    fn headless_offscreen_defaults_non_positive_dimensions_and_batches_mipgen() {
+        let mut gpu = match Gpu::new(0, -1, false, false, false, 1, 1, true) {
+            Ok(gpu) => gpu,
+            Err(err) => {
+                assert_ne!(
+                    std::env::var("MOHAA_TEST_METAL").as_deref(),
+                    Ok("1"),
+                    "headless Metal GPU required: {err}"
+                );
+                return;
+            }
+        };
+        assert_eq!(gpu.logical, [1280, 720]);
+        assert_eq!(gpu.drawable(), [1280, 720]);
+
+        gpu.begin_upload_batch();
+        assert!(gpu.is_upload_batch_active());
+        let opaque_pic = gpu.material_picture(4, 4, false);
+        let alpha_pic = gpu.material_picture(2, 1, false);
+        let opaque_data = [200u8, 100, 50, 255].repeat(16);
+        let alpha_data = [0u8, 0, 0, 0, 255, 255, 255, 255];
+        gpu.write_picture_with_transparency(&opaque_pic, &opaque_data, Some(false));
+        gpu.write_picture_with_transparency(&alpha_pic, &alpha_data, Some(true));
+        assert_eq!(gpu.flush_upload_batch(), 2);
+        assert_eq!(gpu.flush_upload_batch(), 0);
+        gpu.end_upload_batch();
+        assert!(!gpu.is_upload_batch_active());
+
+        // Sample mip level 1 directly via single-mip views (ui.wgsl samples level 0 of the view).
+        let mip1_group = |pic: &PictureTexture| {
+            let view = pic.texture.create_view(&w::TextureViewDescriptor {
+                base_mip_level: 1,
+                mip_level_count: Some(1),
+                ..Default::default()
+            });
+            gpu.device.create_bind_group(&w::BindGroupDescriptor {
+                label: Some("mip1 verify"),
+                layout: &gpu.picture_layout,
+                entries: &[
+                    w::BindGroupEntry {
+                        binding: 0,
+                        resource: w::BindingResource::TextureView(&view),
+                    },
+                    w::BindGroupEntry {
+                        binding: 1,
+                        resource: w::BindingResource::Sampler(&gpu.ui_clamp),
+                    },
+                ],
+            })
+        };
+        let quad = |px: u32, py: u32| {
+            let x0 = (px as f32 / 1280.0) * 2.0 - 1.0;
+            let x1 = ((px + 4) as f32 / 1280.0) * 2.0 - 1.0;
+            let y0 = 1.0 - (py as f32 / 720.0) * 2.0;
+            let y1 = 1.0 - ((py + 4) as f32 / 720.0) * 2.0;
+            [
+                ([x0, y0], [0.5, 0.5]),
+                ([x1, y0], [0.5, 0.5]),
+                ([x0, y1], [0.5, 0.5]),
+                ([x0, y1], [0.5, 0.5]),
+                ([x1, y0], [0.5, 0.5]),
+                ([x1, y1], [0.5, 0.5]),
+            ]
+            .map(|(xy, uv)| Vertex {
+                xy,
+                uv,
+                color: [1.0; 4],
+                alpha_test: 0,
+                foliage: [0.75, 0.75],
+            })
+        };
+        let mut verts = Vec::with_capacity(12);
+        verts.extend_from_slice(&quad(4, 4));
+        verts.extend_from_slice(&quad(16, 4));
+        let batches = [
+            Batch {
+                group: mip1_group(&opaque_pic),
+                blend: Blend::OPAQUE,
+                clip: [0, 0, 1280, 720],
+                range: 0..6,
+            },
+            Batch {
+                group: mip1_group(&alpha_pic),
+                blend: Blend::OPAQUE,
+                clip: [0, 0, 1280, 720],
+                range: 6..12,
+            },
+        ];
+        let tex = gpu
+            .present_offscreen(
+                &verts,
+                &batches,
+                &[],
+                crate::post::Effects {
+                    gamma: 1.0,
+                    bloom: 0.0,
+                    sharpen: 0.0,
+                },
+            )
+            .expect("offscreen mip sample");
+        let img = crate::capture::read(&gpu.device, &gpu.queue, &tex).unwrap();
+        let opaque_px = img.get_pixel(6, 6).0;
+        assert!(
+            opaque_px[0].abs_diff(200) <= 2
+                && opaque_px[1].abs_diff(100) <= 2
+                && opaque_px[2].abs_diff(50) <= 2,
+            "batched opaque mip sample mismatch: {opaque_px:?}"
+        );
+        let alpha_px = img.get_pixel(18, 6).0;
+        assert!(
+            alpha_px[0] >= 250 && alpha_px[1] >= 250 && alpha_px[2] >= 250,
+            "batched alpha-weighted mip sample mismatch (expected white, got dark halo): {alpha_px:?}"
+        );
     }
 }

@@ -113,20 +113,47 @@ void Menu::setName(str name)
     m_name = name;
 }
 
+void Menu::EnsureLoaded(void)
+{
+    bool loadedAny = false;
+    int  n         = m_itemlist.NumObjects();
+
+    for (int i = 1; i <= n; i++) {
+        UIWidget *wid = m_itemlist.ObjectAt(i);
+        if (wid->isSubclassOf(UIWidgetContainer)) {
+            UIWidgetContainer *widcon = (UIWidgetContainer *)wid;
+            if (widcon->m_layout && widcon->m_layout->ForceLoad()) {
+                loadedAny       = true;
+                bool showParent = widcon->getShow();
+                for (int c = 1; c <= widcon->m_children.NumObjects(); c++) {
+                    UIWidget *child = widcon->m_children.ObjectAt(c);
+                    if (!showParent) {
+                        child->setShow(false);
+                    }
+                    if (!m_itemlist.ObjectInList(child)) {
+                        m_itemlist.AddObject(child);
+                    }
+                }
+            }
+        }
+    }
+
+    if (loadedAny) {
+        RealignWidgets();
+    }
+}
+
 void Menu::ShowMenu(Event *ev)
 {
     qboolean activate;
     int      i;
     int      n;
 
+    EnsureLoaded();
+
     n = m_itemlist.NumObjects();
     for (i = 1; i <= n; i++) {
-        UIWidget          *wid    = m_itemlist.ObjectAt(i);
-        UIWidgetContainer *widcon = (UIWidgetContainer *)wid;
-
-        if (wid->isSubclassOf(UIWidgetContainer) && widcon->m_layout) {
-            widcon->m_layout->ForceLoad();
-        }
+        UIWidget *wid = m_itemlist.ObjectAt(i);
 
         if (wid->isEnabled()) {
             wid->setShow(true);
@@ -185,14 +212,11 @@ void Menu::ForceShow(void)
     int i;
     int n;
 
+    EnsureLoaded();
+
     n = m_itemlist.NumObjects();
     for (i = 1; i <= n; i++) {
-        UIWidget          *wid    = m_itemlist.ObjectAt(i);
-        UIWidgetContainer *widcon = (UIWidgetContainer *)wid;
-
-        if (wid->isSubclassOf(UIWidgetContainer) && widcon->m_layout) {
-            widcon->m_layout->ForceLoad();
-        }
+        UIWidget *wid = m_itemlist.ObjectAt(i);
 
         if (wid->isEnabled()) {
             wid->setShow(true);
@@ -228,6 +252,8 @@ UIWidget *Menu::GetNamedWidget(const char *pszName)
     int       i;
     UIWidget *pWidget;
 
+    EnsureLoaded();
+
     for (i = 1; i <= m_itemlist.NumObjects(); i++) {
         pWidget = m_itemlist.ObjectAt(i);
         if (!stricmp(pszName, pWidget->getName())) {
@@ -242,6 +268,8 @@ void Menu::Update(void)
 {
     int i;
     int n;
+
+    EnsureLoaded();
 
     n = m_itemlist.NumObjects();
     for (i = 1; i <= n; i++) {
@@ -268,6 +296,8 @@ float Menu::GetMaxMotionTime(void)
     int   i;
     int   n;
     float maxtime = 0.0;
+
+    EnsureLoaded();
 
     n = m_itemlist.NumObjects();
     for (i = 1; i <= n; i++) {
@@ -326,6 +356,8 @@ void Menu::SaveCVars(void)
     int i;
     int n;
 
+    EnsureLoaded();
+
     n = m_itemlist.NumObjects();
     for (i = 1; i <= n; i++) {
         UIWidget *wid = m_itemlist.ObjectAt(i);
@@ -346,6 +378,8 @@ void Menu::RestoreCVars(void)
     int i;
     int n;
 
+    EnsureLoaded();
+
     n = m_itemlist.NumObjects();
     for (i = 1; i <= n; i++) {
         UIWidget *wid = m_itemlist.ObjectAt(i);
@@ -360,6 +394,8 @@ void Menu::ResetCVars(void)
 {
     int i;
     int n;
+
+    EnsureLoaded();
 
     n = m_itemlist.NumObjects();
     for (i = 1; i <= n; i++) {
@@ -376,6 +412,8 @@ void Menu::PassEventToWidget(str name, Event *ev)
     int i;
     int n;
 
+    EnsureLoaded();
+
     n = m_itemlist.NumObjects();
     for (i = 1; i <= n; i++) {
         UIWidget *wid = m_itemlist.ObjectAt(i);
@@ -390,6 +428,8 @@ void Menu::PassEventToAllWidgets(Event& ev)
 {
     int i;
     int n;
+
+    EnsureLoaded();
 
     n = m_itemlist.NumObjects();
     for (i = 1; i <= n; i++) {
@@ -408,6 +448,8 @@ void Menu::CheckRestart(void)
     qboolean do_ter_restart = false;
     int      i;
     int      n;
+
+    EnsureLoaded();
 
     n = m_itemlist.NumObjects();
     for (i = 1; i <= n; i++) {

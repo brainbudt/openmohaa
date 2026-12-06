@@ -22,6 +22,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #pragma once
 
+#include <string>
+#include <unordered_map>
+
 class Binding
 {
 public:
@@ -50,7 +53,8 @@ class UIWindowManager : public UIWidget
     class UIReggedMaterial       *m_cursor;
     str                           m_cursorname;
     bool                          m_showcursor;
-    Container<UIReggedMaterial *> m_materiallist;
+    Container<UIReggedMaterial *>                  m_materiallist;
+    std::unordered_map<std::string, UIReggedMaterial *> m_materialMap;
     bool                          m_amidead;
     class UIWidget               *m_bindactive;
     Container<Binding *>          bindings;

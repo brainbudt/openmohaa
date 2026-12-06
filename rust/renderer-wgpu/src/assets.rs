@@ -1,7 +1,8 @@
 use crate::abi::*;
+use rayon::prelude::*;
 use std::{
     collections::HashMap,
-    ffi::{CStr, CString, c_char},
+    ffi::{CStr, CString, c_char, c_void},
     ptr,
 };
 /// The caller must keep a non-null C string valid and immutable for the borrow.
@@ -27,13 +28,25 @@ pub fn field(dst: &mut [c_char], s: &str) {
     }
     dst[written] = 0;
 }
-pub fn read(ri: &RefImport, path: &str) -> Option<Vec<u8>> {
+struct FileGuard {
+    free: unsafe extern "C" fn(*mut c_void),
+    buf: *mut c_void,
+}
+impl Drop for FileGuard {
+    fn drop(&mut self) {
+        unsafe { (self.free)(self.buf) };
+    }
+}
+
+/// Borrow a VFS file directly from the engine's temporary buffer without copying,
+/// freeing it via `FS_FreeFile` in an RAII drop guard.
+pub fn with_file<R>(ri: &RefImport, path: &str, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     let free = ri.FS_FreeFile?;
     let path = CString::new(path).ok()?;
     let mut buf = ptr::null_mut();
     let size = unsafe {
-        if let Some(f) = ri.FS_ReadFileEx {
-            f(path.as_ptr(), &mut buf, 1)
+        if let Some(read_ex) = ri.FS_ReadFileEx {
+            read_ex(path.as_ptr(), &mut buf, 1)
         } else {
             ri.FS_ReadFile?(path.as_ptr(), &mut buf)
         }
@@ -41,54 +54,118 @@ pub fn read(ri: &RefImport, path: &str) -> Option<Vec<u8>> {
     if buf.is_null() {
         return None;
     }
-    let data = (0..=256 * 1024 * 1024)
+    let _guard = FileGuard { free, buf };
+    if !(0..=256 * 1024 * 1024).contains(&size) {
+        return None;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), size as usize) };
+    Some(f(slice))
+}
+
+/// Query a VFS file's byte length without allocating or decompressing it.
+pub fn file_len(ri: &RefImport, path: &str) -> Option<u64> {
+    let path = CString::new(path).ok()?;
+    let size = unsafe {
+        if let Some(read_ex) = ri.FS_ReadFileEx {
+            read_ex(path.as_ptr(), ptr::null_mut(), 1)
+        } else {
+            ri.FS_ReadFile?(path.as_ptr(), ptr::null_mut())
+        }
+    };
+    (0..=256 * 1024 * 1024)
         .contains(&size)
-        .then(|| unsafe { std::slice::from_raw_parts(buf.cast(), size as usize) }.to_vec());
-    unsafe { free(buf) };
-    data
+        .then_some(size as u64)
 }
-pub fn tokens(data: &[u8]) -> Vec<String> {
-    lex(data, false)
+
+pub fn read(ri: &RefImport, path: &str) -> Option<Vec<u8>> {
+    with_file(ri, path, <[u8]>::to_vec)
 }
-fn lex(data: &[u8], lines: bool) -> Vec<String> {
-    let text = String::from_utf8_lossy(data);
-    let mut chars = text.chars().peekable();
-    let mut out = Vec::new();
-    while let Some(c) = chars.next() {
-        match c {
-            '\n' if lines => out.push("\n".into()),
-            c if c.is_whitespace() => continue,
-            '/' if chars.peek() == Some(&'/') => {
-                chars.by_ref().take_while(|c| *c != '\n').for_each(drop);
+
+#[inline]
+fn is_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c)
+}
+
+/// Zero-copy byte-slice lexer over Quake/MOHAA scripts.
+pub(crate) fn lex_bytes(data: &[u8], lines: bool) -> Vec<&[u8]> {
+    let mut out = Vec::with_capacity(data.len() / 8);
+    let len = data.len();
+    let mut i = 0;
+    while i < len {
+        match data[i] {
+            b'\n' => {
                 if lines {
-                    out.push("\n".into());
+                    out.push(&data[i..i + 1]);
+                }
+                i += 1;
+            }
+            b' ' | b'\t' | b'\r' | 0x0b | 0x0c => {
+                i += 1;
+            }
+            b'/' if i + 1 < len && data[i + 1] == b'/' => {
+                i += 2;
+                while i < len && data[i] != b'\n' {
+                    i += 1;
+                }
+                if i < len && data[i] == b'\n' {
+                    i += 1;
+                }
+                if lines {
+                    out.push(b"\n");
                 }
             }
-            '/' if chars.peek() == Some(&'*') => {
-                chars.next();
-                while let Some(c) = chars.next() {
-                    if c == '*' && chars.peek() == Some(&'/') {
-                        chars.next();
+            b'/' if i + 1 < len && data[i + 1] == b'*' => {
+                i += 2;
+                while i < len {
+                    if data[i] == b'*' && i + 1 < len && data[i + 1] == b'/' {
+                        i += 2;
                         break;
                     }
+                    i += 1;
                 }
             }
-            '{' | '}' => out.push(c.to_string()),
-            '"' => out.push(chars.by_ref().take_while(|c| *c != '"').collect()),
+            b'{' | b'}' => {
+                out.push(&data[i..i + 1]);
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                let start = i;
+                while i < len && data[i] != b'"' {
+                    i += 1;
+                }
+                out.push(&data[start..i]);
+                if i < len {
+                    i += 1;
+                }
+            }
             _ => {
-                let mut word = c.to_string();
-                while let Some(&c) = chars.peek() {
-                    if c.is_whitespace() || c == '{' || c == '}' {
-                        break;
-                    }
-                    word.push(c);
-                    chars.next();
+                let start = i;
+                i += 1;
+                while i < len && !is_ws(data[i]) && data[i] != b'{' && data[i] != b'}' {
+                    i += 1;
                 }
-                out.push(word);
+                out.push(&data[start..i]);
             }
         }
     }
     out
+}
+
+pub fn tokens(data: &[u8]) -> Vec<String> {
+    lex_bytes(data, false)
+        .into_iter()
+        .map(|tok| String::from_utf8_lossy(tok).into_owned())
+        .collect()
+}
+
+#[inline]
+fn parse_f32_bytes(b: &[u8]) -> Option<f32> {
+    std::str::from_utf8(b)
+        .ok()?
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite())
 }
 use wgpu::BlendFactor as F;
 
@@ -108,20 +185,40 @@ impl Blend {
     pub const FILTER: Self = Self(F::Dst, F::Zero);
     pub const SRC_ALPHA_ADD: Self = Self(F::SrcAlpha, F::One);
 
-    fn parse(src: &str, dst: &str) -> Self {
+    pub(crate) fn factors(self) -> (F, F) {
+        (self.0, self.1)
+    }
+
+    pub(crate) fn from_factors(src: F, dst: F) -> Self {
+        Self(src, dst)
+    }
+
+    fn parse_bytes(src: &[u8], dst: &[u8]) -> Self {
         // GL1 substitutes ONE independently for each unknown or invalid factor.
-        let factor = |name: &str, source| match name {
-            "gl_zero" => F::Zero,
-            "gl_dst_color" if source => F::Dst,
-            "gl_one_minus_dst_color" if source => F::OneMinusDst,
-            "gl_src_alpha_saturate" if source => F::SrcAlphaSaturated,
-            "gl_src_color" if !source => F::Src,
-            "gl_one_minus_src_color" if !source => F::OneMinusSrc,
-            "gl_src_alpha" => F::SrcAlpha,
-            "gl_one_minus_src_alpha" => F::OneMinusSrcAlpha,
-            "gl_dst_alpha" => F::DstAlpha,
-            "gl_one_minus_dst_alpha" => F::OneMinusDstAlpha,
-            _ => F::One,
+        let factor = |name: &[u8], source| {
+            if name.eq_ignore_ascii_case(b"gl_zero") {
+                F::Zero
+            } else if source && name.eq_ignore_ascii_case(b"gl_dst_color") {
+                F::Dst
+            } else if source && name.eq_ignore_ascii_case(b"gl_one_minus_dst_color") {
+                F::OneMinusDst
+            } else if source && name.eq_ignore_ascii_case(b"gl_src_alpha_saturate") {
+                F::SrcAlphaSaturated
+            } else if !source && name.eq_ignore_ascii_case(b"gl_src_color") {
+                F::Src
+            } else if !source && name.eq_ignore_ascii_case(b"gl_one_minus_src_color") {
+                F::OneMinusSrc
+            } else if name.eq_ignore_ascii_case(b"gl_src_alpha") {
+                F::SrcAlpha
+            } else if name.eq_ignore_ascii_case(b"gl_one_minus_src_alpha") {
+                F::OneMinusSrcAlpha
+            } else if name.eq_ignore_ascii_case(b"gl_dst_alpha") {
+                F::DstAlpha
+            } else if name.eq_ignore_ascii_case(b"gl_one_minus_dst_alpha") {
+                F::OneMinusDstAlpha
+            } else {
+                F::One
+            }
         };
         Self(factor(src, true), factor(dst, false))
     }
@@ -219,16 +316,22 @@ pub struct Wave {
     pub frequency: f32,
 }
 impl Wave {
-    fn parse<'a>(args: &mut impl Iterator<Item = &'a str>) -> Option<Self> {
-        let shape = match args.next()?.to_ascii_lowercase().as_str() {
-            "sin" => WaveShape::Sin,
-            "triangle" => WaveShape::Triangle,
-            "square" => WaveShape::Square,
-            "sawtooth" => WaveShape::Sawtooth,
-            "inversesawtooth" => WaveShape::InverseSawtooth,
-            _ => return None,
+    fn parse_bytes<'a>(args: &mut impl Iterator<Item = &'a [u8]>) -> Option<Self> {
+        let raw_shape = args.next()?;
+        let shape = if raw_shape.eq_ignore_ascii_case(b"sin") {
+            WaveShape::Sin
+        } else if raw_shape.eq_ignore_ascii_case(b"triangle") {
+            WaveShape::Triangle
+        } else if raw_shape.eq_ignore_ascii_case(b"square") {
+            WaveShape::Square
+        } else if raw_shape.eq_ignore_ascii_case(b"sawtooth") {
+            WaveShape::Sawtooth
+        } else if raw_shape.eq_ignore_ascii_case(b"inversesawtooth") {
+            WaveShape::InverseSawtooth
+        } else {
+            return None;
         };
-        let mut next = || args.next()?.parse::<f32>().ok().filter(|n| n.is_finite());
+        let mut next = || parse_f32_bytes(args.next()?);
         Some(Self {
             shape,
             base: next()?,
@@ -267,7 +370,7 @@ impl Wave {
     }
 }
 
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub enum Generator<const N: usize> {
     #[default]
     Identity,
@@ -278,27 +381,43 @@ pub enum Generator<const N: usize> {
     Wave(Wave),
 }
 impl<const N: usize> Generator<N> {
-    fn parse<'a>(mut args: impl Iterator<Item = &'a str>) -> Option<Self> {
-        let kind = args.next()?.to_ascii_lowercase();
-        let number = |s: &str| s.parse::<f32>().ok().filter(|n| n.is_finite());
-        match kind.as_str() {
-            "identity" | "identitylighting" => Some(Self::Identity),
-            "entity" | "global" | "vertex" | "fromclient" => Some(Self::Global),
-            "oneminusentity" => Some(Self::InverseGlobal),
-            "oneminusvertex" => Some(Self::InverseVertex),
-            "constant" | "const" => {
-                let mut values = [0.; N];
-                for value in &mut values {
-                    let mut token = args.next()?;
-                    if token == "(" {
-                        token = args.next()?;
-                    }
-                    *value = number(token.trim_matches(['(', ')']))?.clamp(0., 1.);
+    fn parse_bytes<'a>(mut args: impl Iterator<Item = &'a [u8]>) -> Option<Self> {
+        let kind = args.next()?;
+        if kind.eq_ignore_ascii_case(b"identity") || kind.eq_ignore_ascii_case(b"identitylighting")
+        {
+            Some(Self::Identity)
+        } else if kind.eq_ignore_ascii_case(b"entity")
+            || kind.eq_ignore_ascii_case(b"global")
+            || kind.eq_ignore_ascii_case(b"vertex")
+            || kind.eq_ignore_ascii_case(b"fromclient")
+        {
+            Some(Self::Global)
+        } else if kind.eq_ignore_ascii_case(b"oneminusentity") {
+            Some(Self::InverseGlobal)
+        } else if kind.eq_ignore_ascii_case(b"oneminusvertex") {
+            Some(Self::InverseVertex)
+        } else if kind.eq_ignore_ascii_case(b"constant") || kind.eq_ignore_ascii_case(b"const") {
+            let mut values = [0.; N];
+            for value in &mut values {
+                let mut token = args.next()?;
+                if token == b"(" {
+                    token = args.next()?;
                 }
-                Some(Self::Constant(values))
+                let mut start = 0;
+                let mut end = token.len();
+                while start < end && matches!(token[start], b'(' | b')') {
+                    start += 1;
+                }
+                while end > start && matches!(token[end - 1], b'(' | b')') {
+                    end -= 1;
+                }
+                *value = parse_f32_bytes(&token[start..end])?.clamp(0., 1.);
             }
-            "wave" => Wave::parse(&mut args).map(Self::Wave),
-            _ => None,
+            Some(Self::Constant(values))
+        } else if kind.eq_ignore_ascii_case(b"wave") {
+            Wave::parse_bytes(&mut args).map(Self::Wave)
+        } else {
+            None
         }
     }
 
@@ -347,7 +466,7 @@ pub enum Deform {
     Bulge { width: f32, height: f32, speed: f32 },
     Move { dir: [f32; 3], wave: Wave },
 }
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, PartialEq)]
 pub struct Stage {
     pub frames: Vec<String>,
     pub texmods: Vec<TexMod>,
@@ -478,7 +597,7 @@ pub enum SpriteGen {
     ParallelUpright,
     Oriented,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Material {
     pub sky: crate::sky::SkyShader,
     pub stages: Vec<Stage>,
@@ -513,25 +632,27 @@ impl Default for Material {
     }
 }
 pub type Materials = HashMap<String, Material>;
-fn index_materials(files: &mut Materials, data: &[u8]) {
-    let words = lex(data, true);
+
+fn parse_material_defs(data: &[u8]) -> Vec<(String, Material)> {
+    let words = lex_bytes(data, true);
+    let mut defs = Vec::new();
     let mut depth = 0usize;
-    let mut previous = "";
+    let mut previous: &[u8] = b"";
     let mut name = String::new();
     let mut material = Material::default();
     let mut stage = Stage::default();
     let mut has_alpha_gen = false;
     let mut i = 0;
     while i < words.len() {
-        let word = words[i].as_str();
+        let word = words[i];
         i += 1;
-        if word == "\n" {
+        if word == b"\n" {
             continue;
         }
         match word {
-            "{" => {
+            b"{" => {
                 if depth == 0 {
-                    name = shader_key(previous);
+                    name = shader_key(&String::from_utf8_lossy(previous));
                     material = Material::default();
                 } else if depth == 1 {
                     stage = Stage::default();
@@ -539,12 +660,12 @@ fn index_materials(files: &mut Materials, data: &[u8]) {
                 }
                 depth += 1;
             }
-            "}" => {
+            b"}" => {
                 if depth == 2 && (!stage.frames.is_empty() || stage.lightmap) {
                     material.stages.push(std::mem::take(&mut stage));
                 }
                 if depth == 1 {
-                    files.insert(std::mem::take(&mut name), std::mem::take(&mut material));
+                    defs.push((std::mem::take(&mut name), std::mem::take(&mut material)));
                 }
                 depth = depth.saturating_sub(1);
             }
@@ -552,359 +673,397 @@ fn index_materials(files: &mut Materials, data: &[u8]) {
                 let arg = |j: usize| {
                     words
                         .get(j)
-                        .map(|v| v.as_str())
-                        .filter(|v| !matches!(*v, "{" | "}" | "\n"))
+                        .copied()
+                        .filter(|v| !matches!(*v, b"{" | b"}" | b"\n"))
                 };
-                let number = |j: usize| arg(j)?.parse::<f32>().ok().filter(|v| v.is_finite());
-                match word.to_ascii_lowercase().as_str() {
-                    "cull" => {
-                        if let Some(mode) = arg(i) {
-                            material.cull = match mode.to_ascii_lowercase().as_str() {
-                                "none" | "twosided" | "disable" => CullMode::None,
-                                "back" | "backside" | "backsided" => CullMode::Front,
-                                "front" | "frontside" | "frontsided" => CullMode::Back,
-                                _ => material.cull,
-                            };
-                            material.sky.parse_directive(word, &words[i..]);
-                            i += 1;
+                let number = |j: usize| arg(j).and_then(parse_f32_bytes);
+                if word.eq_ignore_ascii_case(b"cull") {
+                    if let Some(mode) = arg(i) {
+                        if mode.eq_ignore_ascii_case(b"none")
+                            || mode.eq_ignore_ascii_case(b"twosided")
+                            || mode.eq_ignore_ascii_case(b"disable")
+                        {
+                            material.cull = CullMode::None;
+                        } else if mode.eq_ignore_ascii_case(b"back")
+                            || mode.eq_ignore_ascii_case(b"backside")
+                            || mode.eq_ignore_ascii_case(b"backsided")
+                        {
+                            material.cull = CullMode::Front;
+                        } else if mode.eq_ignore_ascii_case(b"front")
+                            || mode.eq_ignore_ascii_case(b"frontside")
+                            || mode.eq_ignore_ascii_case(b"frontsided")
+                        {
+                            material.cull = CullMode::Back;
                         }
+                        material.sky.parse_directive_bytes(word, &words[i..]);
+                        i += 1;
                     }
-                    "polygonoffset" => material.polygon_offset = true,
-                    "nomipmaps" => material.no_mipmaps = true,
-                    "nopicmip" => material.no_picmip = true,
-                    "deformvertexes" => {
-                        if let Some(mode) = arg(i) {
-                            match mode.to_ascii_lowercase().as_str() {
-                                "autosprite" => {
-                                    material.autosprite = true;
-                                    material.deforms.push(Deform::AutoSprite);
-                                    i += 1;
-                                }
-                                "autosprite2" => {
-                                    material.deforms.push(Deform::AutoSprite2);
-                                    i += 1;
-                                }
-                                "wave" => {
-                                    let mut iter = (i + 2..).map_while(arg);
-                                    if let (Some(div), Some(wave)) =
-                                        (number(i + 1), Wave::parse(&mut iter))
-                                    {
-                                        material.deforms.push(Deform::Wave { div, wave });
-                                        i += 7;
-                                    } else {
-                                        i += 1;
-                                    }
-                                }
-                                "bulge" => {
-                                    if let (Some(width), Some(height), Some(speed)) =
-                                        (number(i + 1), number(i + 2), number(i + 3))
-                                    {
-                                        material.deforms.push(Deform::Bulge {
-                                            width,
-                                            height,
-                                            speed,
-                                        });
-                                        i += 4;
-                                    } else {
-                                        i += 1;
-                                    }
-                                }
-                                "move" => {
-                                    let mut iter = (i + 4..).map_while(arg);
-                                    if let (Some(x), Some(y), Some(z), Some(wave)) = (
-                                        number(i + 1),
-                                        number(i + 2),
-                                        number(i + 3),
-                                        Wave::parse(&mut iter),
-                                    ) {
-                                        material.deforms.push(Deform::Move {
-                                            dir: [x, y, z],
-                                            wave,
-                                        });
-                                        i += 9;
-                                    } else {
-                                        i += 1;
-                                    }
-                                }
-                                _ => i += 1,
+                } else if word.eq_ignore_ascii_case(b"polygonoffset") {
+                    material.polygon_offset = true;
+                } else if word.eq_ignore_ascii_case(b"nomipmaps") {
+                    material.no_mipmaps = true;
+                } else if word.eq_ignore_ascii_case(b"nopicmip") {
+                    material.no_picmip = true;
+                } else if word.eq_ignore_ascii_case(b"deformvertexes") {
+                    if let Some(mode) = arg(i) {
+                        if mode.eq_ignore_ascii_case(b"autosprite") {
+                            material.autosprite = true;
+                            material.deforms.push(Deform::AutoSprite);
+                            i += 1;
+                        } else if mode.eq_ignore_ascii_case(b"autosprite2") {
+                            material.deforms.push(Deform::AutoSprite2);
+                            i += 1;
+                        } else if mode.eq_ignore_ascii_case(b"wave") {
+                            let mut iter = (i + 2..).map_while(arg);
+                            if let (Some(div), Some(wave)) =
+                                (number(i + 1), Wave::parse_bytes(&mut iter))
+                            {
+                                material.deforms.push(Deform::Wave { div, wave });
+                                i += 7;
+                            } else {
+                                i += 1;
                             }
-                        }
-                    }
-                    "spritegen" => {
-                        if let Some(mode) = arg(i) {
-                            material.sprite_gen = match mode.to_ascii_lowercase().as_str() {
-                                "parallel" => SpriteGen::Parallel,
-                                "parallel_oriented" => SpriteGen::ParallelOriented,
-                                "parallel_upright" => SpriteGen::ParallelUpright,
-                                "oriented" => SpriteGen::Oriented,
-                                _ => material.sprite_gen,
-                            };
+                        } else if mode.eq_ignore_ascii_case(b"bulge") {
+                            if let (Some(width), Some(height), Some(speed)) =
+                                (number(i + 1), number(i + 2), number(i + 3))
+                            {
+                                material.deforms.push(Deform::Bulge {
+                                    width,
+                                    height,
+                                    speed,
+                                });
+                                i += 4;
+                            } else {
+                                i += 1;
+                            }
+                        } else if mode.eq_ignore_ascii_case(b"move") {
+                            let mut iter = (i + 4..).map_while(arg);
+                            if let (Some(x), Some(y), Some(z), Some(wave)) = (
+                                number(i + 1),
+                                number(i + 2),
+                                number(i + 3),
+                                Wave::parse_bytes(&mut iter),
+                            ) {
+                                material.deforms.push(Deform::Move {
+                                    dir: [x, y, z],
+                                    wave,
+                                });
+                                i += 9;
+                            } else {
+                                i += 1;
+                            }
+                        } else {
                             i += 1;
                         }
                     }
-                    "spritescale" => {
-                        if let Some(scale) = number(i) {
-                            material.sprite_scale = scale;
-                            i += 1;
+                } else if word.eq_ignore_ascii_case(b"spritegen") {
+                    if let Some(mode) = arg(i) {
+                        if mode.eq_ignore_ascii_case(b"parallel") {
+                            material.sprite_gen = SpriteGen::Parallel;
+                        } else if mode.eq_ignore_ascii_case(b"parallel_oriented") {
+                            material.sprite_gen = SpriteGen::ParallelOriented;
+                        } else if mode.eq_ignore_ascii_case(b"parallel_upright") {
+                            material.sprite_gen = SpriteGen::ParallelUpright;
+                        } else if mode.eq_ignore_ascii_case(b"oriented") {
+                            material.sprite_gen = SpriteGen::Oriented;
                         }
+                        i += 1;
                     }
-                    _ => i += material.sky.parse_directive(word, &words[i..]),
+                } else if word.eq_ignore_ascii_case(b"spritescale") {
+                    if let Some(scale) = number(i) {
+                        material.sprite_scale = scale;
+                        i += 1;
+                    }
+                } else {
+                    i += material.sky.parse_directive_bytes(word, &words[i..]);
                 }
             }
             _ if depth == 2 => {
                 let arg = |j: usize| {
                     words
                         .get(j)
-                        .map(|v| v.as_str())
-                        .filter(|v| !matches!(*v, "{" | "}" | "\n"))
+                        .copied()
+                        .filter(|v| !matches!(*v, b"{" | b"}" | b"\n"))
                 };
-                match word.to_ascii_lowercase().as_str() {
-                    "nomipmaps" => material.no_mipmaps = true,
-                    "nopicmip" => material.no_picmip = true,
-                    "tcgen" | "texgen" => {
-                        if let Some(mode) = arg(i) {
-                            stage.tc_gen = match mode.to_ascii_lowercase().as_str() {
-                                "environment" | "environmentmodel" => TcGen::Environment,
-                                "lightmap" => TcGen::Lightmap,
-                                "texture" | "base" => TcGen::Base,
-                                _ => stage.tc_gen,
-                            };
+                if word.eq_ignore_ascii_case(b"nomipmaps") {
+                    material.no_mipmaps = true;
+                } else if word.eq_ignore_ascii_case(b"nopicmip") {
+                    material.no_picmip = true;
+                } else if word.eq_ignore_ascii_case(b"tcgen")
+                    || word.eq_ignore_ascii_case(b"texgen")
+                {
+                    if let Some(mode) = arg(i) {
+                        if mode.eq_ignore_ascii_case(b"environment")
+                            || mode.eq_ignore_ascii_case(b"environmentmodel")
+                        {
+                            stage.tc_gen = TcGen::Environment;
+                        } else if mode.eq_ignore_ascii_case(b"lightmap") {
+                            stage.tc_gen = TcGen::Lightmap;
+                        } else if mode.eq_ignore_ascii_case(b"texture")
+                            || mode.eq_ignore_ascii_case(b"base")
+                        {
+                            stage.tc_gen = TcGen::Base;
+                        }
+                        i += 1;
+                    }
+                } else if word.eq_ignore_ascii_case(b"map")
+                    || word.eq_ignore_ascii_case(b"clampmap")
+                {
+                    if let Some(path) = arg(i) {
+                        if path.eq_ignore_ascii_case(b"$lightmap") {
+                            stage.lightmap = true;
+                        } else {
+                            stage.frames = vec![String::from_utf8_lossy(path).into_owned()];
+                            stage.clamp = word.eq_ignore_ascii_case(b"clampmap");
+                        }
+                        i += 1;
+                    }
+                } else if word.eq_ignore_ascii_case(b"animmap")
+                    || word.eq_ignore_ascii_case(b"clampanimmap")
+                    || word.eq_ignore_ascii_case(b"animmapphase")
+                    || word.eq_ignore_ascii_case(b"animmaponce")
+                {
+                    stage.once = word.eq_ignore_ascii_case(b"animmaponce");
+                    stage.clamp = word.eq_ignore_ascii_case(b"clampanimmap");
+                    let parse_raw_f32 = |b: &[u8]| std::str::from_utf8(b).ok()?.parse::<f32>().ok();
+                    if let Some(f) = arg(i).and_then(parse_raw_f32) {
+                        stage.fps = f;
+                        i += 1;
+                        if word.eq_ignore_ascii_case(b"animmapphase")
+                            && let Some(phase) = arg(i).and_then(parse_raw_f32)
+                        {
+                            stage.phase = phase;
+                            i += 1;
+                        }
+                        while let Some(frame) = arg(i) {
+                            stage
+                                .frames
+                                .push(String::from_utf8_lossy(frame).into_owned());
                             i += 1;
                         }
                     }
-                    "map" | "clampmap" => {
-                        if let Some(path) = arg(i) {
-                            if path.eq_ignore_ascii_case("$lightmap") {
-                                stage.lightmap = true;
+                } else if word.eq_ignore_ascii_case(b"tcmod") {
+                    let number = |j| arg(j).and_then(parse_f32_bytes);
+                    if let Some(op) = arg(i) {
+                        if op.eq_ignore_ascii_case(b"scroll") {
+                            if let (Some(x), Some(y)) = (number(i + 1), number(i + 2)) {
+                                stage.texmods.push(TexMod::Scroll([x, y]));
+                                i += 3;
                             } else {
-                                stage.frames = vec![path.to_string()];
-                                stage.clamp = word.eq_ignore_ascii_case("clampmap");
+                                i += 1;
                             }
+                        } else if op.eq_ignore_ascii_case(b"scale") {
+                            if let (Some(x), Some(y)) = (number(i + 1), number(i + 2)) {
+                                stage.texmods.push(TexMod::Scale([x, y]));
+                                i += 3;
+                            } else {
+                                i += 1;
+                            }
+                        } else if op.eq_ignore_ascii_case(b"offset") {
+                            if let (Some(x), Some(y)) = (number(i + 1), number(i + 2)) {
+                                stage.texmods.push(TexMod::Offset([x, y]));
+                                i += 3;
+                            } else {
+                                i += 1;
+                            }
+                        } else if op.eq_ignore_ascii_case(b"rotate") {
+                            if let Some(deg) = number(i + 1) {
+                                stage.texmods.push(TexMod::Rotate(deg));
+                                i += 2;
+                            } else {
+                                i += 1;
+                            }
+                        } else if op.eq_ignore_ascii_case(b"stretch") {
+                            let mut iter = (i + 1..).map_while(arg);
+                            if let Some(wave) = Wave::parse_bytes(&mut iter) {
+                                stage.texmods.push(TexMod::Stretch(wave));
+                                i += 6;
+                            } else {
+                                i += 1;
+                            }
+                        } else if op.eq_ignore_ascii_case(b"transform") {
+                            if let (
+                                Some(m00),
+                                Some(m01),
+                                Some(m10),
+                                Some(m11),
+                                Some(t0),
+                                Some(t1),
+                            ) = (
+                                number(i + 1),
+                                number(i + 2),
+                                number(i + 3),
+                                number(i + 4),
+                                number(i + 5),
+                                number(i + 6),
+                            ) {
+                                stage.texmods.push(TexMod::Transform {
+                                    m00,
+                                    m01,
+                                    m10,
+                                    m11,
+                                    t0,
+                                    t1,
+                                });
+                                i += 7;
+                            } else {
+                                i += 1;
+                            }
+                        } else if op.eq_ignore_ascii_case(b"turb") {
+                            if let (Some(base), Some(amplitude), Some(phase), Some(frequency)) =
+                                (number(i + 1), number(i + 2), number(i + 3), number(i + 4))
+                            {
+                                stage.texmods.push(TexMod::Turb {
+                                    base,
+                                    amplitude,
+                                    phase,
+                                    frequency,
+                                });
+                                i += 5;
+                            } else {
+                                i += 1;
+                            }
+                        } else if op.eq_ignore_ascii_case(b"entitytranslate") {
+                            stage.texmods.push(TexMod::EntityTranslate);
+                            i += 1;
+                        } else {
                             i += 1;
                         }
                     }
-                    "animmap" | "clampanimmap" | "animmapphase" | "animmaponce" => {
-                        stage.once = word.eq_ignore_ascii_case("animmaponce");
-                        stage.clamp = word.eq_ignore_ascii_case("clampanimmap");
-                        if let Some(f) = arg(i).and_then(|s| s.parse::<f32>().ok()) {
-                            stage.fps = f;
+                } else if word.eq_ignore_ascii_case(b"blendfunc") {
+                    if let Some(src_raw) = arg(i) {
+                        if src_raw.eq_ignore_ascii_case(b"blend") {
+                            stage.blend = Blend::ALPHA;
                             i += 1;
-                            if word.eq_ignore_ascii_case("animmapphase")
-                                && let Some(phase) = arg(i).and_then(|s| s.parse::<f32>().ok())
-                            {
-                                stage.phase = phase;
-                                i += 1;
-                            }
-                            while let Some(frame) = arg(i) {
-                                stage.frames.push(frame.to_string());
-                                i += 1;
-                            }
-                        }
-                    }
-                    "tcmod" => {
-                        let number = |j| arg(j)?.parse::<f32>().ok().filter(|v| v.is_finite());
-                        if let Some(op) = arg(i) {
-                            match op.to_ascii_lowercase().as_str() {
-                                "scroll" => {
-                                    if let (Some(x), Some(y)) = (number(i + 1), number(i + 2)) {
-                                        stage.texmods.push(TexMod::Scroll([x, y]));
-                                        i += 3;
-                                    } else {
-                                        i += 1;
-                                    }
+                        } else if src_raw.eq_ignore_ascii_case(b"add") {
+                            stage.blend = Blend::ADD;
+                            i += 1;
+                        } else if src_raw.eq_ignore_ascii_case(b"filter") {
+                            stage.blend = Blend::FILTER;
+                            i += 1;
+                        } else if src_raw.eq_ignore_ascii_case(b"alphaadd") {
+                            stage.blend = Blend::SRC_ALPHA_ADD;
+                            i += 1;
+                        } else {
+                            let dst = arg(i + 1);
+                            i += if dst.is_some() { 2 } else { 1 };
+                            stage.blend = match dst {
+                                Some(dst) => Blend::parse_bytes(src_raw, dst),
+                                None if src_raw.eq_ignore_ascii_case(b"gl_dst_color") => {
+                                    Blend::FILTER
                                 }
-                                "scale" => {
-                                    if let (Some(x), Some(y)) = (number(i + 1), number(i + 2)) {
-                                        stage.texmods.push(TexMod::Scale([x, y]));
-                                        i += 3;
-                                    } else {
-                                        i += 1;
-                                    }
+                                None if src_raw.eq_ignore_ascii_case(b"gl_src_alpha") => {
+                                    Blend::SRC_ALPHA_ADD
                                 }
-                                "offset" => {
-                                    if let (Some(x), Some(y)) = (number(i + 1), number(i + 2)) {
-                                        stage.texmods.push(TexMod::Offset([x, y]));
-                                        i += 3;
-                                    } else {
-                                        i += 1;
-                                    }
-                                }
-                                "rotate" => {
-                                    if let Some(deg) = number(i + 1) {
-                                        stage.texmods.push(TexMod::Rotate(deg));
-                                        i += 2;
-                                    } else {
-                                        i += 1;
-                                    }
-                                }
-                                "stretch" => {
-                                    let mut iter = (i + 1..).map_while(arg);
-                                    if let Some(wave) = Wave::parse(&mut iter) {
-                                        stage.texmods.push(TexMod::Stretch(wave));
-                                        i += 6;
-                                    } else {
-                                        i += 1;
-                                    }
-                                }
-                                "transform" => {
-                                    if let (
-                                        Some(m00),
-                                        Some(m01),
-                                        Some(m10),
-                                        Some(m11),
-                                        Some(t0),
-                                        Some(t1),
-                                    ) = (
-                                        number(i + 1),
-                                        number(i + 2),
-                                        number(i + 3),
-                                        number(i + 4),
-                                        number(i + 5),
-                                        number(i + 6),
-                                    ) {
-                                        stage.texmods.push(TexMod::Transform {
-                                            m00,
-                                            m01,
-                                            m10,
-                                            m11,
-                                            t0,
-                                            t1,
-                                        });
-                                        i += 7;
-                                    } else {
-                                        i += 1;
-                                    }
-                                }
-                                "turb" => {
-                                    if let (
-                                        Some(base),
-                                        Some(amplitude),
-                                        Some(phase),
-                                        Some(frequency),
-                                    ) =
-                                        (number(i + 1), number(i + 2), number(i + 3), number(i + 4))
-                                    {
-                                        stage.texmods.push(TexMod::Turb {
-                                            base,
-                                            amplitude,
-                                            phase,
-                                            frequency,
-                                        });
-                                        i += 5;
-                                    } else {
-                                        i += 1;
-                                    }
-                                }
-                                "entitytranslate" => {
-                                    stage.texmods.push(TexMod::EntityTranslate);
-                                    i += 1;
-                                }
-                                _ => i += 1,
-                            }
-                        }
-                    }
-                    "blendfunc" => {
-                        if let Some(src_raw) = arg(i) {
-                            let src = src_raw.to_ascii_lowercase();
-                            match src.as_str() {
-                                "blend" => {
-                                    stage.blend = Blend::ALPHA;
-                                    i += 1;
-                                }
-                                "add" => {
-                                    stage.blend = Blend::ADD;
-                                    i += 1;
-                                }
-                                "filter" => {
-                                    stage.blend = Blend::FILTER;
-                                    i += 1;
-                                }
-                                "alphaadd" => {
-                                    stage.blend = Blend::SRC_ALPHA_ADD;
-                                    i += 1;
-                                }
-                                _ => {
-                                    let dst = arg(i + 1).map(str::to_ascii_lowercase);
-                                    i += if dst.is_some() { 2 } else { 1 };
-                                    stage.blend = match dst {
-                                        Some(dst) => Blend::parse(&src, &dst),
-                                        None if src == "gl_dst_color" => Blend::FILTER,
-                                        None if src == "gl_src_alpha" => Blend::SRC_ALPHA_ADD,
-                                        None => Blend::OPAQUE,
-                                    };
-                                }
-                            }
-                        }
-                    }
-                    "rgbgen" => {
-                        if let Some(generator) =
-                            Generator::parse(words[i..].iter().map(String::as_str))
-                        {
-                            stage.rgb_gen = generator;
-                            if !has_alpha_gen
-                                && arg(i).is_some_and(|k| {
-                                    k.eq_ignore_ascii_case("vertex")
-                                        || k.eq_ignore_ascii_case("fromclient")
-                                })
-                            {
-                                stage.alpha_gen = Generator::Global;
-                            }
-                        }
-                    }
-                    "alphagen" => {
-                        if let Some(generator) =
-                            Generator::parse(words[i..].iter().map(String::as_str))
-                        {
-                            stage.alpha_gen = generator;
-                            has_alpha_gen = true;
-                        }
-                    }
-                    "alphafunc" => {
-                        if let Some(func) = arg(i) {
-                            stage.test = match func.to_ascii_lowercase().as_str() {
-                                "gt0" => AlphaTest::GreaterZero,
-                                "lt128" => AlphaTest::LessHalf,
-                                "ge128" => AlphaTest::AtLeastHalf,
-                                "lt_foliage1" => AlphaTest::LessFoliage1,
-                                "ge_foliage1" => AlphaTest::AtLeastFoliage1,
-                                "lt_foliage2" => AlphaTest::LessFoliage2,
-                                "ge_foliage2" => AlphaTest::AtLeastFoliage2,
-                                _ => AlphaTest::None,
+                                None => Blend::OPAQUE,
                             };
-                            i += 1;
                         }
                     }
-                    _ => {}
+                } else if word.eq_ignore_ascii_case(b"rgbgen") {
+                    if let Some(generator) = Generator::parse_bytes(words[i..].iter().copied()) {
+                        stage.rgb_gen = generator;
+                        if !has_alpha_gen
+                            && arg(i).is_some_and(|k| {
+                                k.eq_ignore_ascii_case(b"vertex")
+                                    || k.eq_ignore_ascii_case(b"fromclient")
+                            })
+                        {
+                            stage.alpha_gen = Generator::Global;
+                        }
+                    }
+                } else if word.eq_ignore_ascii_case(b"alphagen") {
+                    if let Some(generator) = Generator::parse_bytes(words[i..].iter().copied()) {
+                        stage.alpha_gen = generator;
+                        has_alpha_gen = true;
+                    }
+                } else if word.eq_ignore_ascii_case(b"alphafunc")
+                    && let Some(func) = arg(i)
+                {
+                    stage.test = if func.eq_ignore_ascii_case(b"gt0") {
+                        AlphaTest::GreaterZero
+                    } else if func.eq_ignore_ascii_case(b"lt128") {
+                        AlphaTest::LessHalf
+                    } else if func.eq_ignore_ascii_case(b"ge128") {
+                        AlphaTest::AtLeastHalf
+                    } else if func.eq_ignore_ascii_case(b"lt_foliage1") {
+                        AlphaTest::LessFoliage1
+                    } else if func.eq_ignore_ascii_case(b"ge_foliage1") {
+                        AlphaTest::AtLeastFoliage1
+                    } else if func.eq_ignore_ascii_case(b"lt_foliage2") {
+                        AlphaTest::LessFoliage2
+                    } else if func.eq_ignore_ascii_case(b"ge_foliage2") {
+                        AlphaTest::AtLeastFoliage2
+                    } else {
+                        AlphaTest::None
+                    };
+                    i += 1;
                 }
             }
             _ => {}
         }
         previous = word;
     }
+    defs
 }
-pub fn materials(ri: &RefImport) -> Materials {
+
+#[cfg(test)]
+fn index_materials(files: &mut Materials, data: &[u8]) {
+    for (k, v) in parse_material_defs(data) {
+        files.insert(k, v);
+    }
+}
+
+pub fn list_shader_files(ri: &RefImport) -> Vec<String> {
     let (Some(list), Some(free)) = (ri.FS_ListFiles, ri.FS_FreeFileList) else {
-        return Materials::new();
+        return Vec::new();
     };
     let mut count = 0;
     let names = unsafe { list(c"scripts".as_ptr(), c".shader".as_ptr(), &mut count) };
     if names.is_null() {
-        return Materials::new();
+        return Vec::new();
     }
-    let scripts = (0..count.min(4096)).filter_map(|i| {
-        let file = name(unsafe { *names.add(i as usize) });
-        read(ri, &format!("scripts/{file}"))
-    });
-    let files = material_index(scripts);
+    let out: Vec<String> = (0..count.min(4096))
+        .map(|i| name(unsafe { *names.add(i as usize) }))
+        .collect();
     unsafe { free(names) };
-    files
+    out
 }
 
-fn material_index(scripts: impl DoubleEndedIterator<Item = Vec<u8>>) -> Materials {
-    let mut files = Materials::new();
+pub fn materials(ri: &RefImport) -> Materials {
+    let file_names = list_shader_files(ri);
+    materials_from_names(ri, &file_names)
+}
+
+pub fn materials_from_names(ri: &RefImport, file_names: &[String]) -> Materials {
+    let scripts: Vec<Vec<u8>> = file_names
+        .iter()
+        .filter_map(|file| read(ri, &format!("scripts/{file}")))
+        .collect();
+    material_index(scripts.into_iter())
+}
+
+pub(crate) fn material_index(scripts: impl DoubleEndedIterator<Item = Vec<u8>>) -> Materials {
+    let buffers: Vec<Vec<u8>> = scripts.collect();
+    let per_file: Vec<Vec<(String, Material)>> = if buffers.len() >= 2 {
+        buffers
+            .par_iter()
+            .map(|script| parse_material_defs(script))
+            .collect()
+    } else {
+        buffers
+            .iter()
+            .map(|script| parse_material_defs(script))
+            .collect()
+    };
+    let total_defs: usize = per_file.iter().map(Vec::len).sum();
+    let mut files = Materials::with_capacity(total_defs);
     // GL1 concatenates files backwards, then prepends each definition to its hash chain.
-    for script in scripts.rev() {
-        index_materials(&mut files, &script);
+    // Merging per-file vectors in reverse preserves last_definition_in_first_listed_file_wins
+    // as well as empty-material shadowing before the final retain pass.
+    for defs in per_file.into_iter().rev() {
+        for (k, v) in defs {
+            files.insert(k, v);
+        }
     }
     files.retain(|_, m| {
         !m.stages.is_empty() || m.sky.surface_kind(0) != crate::sky::SurfaceKind::OpaqueCandidate
@@ -940,23 +1099,6 @@ fn image_paths(
         .chain(std::iter::once(("tga", Tga)))
         .chain(explicit_jpeg.then_some(("jpeg", Jpeg)))
         .map(move |(ext, format)| (format!("{stem}.{ext}"), format))
-}
-pub fn image_exists(ri: &RefImport, name: &str, options: ImageOptions) -> bool {
-    !name.is_empty()
-        && image_paths(name, options).any(|(path, _)| {
-            let Ok(path) = CString::new(path) else {
-                return false;
-            };
-            // The engine returns the VFS file length for a null output buffer.
-            unsafe {
-                if let Some(read) = ri.FS_ReadFileEx {
-                    read(path.as_ptr(), ptr::null_mut(), 1) >= 0
-                } else {
-                    ri.FS_ReadFile
-                        .is_some_and(|read| read(path.as_ptr(), ptr::null_mut()) >= 0)
-                }
-            }
-        })
 }
 fn apply_dxt1_punchthrough_alpha(data: &[u8], rgba: &mut image::RgbaImage) {
     let Some(blocks) = data.get(128..) else {
@@ -1045,8 +1187,70 @@ fn decode_with(
     image_paths(name, options).find_map(|(path, fmt)| decode_image(loader(&path)?, fmt))
 }
 
+pub struct RawImageBytes {
+    pub bytes: Vec<u8>,
+    pub format: image::ImageFormat,
+    pub qpath: String,
+}
+
+fn validate_dds_header(data: &[u8]) -> bool {
+    let Some(header) = data.get(..128) else {
+        return false;
+    };
+    let Ok(height_bytes) = header[12..16].try_into() else {
+        return false;
+    };
+    let Ok(width_bytes) = header[16..20].try_into() else {
+        return false;
+    };
+    let height = u32::from_le_bytes(height_bytes);
+    let width = u32::from_le_bytes(width_bytes);
+    if !width.is_power_of_two() || !height.is_power_of_two() {
+        return false;
+    }
+    matches!(
+        &header[84..88],
+        b"DXT1" | b"DXT2" | b"DXT3" | b"DXT4" | b"DXT5"
+    )
+}
+
+/// Read the raw compressed image bytes for `name` using exact GL1 format precedence.
+/// Invalid DDS headers fall through to JPG/TGA just like `decode`.
+pub fn read_image_raw(ri: &RefImport, name: &str, options: ImageOptions) -> Option<RawImageBytes> {
+    for (path, fmt) in image_paths(name, options) {
+        let Some(bytes) = read(ri, &path) else {
+            continue;
+        };
+        if fmt == image::ImageFormat::Dds && !validate_dds_header(&bytes) {
+            continue;
+        }
+        return Some(RawImageBytes {
+            bytes,
+            format: fmt,
+            qpath: path,
+        });
+    }
+    None
+}
+
+pub fn decode_raw_image(data: Vec<u8>, fmt: image::ImageFormat) -> Option<image::RgbaImage> {
+    decode_image(data, fmt)
+}
+
 pub fn decode(ri: &RefImport, name: &str, options: ImageOptions) -> Option<image::RgbaImage> {
     decode_with(name, options, |path| read(ri, path))
+}
+
+pub fn decode_with_path(
+    ri: &RefImport,
+    name: &str,
+    options: ImageOptions,
+) -> Option<(image::RgbaImage, String)> {
+    image_paths(name, options).find_map(|(path, fmt)| {
+        let bytes = read(ri, &path)?;
+        let img = decode_image(bytes, fmt)?;
+        Some((img, path))
+    })
 }
 
 #[cfg(test)]

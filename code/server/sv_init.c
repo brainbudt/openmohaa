@@ -67,6 +67,67 @@ void SV_AddSvsTimeFixup( int *piTime )
 
 void SV_SendConfigstring( client_t *client, int index );
 
+#define SV_CS_HASH_SIZE 4096
+
+static int sv_csHashHeads[SV_CS_HASH_SIZE];
+static int sv_csHashNext[MAX_CONFIGSTRINGS];
+static int sv_csHashBucket[MAX_CONFIGSTRINGS];
+static qboolean sv_csHashInitialized = qfalse;
+
+static unsigned int SV_HashConfigstring( const char *s ) {
+	unsigned int h = 2166136261u;
+	while ( *s ) {
+		unsigned char c = (unsigned char)*s++;
+		if ( c >= 'A' && c <= 'Z' ) {
+			c += 'a' - 'A';
+		}
+		h ^= c;
+		h *= 16777619u;
+	}
+	return h & ( SV_CS_HASH_SIZE - 1 );
+}
+
+static void SV_ConfigstringHashClear( void ) {
+	int i;
+	for ( i = 0; i < SV_CS_HASH_SIZE; i++ ) {
+		sv_csHashHeads[i] = -1;
+	}
+	for ( i = 0; i < MAX_CONFIGSTRINGS; i++ ) {
+		sv_csHashNext[i] = -1;
+		sv_csHashBucket[i] = -1;
+	}
+	sv_csHashInitialized = qtrue;
+}
+
+static void SV_ConfigstringHashUpdate( int index, const char *val ) {
+	int oldBucket;
+
+	if ( !sv_csHashInitialized ) {
+		SV_ConfigstringHashClear();
+	}
+
+	oldBucket = sv_csHashBucket[index];
+	if ( oldBucket != -1 ) {
+		int *link = &sv_csHashHeads[oldBucket];
+		while ( *link != -1 ) {
+			if ( *link == index ) {
+				*link = sv_csHashNext[index];
+				break;
+			}
+			link = &sv_csHashNext[*link];
+		}
+		sv_csHashNext[index] = -1;
+		sv_csHashBucket[index] = -1;
+	}
+
+	if ( val && val[0] ) {
+		unsigned int bucket = SV_HashConfigstring( val );
+		sv_csHashNext[index] = sv_csHashHeads[bucket];
+		sv_csHashHeads[bucket] = index;
+		sv_csHashBucket[index] = (int)bucket;
+	}
+}
+
 /*
 ===============
 SV_SetConfigstring
@@ -93,6 +154,7 @@ void SV_SetConfigstring (int index, const char *val) {
 	// change the string in sv
 	Z_Free( sv.configstrings[index] );
 	sv.configstrings[index] = CopyString( val );
+	SV_ConfigstringHashUpdate( index, val );
 
 	// send it to all the clients if we aren't
 	// spawning a new server
@@ -146,9 +208,12 @@ SV_FindIndex
 ================
 */
 int SV_FindIndex( const char *name, int start, int max, qboolean create ) {
-	int		i;
-	int		result;
-	char	*s;
+	int				i;
+	int				result;
+	int				idx;
+	int				bestMatch;
+	unsigned int	bucket;
+	char			*s;
 
 	if( !name || !name[ 0 ] ) {
 		return 0;
@@ -162,31 +227,40 @@ int SV_FindIndex( const char *name, int start, int max, qboolean create ) {
 		Com_Error( 1, "SV_FindIndex: bad max index %i\n", max );
 	}
 
-	for( i = 1; i<max; i++ ) {
-		s = sv.configstrings[ start + i ];
+	if ( !sv_csHashInitialized ) {
+		SV_ConfigstringHashClear();
+	}
 
-		if( !s[0] ) {
-			break;
-		}
-
-		if( !Q_stricmp( s, name ) ) {
-			return i;
+	bucket = SV_HashConfigstring( name );
+	bestMatch = 0;
+	for ( idx = sv_csHashHeads[bucket]; idx != -1; idx = sv_csHashNext[idx] ) {
+		if ( idx > start && idx < start + max ) {
+			s = sv.configstrings[idx];
+			if ( s && s[0] && !Q_stricmp( s, name ) ) {
+				int rel = idx - start;
+				if ( !bestMatch || rel < bestMatch ) {
+					bestMatch = rel;
+				}
+			}
 		}
 	}
 
-    result = i;
-
-	for( i = result; i<max; i++ ) {
-		s = sv.configstrings[ start + i ];
-
-		if( !Q_stricmp( s, name ) ) {
-			return i;
-		}
+	if ( bestMatch ) {
+		return bestMatch;
 	}
 
 	if( !create ) {
 		return 0;
 	}
+
+	for( i = 1; i < max; i++ ) {
+		s = sv.configstrings[ start + i ];
+		if( !s || !s[0] ) {
+			break;
+		}
+	}
+
+	result = i;
 
 	if( result == max ) {
 		Com_Error( 1, "SV_FindIndex: overflow  max%d create%d  name %s", max, create, name );
@@ -430,7 +504,6 @@ void SV_ClientsAlloc( void )
 {
 	svs.iNumClients = sv_maxclients->integer;
 	svs.clients = Z_Malloc( svs.iNumClients * sizeof( client_t ) );
-	Com_Memset( svs.clients, 0, svs.iNumClients * sizeof( client_t ) );
 	if( g_gametype->integer != GT_SINGLE_PLAYER ) {
 		svs.numSnapshotEntities = svs.iNumClients * PACKET_BACKUP * MAX_CLIENTS;
 	} else {
@@ -549,6 +622,7 @@ void SV_ClearServer(void) {
 		}
 	}
 	Com_Memset (&sv, 0, sizeof(sv));
+	SV_ConfigstringHashClear();
 	sv.frameTime = 1.0 / sv_fps->value;
 }
 
@@ -579,6 +653,8 @@ void SV_SpawnServer( const char *server, qboolean loadgame, qboolean restart, qb
 	int			i;
 	int			iStart;
 	int			iEnd;
+	int64_t		spawnStartUs;
+	int64_t		phaseStartUs;
 	int			checksum;
 	char		systemInfo[ MAX_INFO_STRING ];
 	char		mapname[ MAX_QPATH ];
@@ -587,6 +663,7 @@ void SV_SpawnServer( const char *server, qboolean loadgame, qboolean restart, qb
 	qboolean	keep_scripts;
 	const char	*p;
 
+	spawnStartUs = Sys_Microseconds();
 	keep_scripts = restart;
 
 	Com_Printf ("------ Server Initialization ------\n");
@@ -670,7 +747,9 @@ void SV_SpawnServer( const char *server, qboolean loadgame, qboolean restart, qb
 		Hunk_Clear();
 
 		// init game imports
+		phaseStartUs = Sys_Microseconds();
 		SV_InitGameProgs();
+		Com_RecordTiming( "sv_game_dll", phaseStartUs, Sys_Microseconds(), mapname );
 
 		// allocate the snapshot entities on the hunk
 		svs.snapshotEntities = Hunk_Alloc( sizeof( entityState_t )*svs.numSnapshotEntities, h_dontcare);
@@ -716,7 +795,9 @@ void SV_SpawnServer( const char *server, qboolean loadgame, qboolean restart, qb
 			// Added in 2.0
 			Com_sprintf( filename, sizeof( filename ), "maps/%s_sml.bsp", mapname );
 		}
+		phaseStartUs = Sys_Microseconds();
 		CM_LoadMap( filename, qfalse, &checksum );
+		Com_RecordTiming( "sv_cm_loadmap", phaseStartUs, Sys_Microseconds(), filename );
 
 		// set checksum
 		Cvar_Set( "sv_mapChecksum", va( "%i", checksum ) );
@@ -764,7 +845,9 @@ void SV_SpawnServer( const char *server, qboolean loadgame, qboolean restart, qb
 	ge->SetMap( sv_mapname->string );
 
 	if( !keep_scripts ) {
+		phaseStartUs = Sys_Microseconds();
 		ge->Precache();
+		Com_RecordTiming( "sv_precache", phaseStartUs, Sys_Microseconds(), mapname );
 	}
 
 	// Dedicated single-player has no client game to register global sound aliases.
@@ -799,7 +882,9 @@ void SV_SpawnServer( const char *server, qboolean loadgame, qboolean restart, qb
 		UI_LoadResource( "*139a" );
 
 		// tell the game dll to spawn entities
+		phaseStartUs = Sys_Microseconds();
 		ge->SpawnEntities( CM_EntityString(), svs.time );
+		Com_RecordTiming( "sv_spawn_entities", phaseStartUs, Sys_Microseconds(), mapname );
 
 		UI_LoadResource( "*140" );
 
@@ -973,6 +1058,7 @@ void SV_SpawnServer( const char *server, qboolean loadgame, qboolean restart, qb
 	Q_strncpyz(svs.gameName, "current", sizeof(svs.gameName) );
 
 	iEnd = Sys_Milliseconds();
+	Com_RecordTiming( "sv_spawn_server", spawnStartUs, Sys_Microseconds(), mapname );
 	Com_Printf( "------ Server Initialization Complete ------ %5.2f seconds\n", ( float )iEnd / 1000.0f );
 
 	UI_LoadResource( "*143" );
@@ -1086,11 +1172,6 @@ void SV_Init (void)
     // sv_pure is disabled by default in mohaa
 	// the problem is because of difference in pak files between languages
 	sv_pure = Cvar_Get ("sv_pure", "0", CVAR_SYSTEMINFO );
-#ifdef USE_VOIP
-	sv_voip = Cvar_Get("sv_voip", "1", CVAR_LATCH);
-	Cvar_CheckRange(sv_voip, 0, 1, qtrue);
-	sv_voipProtocol = Cvar_Get("sv_voipProtocol", sv_voip->integer ? "opus" : "", CVAR_SYSTEMINFO | CVAR_ROM );
-#endif
 	Cvar_Get ("sv_paks", "", CVAR_SYSTEMINFO | CVAR_ROM );
 	Cvar_Get ("sv_pakNames", "", CVAR_SYSTEMINFO | CVAR_ROM );
 	Cvar_Get ("sv_referencedPaks", "", CVAR_SYSTEMINFO | CVAR_ROM );

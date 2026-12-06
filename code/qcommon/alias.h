@@ -58,12 +58,20 @@ typedef struct AliasListNode_s {
     char    *subtitle;
 } AliasListNode_t;
 
+typedef struct AliasNodeArenaChunk_s AliasNodeArenaChunk_t;
+
 typedef struct AliasList_s {
     char              name[MAX_ALIASLIST_NAME_LENGTH];
     qboolean          dirty;
     int               num_in_list;
     AliasListNode_t **sorted_list;
     AliasListNode_t  *data_list;
+
+    // Internal acceleration structures (managed exclusively by alias.c)
+    AliasListNode_t       **hash_buckets;
+    int                     hash_capacity;
+    AliasNodeArenaChunk_t  *arena_head;
+    int                     sorted_capacity;
 } AliasList_t;
 
 #if defined(APP_MODULE)

@@ -1,6 +1,7 @@
 //! Full-resolution BSP terrain. The two binary triangle trees describe both
 //! the diagonals and which parts of each height field are actually drawn.
 use crate::world::{Bounds, Face, Vertex};
+use rayon::prelude::*;
 use std::array;
 
 const HEADER_SIZE: usize = 12 + 28 * 8;
@@ -64,15 +65,47 @@ pub fn parse_terrain(
         patches.push(((shader, lightmap), patch));
     }
     patches.sort_by_key(|&(key, _)| key);
+
+    let tessellate_one = |((_shader, lightmap), patch): (
+        (usize, Option<usize>),
+        &[u8; PATCH_SIZE],
+    )|
+     -> Result<([Vertex; 81], Vec<u32>), &'static str> {
+        let verts = build_patch_vertices(patch, lightmap.is_some())?;
+        let mut local_indices = Vec::with_capacity(128 * 3);
+        append_indices(&mut local_indices, patch, 0);
+        Ok((verts, local_indices))
+    };
+    let built: Vec<([Vertex; 81], Vec<u32>)> = if patches.len() >= 8 {
+        patches
+            .par_iter()
+            .copied()
+            .map(tessellate_one)
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        patches
+            .iter()
+            .copied()
+            .map(tessellate_one)
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let total_verts = built.len() * 81;
+    let total_indices: usize = built.iter().map(|(_, idxs)| idxs.len()).sum();
+    mesh.vertices.reserve(total_verts);
+    mesh.indices.reserve(total_indices);
+
+    let mut cursor = 0usize;
     for group in patches.chunk_by(|a, b| a.0 == b.0) {
         let ((shader, lightmap), _) = group[0];
         let first_vertex = mesh.vertices.len();
         let first_index = mesh.indices.len() as u32;
-        for &(_, patch) in group {
+        for (verts, local_indices) in &built[cursor..cursor + group.len()] {
             let base = mesh.vertices.len() as u32;
-            append_vertices(&mut mesh.vertices, patch, lightmap.is_some())?;
-            append_indices(&mut mesh.indices, patch, base);
+            mesh.vertices.extend_from_slice(verts);
+            mesh.indices.extend(local_indices.iter().map(|&i| base + i));
         }
+        cursor += group.len();
         let end_index = mesh.indices.len() as u32;
         if end_index != first_index {
             mesh.draws.push(Face {
@@ -86,7 +119,7 @@ pub fn parse_terrain(
     Ok(mesh)
 }
 
-fn append_vertices(out: &mut Vec<Vertex>, patch: &[u8], lit: bool) -> Result<(), &'static str> {
+fn build_patch_vertices(patch: &[u8], lit: bool) -> Result<[Vertex; 81], &'static str> {
     let scale = usize::from(patch[1]);
     if scale == 0 || (lit && usize::from(patch[2].max(patch[3])) + 8 * scale >= LIGHTMAP_SIZE) {
         return Err("invalid terrain lightmap footprint");
@@ -119,6 +152,7 @@ fn append_vertices(out: &mut Vec<Vertex>, patch: &[u8], lit: bool) -> Result<(),
         }
     }
     let lerp = |a: f32, b: f32, t: f32| a * (1. - t) + b * t;
+    let mut out = [Vertex::default(); 81];
     for y in 0..9 {
         for x in 0..9 {
             let s = x as f32 / 8.;
@@ -130,7 +164,7 @@ fn append_vertices(out: &mut Vec<Vertex>, patch: &[u8], lit: bool) -> Result<(),
                     t,
                 )
             });
-            out.push(Vertex {
+            out[y * 9 + x] = Vertex {
                 xyz: [
                     x0 + 64. * x as f32,
                     y0 + 64. * y as f32,
@@ -142,10 +176,10 @@ fn append_vertices(out: &mut Vec<Vertex>, patch: &[u8], lit: bool) -> Result<(),
                     (f32::from(patch[3]) + 0.5 + (y * scale) as f32) / LIGHTMAP_SIZE as f32,
                 ],
                 color: [255; 4],
-            });
+            };
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 fn append_indices(out: &mut Vec<u32>, patch: &[u8], base: u32) {

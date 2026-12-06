@@ -6,10 +6,10 @@ use crate::{
 use std::array;
 
 #[repr(C)]
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct Directional {
-    axis: V3,
-    color: V3,
+    pub(crate) axis: V3,
+    pub(crate) color: V3,
 }
 #[repr(C)]
 pub struct ModelLighting {
@@ -30,12 +30,13 @@ impl ModelLighting {
         self.count += 1;
     }
 }
-struct Point {
-    origin: V3,
-    color: V3,
-    intensity: f32,
-    trace: bool,
-    cone: Option<(V3, f32)>,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Point {
+    pub(crate) origin: V3,
+    pub(crate) color: V3,
+    pub(crate) intensity: f32,
+    pub(crate) trace: bool,
+    pub(crate) cone: Option<(V3, f32)>,
 }
 /// Alias matching the world-lighting terminology used by scene/stubs callers.
 #[allow(dead_code)]
@@ -68,11 +69,12 @@ fn unit_or(v: V3, fallback: V3) -> V3 {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct MapLights {
     pub fog_color: V3,
-    ambient: V3,
-    sun: Option<Directional>,
-    points: Vec<Point>,
+    pub(crate) ambient: V3,
+    pub(crate) sun: Option<Directional>,
+    pub(crate) points: Vec<Point>,
 }
 impl MapLights {
     pub fn sun(&self) -> Option<(V3, V3)> {

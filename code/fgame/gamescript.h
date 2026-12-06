@@ -28,6 +28,9 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../corepp/script.h"
 #include "archive.h"
 
+#include <cstdint>
+#include <vector>
+
 class Listener;
 class ScriptThread;
 class ScriptVariable;
@@ -47,9 +50,17 @@ struct sourceinfo_t {
 
     sourceinfo_t()
         : sourcePos(0)
+        , startLinePos(0)
         , column(0)
         , line(0)
     {}
+};
+
+struct prog_source_entry_t {
+    uint32_t codeOffset;
+    uint32_t sourcePos;
+    int32_t  column;
+    int32_t  line;
 };
 
 class AbstractScript
@@ -63,8 +74,23 @@ public:
     // Developper variable
     con_set<const uchar *, sourceinfo_t> *m_ProgToSource;
 
-    sourceinfo_t cachedInfo[16];
-    size_t       cachedInfoIndex;
+    // Compact sorted (codeOffset -> sourceinfo) table used for .scb cache hits
+    std::vector<prog_source_entry_t> m_CompactProgToSource;
+    const unsigned char             *m_CompactProgBase;
+    bool                             m_bLazySourceAttempted;
+
+    // Lazily built line-start offset index for O(log L) GetSourceAt lookups
+    std::vector<uint32_t> m_LineOffsets;
+    const char           *m_LineOffsetsBuffer;
+    size_t                m_LineOffsetsLength;
+    size_t                m_SourceScanLen;
+    size_t                m_LastLineIdx;
+
+protected:
+    void EnsureLineOffsets();
+    void ResetLineOffsets();
+    bool EnsureSourceBuffer();
+    bool FindSourceInfo(const unsigned char *codePos, sourceinfo_t& outInfo) const;
 
 public:
     AbstractScript();
@@ -98,6 +124,9 @@ public:
 
     bool           AddLabel(str label, unsigned char *pos, bool private_section = false);
     bool           AddLabel(const_str label, unsigned char *pos, bool private_section = false);
+    void           ClearLabels();
+    void           ReserveLabels(unsigned int count);
+    void           AddLabelRaw(const_str mapKey, const_str valueKey, unsigned char *pos, bool private_section);
     unsigned char *FindLabel(str label);
     unsigned char *FindLabel(const_str label);
     const_str      NearestLabel(unsigned char *pos);
@@ -130,6 +159,7 @@ public:
     // compile variables
     bool successCompile;
     bool m_bPrecompiled;
+    bool m_bCacheEligible;
 
     // stack variables
     unsigned int requiredStackSize;
@@ -145,6 +175,14 @@ public:
 
     void Close(void);
     void Load(const void *sourceBuffer, size_t sourceLength);
+
+    bool LoadFromDiskCache(const char *canonicalPath, bool& outManifestFastPath);
+    bool LoadFromDiskCacheByContent(const char *canonicalPath, const void *sourceBuffer, size_t sourceLength);
+    bool SaveToDiskCache(const char *canonicalPath, const void *sourceBuffer, size_t sourceLength);
+
+    static uint64_t GetEventDefSchemaHash();
+    static void     InvalidateEventDefSchemaHash();
+    static void     ResetDiskCacheSession();
 
     bool GetCodePos(unsigned char *codePos, str& filename, int& pos);
     bool SetCodePos(unsigned char *& codePos, str& filename, int pos);

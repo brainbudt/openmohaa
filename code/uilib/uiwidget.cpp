@@ -1679,8 +1679,13 @@ UIWidget *UIWidget::FindResponder(const UIPoint2D& pos)
 
 void UIWidget::setFont(const char *name)
 {
+    if (!name || !*name) {
+        return;
+    }
+
     if (m_font) {
-        delete m_font;
+        m_font->setFont(name);
+        return;
     }
 
     m_font = new UIFont(name);

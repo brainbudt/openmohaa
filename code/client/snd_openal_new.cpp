@@ -532,11 +532,23 @@ static bool S_OPENAL_InitContext()
     qalcMakeContextCurrent(al_context_id);
     alDieIfError();
 
+    const char *alVersion = (const char *)qalGetString(AL_VERSION);
+    alDieIfError();
+
     Com_Printf("AL_VENDOR: %s\n", qalGetString(AL_VENDOR));
     alDieIfError();
 
-    Com_Printf("AL_VERSION: %s\n", qalGetString(AL_VERSION));
+    Com_Printf("AL_VERSION: %s\n", alVersion ? alVersion : "(null)");
     alDieIfError();
+
+    if (Sys_IsHeadless() && (!alVersion || !strstr(alVersion, "ALSOFT"))) {
+        Com_Printf(
+            "OpenAL: Headless mode requires OpenAL Soft (ALSOFT), got \"%s\"; disabling audio.\n",
+            alVersion ? alVersion : "(null)"
+        );
+        S_OPENAL_NukeContext();
+        return false;
+    }
 
     Com_Printf("AL_RENDERER: %s\n", qalGetString(AL_RENDERER));
     alDieIfError();
@@ -657,18 +669,31 @@ static bool S_OPENAL_InitChannel(int idx, openal_channel *chan)
 
 static bool S_OPENAL_LoadDriver(const char *driver)
 {
+#ifdef __APPLE__
+    const bool skipAppleDriver = Sys_IsHeadless() && driver && Q_stristr(driver, "OpenAL.framework");
+    if (!skipAppleDriver && QAL_Init(driver)) {
+        return true;
+    }
+#else
     if (QAL_Init(driver)) {
         return true;
     }
+#endif
 
     Com_Printf("Failed to load library: \"%s\".\n", driver);
     if (Q_stricmp(driver, ALDRIVER_DEFAULT) && QAL_Init(ALDRIVER_DEFAULT)) {
         return true;
     }
 #ifdef __APPLE__
-    return QAL_Init("/opt/homebrew/opt/openal-soft/lib/libopenal.1.dylib")
-        || QAL_Init("/usr/local/opt/openal-soft/lib/libopenal.1.dylib")
-        || QAL_Init("/System/Library/Frameworks/OpenAL.framework/OpenAL");
+    if (QAL_Init("/opt/homebrew/opt/openal-soft/lib/libopenal.1.dylib")
+        || QAL_Init("/usr/local/opt/openal-soft/lib/libopenal.1.dylib")) {
+        return true;
+    }
+    if (Sys_IsHeadless()) {
+        Com_Printf("OpenAL: Headless mode refusing Apple OpenAL.framework fallback (requires OpenAL Soft).\n");
+        return false;
+    }
+    return QAL_Init("/System/Library/Frameworks/OpenAL.framework/OpenAL");
 #else
     return false;
 #endif
@@ -720,11 +745,13 @@ qboolean S_OPENAL_Init()
 
     if (!S_OPENAL_InitContext()) {
         Com_Printf("OpenAL: initialization failed. No audio will play.\n");
+        QAL_Shutdown();
         return false;
     }
 
     if (!S_OPENAL_InitExtensions()) {
         Com_Printf("OpenAL: A required extension is missing. No audio will play.\n");
+        QAL_Shutdown();
         return false;
     }
 
@@ -1384,6 +1411,11 @@ static void S_OPENAL_Start2DSound(
 
     iRealEntNum = iEntNum & ~S_FLAG_DO_CALLBACK;
 
+    if (!pSfx || !S_EnsureSoundLoaded(pSfx)) {
+        Com_DPrintf("OpenAL: Couldn't load 2D sound '%s'\n", pSfx ? pSfx->name : "(null)");
+        return;
+    }
+
     if (pSfx->iFlags & SFX_FLAG_STREAMED) {
         iFreeChannel = S_OPENAL_PickChannel2DStreamed(iRealEntNum, iEntChannel);
     } else {
@@ -1536,6 +1568,11 @@ void S_OPENAL_StartSound(
 
     if (!S_OPENAL_ShouldPlay(pSfx)) {
         Com_DPrintf("OpenAL: ^~^~^ Not playing sound '%s'\n", pSfx->name);
+        return;
+    }
+
+    if (!S_EnsureSoundLoaded(pSfx)) {
+        Com_DPrintf("OpenAL: ^~^~^ Couldn't load sound '%s'\n", pSfx->name);
         return;
     }
 
@@ -1703,7 +1740,7 @@ void S_OPENAL_AddLoopingSound(
 
     iFreeLoopSound = -1;
     pSfx           = &s_knownSfx[sfxHandle];
-    if (!pSfx || !pSfx->length) {
+    if (!pSfx || !S_EnsureSoundLoaded(pSfx) || !pSfx->length) {
         return;
     }
 
@@ -1897,6 +1934,10 @@ static int S_OPENAL_Start2DLoopSound(
     int             iSoundOffset;
     openal_channel *pChannel;
 
+    if (!pLoopSound->pSfx || !S_EnsureSoundLoaded(pLoopSound->pSfx) || !pLoopSound->pSfx->length) {
+        return -1;
+    }
+
     if (pLoopSound->pSfx->iFlags & SFX_FLAG_STREAMED) {
         iChannel = S_OPENAL_PickChannel2DStreamed(0, 0);
     } else {
@@ -1967,11 +2008,11 @@ static int S_OPENAL_Start3DLoopSound(
     int             iSoundOffset;
     openal_channel *pChan3D;
 
-    if (pLoopSound->pSfx->iFlags & SFX_FLAG_STREAMED) {
+    if (!pLoopSound->pSfx || (pLoopSound->pSfx->iFlags & SFX_FLAG_STREAMED)) {
         return -1;
     }
 
-    if (!pLoopSound->pSfx->data || !pLoopSound->pSfx->length) {
+    if (!S_EnsureSoundLoaded(pLoopSound->pSfx) || !pLoopSound->pSfx->data || !pLoopSound->pSfx->length) {
         return -1;
     }
 
@@ -2740,7 +2781,7 @@ static void S_StoreBase(channelbasesavegame_t *pBase, openal_channel *pChannel)
         pBase->iOffset    = pChannel->sample_offset();
         pBase->iLoopCount = pChannel->sample_loop_count();
         memcpy(pBase->sfx.szName, pChannel->pSfx->name, sizeof(pBase->sfx.szName));
-        pBase->sfx.iFlags    = pChannel->pSfx->iFlags;
+        pBase->sfx.iFlags    = pChannel->pSfx->iFlags & ~SFX_FLAG_DEFERRED;
         pBase->iBaseRate     = pChannel->iBaseRate;
         pBase->iStatus       = 0;
         pBase->fNewPitchMult = (float)pBase->iBaseRate / (float)pChannel->sample_playback_rate();
@@ -2827,6 +2868,9 @@ static void S_LoadBase(channelbasesavegame_t *pBase, openal_channel *pChannel, b
     }
 
     handle = S_RegisterSound(pBase->sfx.szName, (pBase->sfx.iFlags & SFX_FLAG_STREAMED), false);
+    if (handle <= 0 || handle >= s_numSfx) {
+        return;
+    }
 
     pChannel->iBaseRate     = pBase->iBaseRate;
     pChannel->iStartTime    = pBase->iStartTime;
@@ -3129,11 +3173,13 @@ bool openal_channel::set_sfx(sfx_t *pSfx)
 {
     ALint freq = 0;
 
-    assert(pSfx->length);
+    if (!pSfx || !S_EnsureSoundLoaded(pSfx) || !pSfx->length) {
+        return false;
+    }
 
     this->pSfx = pSfx;
     if (!pSfx->buffer || !qalIsBuffer(pSfx->buffer)) {
-        if (pSfx->iFlags & SFX_FLAG_MP3) {
+        if ((pSfx->iFlags & SFX_FLAG_MP3) && (!pSfx->data || pSfx->info.datasize <= 0 || pSfx->info.rate <= 0)) {
             if (!S_OPENAL_LoadMP3_Codec(pSfx->name, pSfx)) {
                 Com_DPrintf("OpenAL: Failed to load MP3.\n");
                 return false;
@@ -3141,6 +3187,10 @@ bool openal_channel::set_sfx(sfx_t *pSfx)
 
             alDieIfError();
         } else {
+            if (!pSfx->data) {
+                return false;
+            }
+
             ALenum fmt = S_OPENAL_Format(pSfx->info.width, pSfx->info.channels);
 
             if (!fmt) {
@@ -4445,7 +4495,17 @@ static bool S_OPENAL_LoadMP3_Codec(const char *_path, sfx_t *pSfx)
         S_OPENAL_NukeBuffer(&pSfx->buffer);
         return false;
     }
-    pSfx->info.samples = info.samples;
+    pSfx->info.format    = 1;
+    pSfx->info.channels  = info.channels;
+    pSfx->info.rate      = (float)info.rate;
+    pSfx->info.width     = info.width;
+    pSfx->info.samples   = info.samples;
+    pSfx->info.dataofs   = 0;
+    pSfx->info.datasize  = info.size;
+    pSfx->info.dataalign = 1;
+    pSfx->length         = info.samples;
+    pSfx->width          = (int)info.width;
+    pSfx->time_length    = (float)info.samples / (float)info.rate * 1000.f;
     return true;
 }
 

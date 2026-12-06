@@ -44,7 +44,16 @@ Display an OS X dialog box
 dialogResult_t Sys_Dialog( dialogType_t type, const char *message, const char *title )
 {
 	dialogResult_t result = DR_OK;
-	NSAlert *alert = [NSAlert new];
+	NSAlert *alert;
+
+	if( Sys_IsHeadless() )
+	{
+		fprintf( stderr, "[headless] Sys_Dialog (%s): %s\n",
+			title ? title : "", message ? message : "" );
+		return ( type == DT_YES_NO ) ? DR_NO : DR_OK;
+	}
+
+	alert = [NSAlert new];
 
 	[alert setMessageText: [NSString stringWithUTF8String: title]];
 	[alert setInformativeText: [NSString stringWithUTF8String: message]];
@@ -88,6 +97,21 @@ dialogResult_t Sys_Dialog( dialogType_t type, const char *message, const char *t
 	[alert release];
 
 	return result;
+}
+
+/*
+=================
+Sys_MacConfigureHeadlessApp
+
+Configure the Cocoa application as prohibited from Dock/menu-bar activation
+so hidden OpenGL windows never steal focus or show a Dock icon.
+=================
+*/
+void Sys_MacConfigureHeadlessApp( void )
+{
+	NSAutoreleasePool *pool = [[NSAutoreleasePool alloc] init];
+	[[NSApplication sharedApplication] setActivationPolicy:NSApplicationActivationPolicyProhibited];
+	[pool drain];
 }
 
 /*

@@ -24,11 +24,13 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "sys_curl.h"
 #include "../qcommon/q_version.h"
 
-//#include <httplib.h>
-#include "../qcommon/json.hpp"
-using json = nlohmann::json;
-
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <exception>
+#include <string>
+#include <utility>
 
 UpdateChecker updateChecker;
 
@@ -348,6 +350,171 @@ struct WriteCallbackData {
 };
 
 #ifdef USE_HTTP
+static bool ExtractTopLevelJsonString(const char *json, size_t len, const char *key, std::string& out)
+{
+    if (!json || !key) { return false; }
+
+    size_t i          = 0;
+    auto   isWs       = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    auto   isDigit    = [](char c) { return c >= '0' && c <= '9'; };
+    auto   skipWs     = [&]() { while (i < len && isWs(json[i])) { i++; } };
+    auto   isDelim    = [&](size_t p) { return p >= len || isWs(json[p]) || json[p] == ',' || json[p] == '}' || json[p] == ']'; };
+    auto   skipDigits = [&]() {
+        size_t s = i;
+        while (i < len && isDigit(json[i])) { i++; }
+        return i > s;
+    };
+    auto parseHex4 = [&](uint32_t& code) -> bool {
+        if (i + 4 > len) { return false; }
+        code = 0;
+        for (int k = 0; k < 4; k++) {
+            char c = json[i++];
+            int  d = (c >= '0' && c <= '9') ? (c - '0')
+                   : (c >= 'a' && c <= 'f') ? (c - 'a' + 10)
+                   : (c >= 'A' && c <= 'F') ? (c - 'A' + 10) : -1;
+            if (d < 0) { return false; }
+            code = (code << 4) | static_cast<uint32_t>(d);
+        }
+        return true;
+    };
+
+    auto parseString = [&](std::string *dst) -> bool {
+        if (i >= len || json[i] != '"') { return false; }
+        i++;
+        if (dst) { dst->clear(); }
+        while (i < len) {
+            unsigned char c = static_cast<unsigned char>(json[i++]);
+            if (c == '"') { return true; }
+            if (c < 0x20) { return false; }
+            if (c != '\\') {
+                if (dst) { dst->push_back(static_cast<char>(c)); }
+                continue;
+            }
+            if (i >= len) { return false; }
+            char esc = json[i++];
+            if (esc == 'u') {
+                uint32_t cp = 0, lo = 0;
+                if (!parseHex4(cp)) { return false; }
+                if (cp >= 0xD800 && cp <= 0xDBFF) {
+                    if (i + 2 > len || json[i] != '\\' || json[i + 1] != 'u') { return false; }
+                    i += 2;
+                    if (!parseHex4(lo) || lo < 0xDC00 || lo > 0xDFFF) { return false; }
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                    return false;
+                }
+                if (dst) {
+                    if (cp <= 0x7F) {
+                        dst->push_back(static_cast<char>(cp));
+                    } else if (cp <= 0x7FF) {
+                        dst->append({static_cast<char>(0xC0 | (cp >> 6)), static_cast<char>(0x80 | (cp & 0x3F))});
+                    } else if (cp <= 0xFFFF) {
+                        dst->append({static_cast<char>(0xE0 | (cp >> 12)), static_cast<char>(0x80 | ((cp >> 6) & 0x3F)),
+                                     static_cast<char>(0x80 | (cp & 0x3F))});
+                    } else {
+                        dst->append({static_cast<char>(0xF0 | (cp >> 18)), static_cast<char>(0x80 | ((cp >> 12) & 0x3F)),
+                                     static_cast<char>(0x80 | ((cp >> 6) & 0x3F)), static_cast<char>(0x80 | (cp & 0x3F))});
+                    }
+                }
+                continue;
+            }
+            static constexpr char kFrom[] = "\"\\/bfnrt", kTo[] = "\"\\/\b\f\n\r\t";
+            const char           *hit = esc ? std::strchr(kFrom, esc) : nullptr;
+            if (!hit) { return false; }
+            if (dst) { dst->push_back(kTo[hit - kFrom]); }
+        }
+        return false;
+    };
+
+    auto skipPrimitive = [&]() -> bool {
+        for (const char *lit : {"true", "false", "null"}) {
+            size_t n = std::strlen(lit);
+            if (i + n <= len && std::memcmp(json + i, lit, n) == 0) {
+                i += n;
+                return isDelim(i);
+            }
+        }
+        if (i >= len || (json[i] != '-' && !isDigit(json[i]))) { return false; }
+        if (json[i] == '-') { i++; }
+        if (i < len && json[i] == '0') { i++; } else if (!skipDigits()) { return false; }
+        if (i < len && json[i] == '.') { i++; if (!skipDigits()) { return false; } }
+        if (i < len && (json[i] == 'e' || json[i] == 'E')) {
+            i++;
+            if (i < len && (json[i] == '+' || json[i] == '-')) { i++; }
+            if (!skipDigits()) { return false; }
+        }
+        return isDelim(i);
+    };
+
+    auto skipValue = [&]() -> bool {
+        if (i >= len) { return false; }
+        if (json[i] == '"') { return parseString(nullptr); }
+        if (json[i] != '{' && json[i] != '[') { return skipPrimitive(); }
+        std::string stack(1, json[i++] == '{' ? '}' : ']');
+        while (!stack.empty()) {
+            if (i >= len) { return false; }
+            char ch = json[i];
+            if (ch == '"') {
+                if (!parseString(nullptr)) { return false; }
+            } else if (ch == '{' || ch == '[') {
+                stack.push_back(ch == '{' ? '}' : ']');
+                i++;
+            } else if (ch == '}' || ch == ']') {
+                if (stack.back() != ch) { return false; }
+                stack.pop_back();
+                i++;
+            } else if (isWs(ch) || ch == ':' || ch == ',') {
+                i++;
+            } else if (!skipPrimitive()) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    skipWs();
+    if (i >= len || json[i] != '{') { return false; }
+    i++;
+    skipWs();
+    if (i < len && json[i] == '}') { return false; }
+
+    bool        found = false;
+    std::string matchedValue, memberKey;
+    while (i < len) {
+        if (!parseString(&memberKey)) { return false; }
+        skipWs();
+        if (i >= len || json[i] != ':') { return false; }
+        i++;
+        skipWs();
+        if (i >= len) { return false; }
+
+        if (memberKey == key && json[i] == '"') {
+            if (!parseString(&matchedValue)) { return false; }
+            found = true;
+        } else {
+            if (memberKey == key) { found = false; }
+            if (!skipValue()) { return false; }
+        }
+
+        skipWs();
+        if (i >= len) { return false; }
+        if (json[i] == ',') {
+            i++;
+            skipWs();
+            continue;
+        }
+        if (json[i] == '}') {
+            i++;
+            skipWs();
+            if (i != len) { return false; }
+            if (found) { out = std::move(matchedValue); }
+            return found;
+        }
+        return false;
+    }
+    return false;
+}
+
 size_t WriteCallback(char *contents, size_t size, size_t nmemb, void *userp)
 {
     WriteCallbackData *callbackData = (WriteCallbackData *)userp;
@@ -386,22 +553,18 @@ void UpdateCheckerThread::DoRequest()
         return;
     }
 
-    nlohmann::json data;
-
-    try {
-        data = nlohmann::json::parse(callbackData.GetData());
-    } catch (const std::exception& e) {
+    std::string tagName;
+    if (!ExtractTopLevelJsonString(callbackData.GetData(), callbackData.GetSize(), "tag_name", tagName)) {
         return;
     }
 
     try {
-        const nlohmann::json::string_t& tagName = data.at("tag_name");
-
-        int major, minor, patch;
-        ParseVersionNumber(tagName.c_str(), major, minor, patch);
-
-        updateChecker.SetLatestVersion(major, minor, patch);
-    } catch (const std::exception& e) {}
+        int major = 0, minor = 0, patch = 0;
+        if (tagName.find('\0') == std::string::npos
+            && ParseVersionNumber(tagName.c_str(), major, minor, patch)) {
+            updateChecker.SetLatestVersion(major, minor, patch);
+        }
+    } catch (const std::exception&) {}
 #endif
 }
 

@@ -33,6 +33,7 @@ extern "C" {
 #define	BOX_MODEL_HANDLE		(MAX_SUBMODELS-1)
 #define CAPSULE_MODEL_HANDLE	510
 #define MAX_OBFUSCATIONS		1024
+#define CM_FENCEMASK_HASH_SIZE	256
 
 typedef struct {
 	cplane_t	*plane;
@@ -60,6 +61,7 @@ typedef struct cfencemask_s {
 	int iHeight;
 	byte *pData;
 	struct cfencemask_s *pNext;
+	struct cfencemask_s *pHashNext;
 } cfencemask_t;
 
 typedef struct {
@@ -106,6 +108,11 @@ typedef struct {
 	int			subdivisions;
 
 	struct patchCollide_s	*pc;
+#ifdef USE_RUST_CORE
+	int			width;
+	int			height;
+	vec3_t		*points;
+#endif
 } cPatch_t;
 
 typedef struct {
@@ -133,6 +140,9 @@ typedef struct {
 
 	int				numShaders;
 	cfencemask_t	*fencemasks;
+	cfencemask_t	*fencemaskHash[ CM_FENCEMASK_HASH_SIZE ];
+	uint64_t		pakManifestHash;
+	qboolean		pakManifestHashValid;
 	cshader_t		*shaders;
 
 	int				numSideEquations;
@@ -265,6 +275,15 @@ void CM_TraceThroughPatchCollide( traceWork_t *tw, const struct patchCollide_s *
 qboolean CM_PositionTestInPatchCollide( traceWork_t *tw, const struct patchCollide_s *pc );
 void CM_ClearLevelPatches( void );
 
+static ID_INLINE struct patchCollide_s *CM_EnsurePatchCollide( cPatch_t *patch ) {
+#ifdef USE_RUST_CORE
+	if ( !patch->pc && patch->points ) {
+		patch->pc = CM_GeneratePatchCollide( patch->width, patch->height, patch->points, (float)patch->subdivisions );
+	}
+#endif
+	return patch->pc;
+}
+
 // cm_terrain.c
 struct terPatchCollide_s *CM_GenerateTerPatchCollide(vec3_t origin, byte heightmap[9][9], baseshader_t *shader);
 void CM_TraceThroughTerrainCollide(traceWork_t *tw, terrainCollide_t *tc);
@@ -272,6 +291,8 @@ qboolean CM_PositionTestInTerrainCollide( traceWork_t *tw, terrainCollide_t *tc 
 qboolean CM_SightTraceThroughTerrainCollide( traceWork_t *tw, terrainCollide_t *tc );
 
 // cm_fencemask.c
+uint64_t CM_ComputePakManifestHash( void );
+void CM_ClearFenceMasks( void );
 cfencemask_t *CM_GetFenceMask( const char *szMaskName );
 qboolean CM_TraceThroughFence( traceWork_t *tw, cbrush_t *brush, cbrushside_t *side, float fTraceFraction );
 

@@ -21,7 +21,6 @@ set(COMMON_SOURCES
     ${SOURCE_DIR}/qcommon/crc.c
     ${SOURCE_DIR}/qcommon/cvar.c
     ${SOURCE_DIR}/qcommon/files.cpp
-    ${SOURCE_DIR}/qcommon/ioapi.c
     ${SOURCE_DIR}/qcommon/huffman.cpp
     ${SOURCE_DIR}/qcommon/md4.c
     ${SOURCE_DIR}/qcommon/md5.c
@@ -31,20 +30,24 @@ set(COMMON_SOURCES
     ${SOURCE_DIR}/qcommon/net_ip.c
     ${SOURCE_DIR}/qcommon/q_math.c
     ${SOURCE_DIR}/qcommon/q_shared.c
-    ${SOURCE_DIR}/qcommon/unzip.c
     ${SOURCE_DIR}/gamespy/q_gamespy.c
 )
 
-disable_warnings(
-    ${SOURCE_DIR}/qcommon/unzip.c
-    ${SOURCE_DIR}/qcommon/ioapi.c
-)
+if(NOT USE_RUST_CORE)
+    list(APPEND COMMON_SOURCES
+        ${SOURCE_DIR}/qcommon/ioapi.c
+        ${SOURCE_DIR}/qcommon/unzip.c
+    )
+    disable_warnings(
+        ${SOURCE_DIR}/qcommon/unzip.c
+        ${SOURCE_DIR}/qcommon/ioapi.c
+    )
+endif()
 
 add_git_dependency(${SOURCE_DIR}/qcommon/common.c)
 
 set(SYSTEM_SOURCES
     ${SOURCE_DIR}/sys/con_log.c
-    ${SOURCE_DIR}/sys/sys_autoupdater.c
     ${SOURCE_DIR}/sys/sys_main.c
     ${SYSTEM_PLATFORM_SOURCES}
 )
@@ -79,7 +82,6 @@ list(APPEND COMMON_SOURCES
     ${SOURCE_DIR}/skeletor/skeletor_utilities.cpp
     ${SOURCE_DIR}/skeletor/skeletor.cpp
     ${SOURCE_DIR}/skeletor/skeletorbones.cpp
-    ${SOURCE_DIR}/skeletor/tokenizer.cpp
 	${SOURCE_DIR}/tiki/tiki_anim.cpp
 	${SOURCE_DIR}/tiki/tiki_cache.cpp
 	${SOURCE_DIR}/tiki/tiki_commands.cpp

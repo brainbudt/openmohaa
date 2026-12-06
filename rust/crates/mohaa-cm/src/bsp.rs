@@ -1,7 +1,11 @@
 use crate::{
     Brush, BrushBounds, BrushSide, CollisionMap, Leaf, Model, Node, Plane, Shader, Vec3, Visibility,
 };
-use std::{fmt, ops::Range};
+use std::{
+    fmt,
+    ops::Range,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 const HEADER_BYTES: usize = 12 + 28 * 8;
 const MAX_MAP_AREAS: i32 = 0x100;
@@ -207,32 +211,133 @@ impl CollisionMap {
         if vertices.len() % 44 != 0 {
             return Err(BspError::Lump("draw vertices"));
         }
-        let mut patches = Vec::new();
-        for (i, row) in bsp.records(3, "surfaces", 108, false)?.enumerate() {
+        let surface_rows = bsp.records(3, "surfaces", 108, false)?;
+        let surface_count = surface_rows.len();
+        struct PatchJob {
+            surface_index: usize,
+            shader: usize,
+            width: usize,
+            height: usize,
+            subdivisions: f32,
+            verts: Range<usize>,
+        }
+        let mut jobs = Vec::new();
+        for (i, row) in surface_rows.enumerate() {
             let shader = integer(row, 0) as usize;
             if integer(row, 8) != 2 {
-                patches.push(None);
                 continue;
             }
             let material = shaders
                 .get(shader)
                 .ok_or(BspError::Record("patch shader", i))?;
             if material.contents & 0xf0001 == 0 {
-                patches.push(None);
                 continue;
             }
             let verts = range(row, 12, vertices.len() / 44)
                 .filter(|r| r.len() <= 1024)
                 .ok_or(BspError::Record("patch vertices", i))?;
-            let points: Vec<_> = verts.map(|v| vector(vertices, v * 44)).collect();
-            let mesh = crate::patch::PatchCollide::generate(
-                integer(row, 96) as usize,
-                integer(row, 100) as usize,
-                &points,
-                material.subdivisions.max(16) as f32,
+            jobs.push(PatchJob {
+                surface_index: i,
+                shader,
+                width: integer(row, 96) as usize,
+                height: integer(row, 100) as usize,
+                subdivisions: material.subdivisions.max(16) as f32,
+                verts,
+            });
+        }
+
+        let mut patches: Vec<Option<(usize, crate::patch::PatchCollide)>> =
+            (0..surface_count).map(|_| None).collect();
+
+        let run_job = |job: &PatchJob,
+                       points_buf: &mut [Vec3; 1024],
+                       ws: &mut crate::patch::PatchWorkspace|
+         -> Result<crate::patch::PatchCollide, BspError> {
+            let count = job.verts.len();
+            for (dst, v) in points_buf[..count].iter_mut().zip(job.verts.clone()) {
+                *dst = vector(vertices, v * 44);
+            }
+            crate::patch::PatchCollide::generate_with_workspace(
+                job.width,
+                job.height,
+                &points_buf[..count],
+                job.subdivisions,
+                ws,
             )
-            .ok_or(BspError::Record("patch grid", i))?;
-            patches.push(Some((shader, mesh)));
+            .ok_or(BspError::Record("patch grid", job.surface_index))
+        };
+
+        let worker_count = if jobs.len() >= 16 {
+            std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(jobs.len() / 4)
+                .max(1)
+        } else {
+            1
+        };
+
+        if worker_count <= 1 {
+            if !jobs.is_empty() {
+                let mut points_buf = [[0.0_f32; 3]; 1024];
+                let mut ws = crate::patch::PatchWorkspace::new();
+                for job in &jobs {
+                    let mesh = run_job(job, &mut points_buf, &mut ws)?;
+                    patches[job.surface_index] = Some((job.shader, mesh));
+                }
+            }
+        } else {
+            let next_job = AtomicUsize::new(0);
+            let run_worker = || {
+                let mut points_buf = [[0.0_f32; 3]; 1024];
+                let mut ws = crate::patch::PatchWorkspace::new();
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_job.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = jobs.get(idx) else {
+                        break;
+                    };
+                    let res = run_job(job, &mut points_buf, &mut ws);
+                    local.push((job.surface_index, job.shader, res));
+                }
+                local
+            };
+
+            let all_outputs = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(worker_count - 1);
+                for _ in 0..worker_count - 1 {
+                    handles.push(scope.spawn(run_worker));
+                }
+                let mut outputs = Vec::with_capacity(worker_count);
+                outputs.push(run_worker());
+                for handle in handles {
+                    outputs.push(handle.join().unwrap());
+                }
+                outputs
+            });
+
+            let mut first_err: Option<(usize, BspError)> = None;
+            for local in all_outputs {
+                for (surface_index, shader, res) in local {
+                    match res {
+                        Ok(mesh) => {
+                            if first_err.is_none() {
+                                patches[surface_index] = Some((shader, mesh));
+                            }
+                        }
+                        Err(err) => {
+                            if first_err
+                                .as_ref()
+                                .is_none_or(|(prev_idx, _)| surface_index < *prev_idx)
+                            {
+                                first_err = Some((surface_index, err));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some((_, err)) = first_err {
+                return Err(err);
+            }
         }
         let mut leaf_surfaces = Vec::new();
         let mut patch_counts = vec![0usize];

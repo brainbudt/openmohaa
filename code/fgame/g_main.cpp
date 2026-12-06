@@ -41,6 +41,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "navigation_recast_load.h"
 
 #include "../corepp/tiki.h"
+#include "../qcommon/ubersound_cache.h"
 
 #ifdef WIN32
 #    include <intrin.h>
@@ -912,6 +913,147 @@ int qsort_compare_strings(const void *s1, const void *s2)
     return Q_stricmp(*(const char **)s1, *(const char **)s2);
 }
 
+static const char *G_UberGetCvarString(void *, const char *name)
+{
+    const cvar_t *cv = gi.Cvar_Find ? gi.Cvar_Find(name) : NULL;
+    return (cv && cv->string) ? cv->string : "";
+}
+
+static long G_UberReadFile(void *, const char *qpath, void **buffer, bool quiet)
+{
+    return gi.FS_ReadFile(qpath, buffer, quiet ? qtrue : qfalse);
+}
+
+static void G_UberFreeFile(void *, void *buffer)
+{
+    gi.FS_FreeFile(buffer);
+}
+
+static void G_ClearUberServerSync(void)
+{
+    if (gi.Cvar_Find && gi.Cvar_Find("_uber_sv_sync")) {
+        gi.cvar_set("_uber_sv_sync", "");
+    }
+}
+
+struct G_UberExecCallbacks {
+    ubersound_cache::UniqueAliasTracker *tracker     = nullptr;
+    int                                  fileStartMs = 0;
+
+    void OnFileBegin(const char *filename, bool missing)
+    {
+        Com_Printf("\n\n-----------PARSING '%s' (SERVER)------------\n", filename);
+        Com_Printf(
+            "Any SetCurrentTiki errors means that tiki wasn't prefetched and tiki-specific sounds for it won't work. To "
+            "fix prefetch the tiki. Ignore if you don't use that tiki on this level.\n"
+        );
+        fileStartMs = gi.Milliseconds();
+        if (!missing) {
+            gi.DPrintf("G_Command_ProcessFile: %s\n", filename);
+            char tempName[65];
+            Com_sprintf(tempName, sizeof(tempName), "m%s", filename);
+            gi.LoadResource(tempName);
+        }
+    }
+
+    void OnFileEnd(const char *filename, bool missing)
+    {
+        if (!missing) {
+            char tempName[65];
+            Com_sprintf(tempName, sizeof(tempName), "o%s", filename);
+            gi.LoadResource(tempName);
+        }
+        const int endTime = gi.Milliseconds();
+        Com_Printf("Parse/Load time: %f seconds.\n", (float)(endTime - fileStartMs) / 1000.0);
+        Com_Printf("-------------PARSING '%s' DONE (SERVER)---------------\n\n", filename);
+    }
+
+    void OnSetTiki(const char *, uint8_t) {}
+
+    void OnAlias(const char *aliasName, const char *realName, const char *parms)
+    {
+        if (tracker) {
+            tracker->Add(aliasName);
+        }
+        gi.GlobalAlias_Add(aliasName, realName, parms);
+    }
+
+    void OnCacheResource(const char *realName)
+    {
+        CacheResource(realName);
+    }
+
+    void OnEmptyMapsError(const char *aliasName)
+    {
+        Com_Printf("ERROR bLoadForMap: %s alias with empty maps specification.\n", aliasName);
+    }
+
+    void OnFallbackCommand(const char *cmd, const char *const *args, size_t argCount)
+    {
+        Event ev(cmd);
+        for (size_t i = 0; i < argCount; ++i) {
+            ev.AddToken(args[i]);
+        }
+        Director.ProcessEvent(ev);
+    }
+};
+
+static qboolean G_RegisterSoundsCached(char **fileList, int numFiles)
+{
+    ubersound_cache::UberHost host;
+    host.getCvarString = G_UberGetCvarString;
+    host.readFile      = G_UberReadFile;
+    host.freeFile      = G_UberFreeFile;
+
+    const ubersound_cache::UberFingerprint fp =
+        ubersound_cache::ComputeUberFingerprint(host, static_cast<int>(g_target_game), fileList, numFiles);
+
+    std::shared_ptr<ubersound_cache::UberBlob> blob =
+        ubersound_cache::LoadOrBuildUberCache(host, fp, fileList, numFiles);
+    if (!blob || !blob->Valid()) {
+        return qfalse;
+    }
+
+    const cvar_t *mapCvar = gi.Cvar_Get("mapname", "", 0);
+    const char   *mapStr  = (mapCvar && mapCvar->string) ? mapCvar->string : "";
+
+    std::vector<uint8_t> groupMatches;
+    ubersound_cache::EvaluateMapGroups(*blob, mapStr, /*isServer=*/true, groupMatches);
+
+    const bool trackListenSync =
+        (g_target_game >= TG_MOHTA && !dedicated->integer && blob->Header()->flags == 0u);
+
+    std::unique_ptr<ubersound_cache::UniqueAliasTracker> tracker;
+    if (trackListenSync) {
+        tracker = std::make_unique<ubersound_cache::UniqueAliasTracker>();
+    }
+
+    G_UberExecCallbacks cb;
+    cb.tracker = tracker.get();
+
+    ubersound_cache::ExecuteUberBlob(*blob, groupMatches, /*isServer=*/true, /*skipGlobalAliases=*/false, cb);
+
+    if (trackListenSync && tracker && tracker->Count() > 0 && !tracker->LastAliasHasWhitespace()) {
+        const cvar_t *svIdCvar = gi.Cvar_Find ? gi.Cvar_Find("sv_serverid") : gi.Cvar_Get("sv_serverid", "0", 0);
+        ubersound_cache::UberServerSyncInfo syncInfo;
+        syncInfo.serverId         = svIdCvar ? svIdCvar->integer : 0;
+        syncInfo.targetGame       = static_cast<int>(g_target_game);
+        syncInfo.keyLo            = fp.lo;
+        syncInfo.keyHi            = fp.hi;
+        syncInfo.matchedAliasHash = ubersound_cache::ComputeMatchedGlobalAliasHash(*blob, groupMatches);
+        syncInfo.uniqueAliasCount = tracker->Count();
+        Q_strncpyz(syncInfo.lastAlias, tracker->LastAlias(), sizeof(syncInfo.lastAlias));
+
+        char syncBuf[256];
+        if (ubersound_cache::FormatUberServerSync(syncInfo, syncBuf, sizeof(syncBuf))) {
+            gi.Cvar_Get("_uber_sv_sync", "", 0);
+            gi.cvar_set("_uber_sv_sync", syncBuf);
+        }
+    }
+
+    return qtrue;
+}
+
 void G_RegisterSounds(void)
 {
     char **fileList;
@@ -926,8 +1068,17 @@ void G_RegisterSounds(void)
         return;
     }
 
+    G_ClearUberServerSync();
+
     fileList = gi.FS_ListFiles("ubersound/", "scr", qfalse, &numFiles);
-    qsort(fileList, numFiles, sizeof(char *), &qsort_compare_strings);
+    if (fileList && numFiles > 1) {
+        qsort(fileList, numFiles, sizeof(char *), &qsort_compare_strings);
+    }
+
+    if (fileList && numFiles > 0 && G_RegisterSoundsCached(fileList, numFiles)) {
+        gi.FS_FreeFileList(fileList);
+        return;
+    }
 
     for (i = 0; i < numFiles; i++) {
         // Added in 2.0
@@ -1027,8 +1178,6 @@ qboolean G_Command_ProcessFile(const char *filename, qboolean quiet)
 {
     char       *buffer;
     const char *bufstart;
-    const char *token;
-    int         numTokens = 0;
     char        tempName[65];
 
     if (gi.FS_ReadFile(filename, (void **)&buffer, quiet) == -1) {
@@ -1044,39 +1193,10 @@ qboolean G_Command_ProcessFile(const char *filename, qboolean quiet)
     Com_sprintf(tempName, sizeof(tempName), "m%s", filename);
     gi.LoadResource(tempName);
 
-    while (1) {
-        // grab each line as we go
-        token = COM_ParseExt(&buffer, qtrue);
-        if (!token[0]) {
-            break;
-        }
-
-        if (!Q_stricmp(token, "end") || !Q_stricmp(token, "server")) {
-            // skip the line
-            while (1) {
-                token = COM_ParseExt(&buffer, qfalse);
-                if (!token[0]) {
-                    break;
-                }
-            }
-            continue;
-        }
-
-        // Create the event
-        Event ev(token);
-
-        // get the rest of the line
-        while (1) {
-            token = COM_ParseExt(&buffer, qfalse);
-            if (!token[0]) {
-                break;
-            }
-
-            ev.AddToken(token);
-        }
-
-        Director.ProcessEvent(ev);
-    }
+    const cvar_t       *mapCvar = gi.Cvar_Get("mapname", "", 0);
+    const char         *mapStr  = (mapCvar && mapCvar->string) ? mapCvar->string : "";
+    G_UberExecCallbacks cb;
+    ubersound_cache::ExecuteScriptBufferDirect(buffer, mapStr, /*isServer=*/true, cb);
 
     gi.FS_FreeFile((void *)bufstart);
 

@@ -185,16 +185,37 @@ Added in 2.0
 Returns true if the standard BSP file should be used, false if the smaller lightmap BSP file should be used
 ===============
 */
+qboolean CL_IsLocalHandshake(void) {
+	if (clc.state >= CA_CONNECTING && clc.state <= CA_PRIMED &&
+		(clc.serverAddress.type == NA_LOOPBACK || clc.netchan.remoteAddress.type == NA_LOOPBACK)) {
+		return qtrue;
+	}
+	return qfalse;
+}
+
 qboolean CL_UseLargeLightmap(const char* mapName) {
-	char buffer[MAX_QPATH];
+	static char cachedMapName[MAX_QPATH];
+	static qboolean cachedHasSmall = qfalse;
+	static qboolean hasCache = qfalse;
+	cvar_t *largemap = Cvar_Get("r_largemap", "0", 0);
 
-	Com_sprintf(buffer, sizeof(buffer), "maps/%s_sml.bsp", mapName);
-
-	if (FS_ReadFileEx(buffer, NULL, qtrue) == -1) {
+	if (largemap->integer) {
 		return qtrue;
 	}
 
-	return Cvar_Get("r_largemap", "0", 0)->integer;
+	if (!mapName || !mapName[0]) {
+		return qtrue;
+	}
+
+	if (!hasCache || Q_stricmp(cachedMapName, mapName) != 0) {
+		char buffer[MAX_QPATH];
+		Com_sprintf(buffer, sizeof(buffer), "maps/%s_sml.bsp", mapName);
+		cachedHasSmall = (FS_ReadFileEx(buffer, NULL, qtrue) != -1) ? qtrue : qfalse;
+		Q_strncpyz(cachedMapName, mapName, sizeof(cachedMapName));
+		hasCache = qtrue;
+	}
+
+	return cachedHasSmall ? qfalse : qtrue;
 }
 
 /*
@@ -791,13 +812,6 @@ CL_ShutdownAll
 */
 void CL_ShutdownAll(qboolean shutdownRef) {
 
-#ifdef USE_CURL
-	CL_cURL_Shutdown();
-#endif
-	// clear sounds
-#if defined(NO_MODERN_DMA) && NO_MODERN_DMA
-	S_DisableSounds();
-#endif
 	// shutdown CGame
 	CL_ShutdownCGame();
 	// shutdown UI
@@ -1631,10 +1645,6 @@ void CL_Vid_Restart_f( void ) {
 	CL_ShutdownCGame();
 	// initialize the renderer interface
 	CL_InitRef();
-	// initialize the UI
-	//CL_InitializeUI();
-	// initialize the ui library
-	UI_ResolutionChange();
 	// clear aliases
 	Alias_Clear();
 
@@ -1643,12 +1653,8 @@ void CL_Vid_Restart_f( void ) {
 
 	CL_StartHunkUsers(qfalse);
 
-#if !defined(NO_MODERN_DMA) || !NO_MODERN_DMA
     s_bSoundPaused = true;
     S_LoadData(&save);
-#else
-    S_Init();
-#endif
 
 	SV_FinishSvsTimeFixups();
 
@@ -1680,11 +1686,6 @@ handles will be invalid
 =================
 */
 void CL_Snd_Restart_f( void ) {
-#if defined(NO_MODERN_DMA) && NO_MODERN_DMA
-	S_Shutdown();
-	S_Init();
-    CL_Vid_Restart_f();
-#else
 	qboolean full;
 	soundsystemsavegame_t save;
     char tm_filename[MAX_RES_NAME];
@@ -1725,7 +1726,6 @@ void CL_Snd_Restart_f( void ) {
 	if (full) {
 		CL_Vid_Restart_f();
 	}
-#endif
 }
 
 
@@ -1799,6 +1799,8 @@ void CL_Clientinfo_f( void ) {
 
 //====================================================================
 
+void CL_CreateNewCommands( void );
+
 /*
 =================
 CL_DownloadsComplete
@@ -1807,23 +1809,6 @@ Called when all downloading has been completed
 =================
 */
 void CL_DownloadsComplete( void ) {
-
-#ifdef USE_CURL
-	// if we downloaded with cURL
-	if(clc.cURLUsed) {
-		clc.cURLUsed = qfalse;
-		CL_cURL_Shutdown();
-		if( clc.cURLDisconnected ) {
-			if(clc.downloadRestart) {
-				FS_Restart(clc.checksumFeed);
-				clc.downloadRestart = qfalse;
-			}
-			clc.cURLDisconnected = qfalse;
-			CL_Reconnect_f();
-			return;
-		}
-	}
-#endif
 
 	// if we downloaded files we need to restart the file system
 	if (clc.downloadRestart) {
@@ -1851,9 +1836,12 @@ void CL_DownloadsComplete( void ) {
 	// set pure checksums
 	CL_SendPureChecksums();
 
+	CL_CreateNewCommands();
 	CL_WritePacket();
-	CL_WritePacket();
-	CL_WritePacket();
+	if (clc.netchan.remoteAddress.type != NA_LOOPBACK) {
+		CL_WritePacket();
+		CL_WritePacket();
+	}
 }
 
 /*
@@ -1896,7 +1884,6 @@ A download completed or failed
 void CL_NextDownload(void) {
 	char *s;
 	char *remoteName, *localName;
-	qboolean useCURL = qfalse;
 
 	// We are looking to start a download here
 	if (*clc.downloadList) {
@@ -1920,47 +1907,15 @@ void CL_NextDownload(void) {
 			*s++ = 0;
 		else
 			s = localName + strlen(localName); // point at the nul byte
-#ifdef USE_CURL
-		if(!(cl_allowDownload->integer & DLF_NO_REDIRECT)) {
-			if(clc.sv_allowDownload & DLF_NO_REDIRECT) {
-				Com_Printf("WARNING: server does not "
-					"allow download redirection "
-					"(sv_allowDownload is %d)\n",
-					clc.sv_allowDownload);
-			}
-			else if(!*clc.sv_dlURL) {
-				Com_Printf("WARNING: server allows "
-					"download redirection, but does not "
-					"have sv_dlURL set\n");
-			}
-			else if(!CL_cURL_Init()) {
-				Com_Printf("WARNING: could not load "
-					"cURL library\n");
-			}
-			else {
-				CL_cURL_BeginDownload(localName, va("%s/%s",
-					clc.sv_dlURL, remoteName));
-				useCURL = qtrue;
-			}
-		}
-		else if(!(clc.sv_allowDownload & DLF_NO_REDIRECT)) {
-			Com_Printf("WARNING: server allows download "
-				"redirection, but it disabled by client "
-				"configuration (cl_allowDownload is %d)\n",
+		if((cl_allowDownload->integer & DLF_NO_UDP)) {
+			Com_Error(ERR_DROP, "UDP Downloads are "
+				"disabled on your client. "
+				"(cl_allowDownload is %d)",
 				cl_allowDownload->integer);
+			return;
 		}
-#endif /* USE_CURL */
-		if(!useCURL) {
-			if((cl_allowDownload->integer & DLF_NO_UDP)) {
-				Com_Error(ERR_DROP, "UDP Downloads are "
-					"disabled on your client. "
-					"(cl_allowDownload is %d)",
-					cl_allowDownload->integer);
-				return;
-			}
-			else {
-				CL_BeginDownload( localName, remoteName );
-			}
+		else {
+			CL_BeginDownload( localName, remoteName );
 		}
 		clc.downloadRestart = qtrue;
 
@@ -2683,24 +2638,6 @@ void CL_Frame ( int msec ) {
 		return;
 	}
 
-#ifdef USE_CURL
-	if(clc.downloadCURLM) {
-		CL_cURL_PerformDownload();
-		// we can't process frames normally when in disconnected
-		// download mode since the ui vm expects clc.state to be
-		// CA_CONNECTED
-		if(clc.cURLDisconnected) {
-			cls.realFrametime = msec;
-			cls.frametime = msec;
-			cls.realtime += cls.frametime;
-			SCR_UpdateScreen();
-			S_Update();
-			cls.framecount++;
-			return;
-		}
-	}
-#endif
-
 	if (CL_FinishedIntro()) {
 		if (clc.state == CA_DISCONNECTED) {
 			if (!UI_MenuActive() && !com_sv_running->integer) {
@@ -2942,8 +2879,10 @@ void CL_StartHunkUsers( qboolean rendererOnly ) {
 	}
 
 	if ( !cls.uiStarted ) {
+		int64_t uiStartUs = Sys_Microseconds();
 		cls.uiStarted = qtrue;
 		CL_InitializeUI();
+		Com_RecordTiming( "cl_ui_init", uiStartUs, Sys_Microseconds(), "" );
 	}
 }
 
@@ -2981,9 +2920,14 @@ CL_RefStaticMallocDebug
 ============
 */
 void* CL_RefStaticMallocDebug(size_t size, const char* label, const char* file, int line) {
-    void* ptr = Z_TagMalloc(size, TAG_STATIC_RENDERER);
-    Com_Memset(ptr, 0, size);
-    return ptr;
+#ifdef ZONE_DEBUG
+    return Z_TagCallocDebug((int)size, TAG_STATIC_RENDERER, label, file, line);
+#else
+    (void)label;
+    (void)file;
+    (void)line;
+    return Z_TagCalloc((int)size, TAG_STATIC_RENDERER);
+#endif
 }
 
 /*
@@ -2992,9 +2936,8 @@ CL_RefStaticMalloc
 ============
 */
 void *CL_RefStaticMalloc(int size, ha_pref preference ) {
-	void *ptr = Z_TagMalloc( size, TAG_STATIC_RENDERER );
-	Com_Memset( ptr, 0, size );
-	return ptr;
+	(void)preference;
+	return Z_TagCalloc( size, TAG_STATIC_RENDERER );
 }
 
 /*
@@ -3636,9 +3579,6 @@ void CL_Init( void ) {
 	cl_showMouseRate = Cvar_Get ("cl_showmouserate", "0", 0);
 
 	cl_allowDownload = Cvar_Get ("cl_allowDownload", "0", CVAR_ARCHIVE);
-#ifdef USE_CURL
-	cl_cURLLib = Cvar_Get("cl_cURLLib", DEFAULT_CURL_LIB, CVAR_ARCHIVE);
-#endif
 
 	cl_altbindings = Cvar_Get( "cl_altbindings", "0", CVAR_ARCHIVE );
 	cl_ctrlbindings = Cvar_Get( "cl_altbindings", "0", CVAR_ARCHIVE );
@@ -3754,8 +3694,11 @@ void CL_Init( void ) {
 	Cmd_AddCommand ("video", CL_Video_f );
 	Cmd_AddCommand ("stopvideo", CL_StopVideo_f );
 	CL_InitConsoleCommands();
-	CL_InitRef();
-	CL_StartHunkUsers(qfalse);
+	{
+		int64_t refStartUs = Sys_Microseconds();
+		CL_InitRef();
+		Com_RecordTiming( "cl_init_ref", refStartUs, Sys_Microseconds(), Cvar_VariableString( "cl_renderer" ) );
+	}
 
 	SCR_Init ();
 
@@ -3763,11 +3706,11 @@ void CL_Init( void ) {
 
 	Cvar_Set( "cl_running", "1" );
 
-#if defined(NO_MODERN_DMA) && NO_MODERN_DMA
-	S_Init2();
-#else
-	S_Init(qtrue);
-#endif
+	{
+		int64_t sndStartUs = Sys_Microseconds();
+		S_Init(qtrue);
+		Com_RecordTiming( "cl_sound_init", sndStartUs, Sys_Microseconds(), "" );
+	}
 
 	CL_GenerateQKey();
 	Cvar_Get( "cl_guid", "", CVAR_USERINFO | CVAR_ROM );
@@ -3813,11 +3756,7 @@ void CL_Shutdown(const char* finalmsg, qboolean disconnect, qboolean quit) {
 	if(disconnect)
 		CL_Disconnect();
 
-#if defined(NO_MODERN_DMA) && NO_MODERN_DMA
-	S_Shutdown();
-#else
 	S_Shutdown(qtrue);
-#endif
 	CL_ShutdownRef();
 
 	CL_ShutdownUI();

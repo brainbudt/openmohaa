@@ -594,18 +594,27 @@ pub fn casts_shadow(
         )
 }
 
-/// Average visible texels, returning black when the image has no coverage.
-pub fn average_rgb(img: &RgbaImage) -> [f32; 3] {
+/// Compute alpha-weighted average visible RGB and whether any pixel has alpha `< 255` in one pass.
+pub fn analyze_rgba(rgba: &[u8]) -> ([f32; 3], bool) {
     let mut sum = [0u64; 3];
     let mut alpha = 0u64;
-    for pixel in img.pixels() {
-        let weight = u64::from(pixel[3]);
+    let mut transparent = false;
+    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
+        transparent |= a < 255;
+        let weight = u64::from(a);
         alpha += weight;
-        for (i, channel) in sum.iter_mut().enumerate() {
-            *channel += u64::from(pixel[i]) * weight;
-        }
+        sum[0] += u64::from(r) * weight;
+        sum[1] += u64::from(g) * weight;
+        sum[2] += u64::from(b) * weight;
     }
-    sum.map(|v| (v as f64 / (255. * alpha.max(1) as f64)) as f32)
+    let denom = 255. * alpha.max(1) as f64;
+    (sum.map(|v| (v as f64 / denom) as f32), transparent)
+}
+
+/// Average visible texels, returning black when the image has no coverage.
+#[allow(dead_code)]
+pub fn average_rgb(img: &RgbaImage) -> [f32; 3] {
+    analyze_rgba(img.as_raw()).0
 }
 
 /// Missing or truncated lightmaps leave the diffuse color unscaled.
@@ -1255,7 +1264,13 @@ mod tests {
         let img =
             RgbaImage::from_raw(3, 1, vec![255, 0, 0, 255, 0, 255, 0, 85, 0, 0, 255, 0]).unwrap();
         assert_eq!(average_rgb(&img), [0.75, 0.25, 0.]);
+        assert_eq!(analyze_rgba(img.as_raw()), ([0.75, 0.25, 0.], true));
+        let opaque = RgbaImage::from_raw(2, 1, vec![100, 50, 0, 255, 200, 150, 255, 255]).unwrap();
+        let (avg, trans) = analyze_rgba(opaque.as_raw());
+        assert!(!trans);
+        assert_eq!(avg, average_rgb(&opaque));
         assert_eq!(average_rgb(&RgbaImage::new(0, 0)), [0.; 3]);
+        assert_eq!(analyze_rgba(&[]), ([0.; 3], false));
         assert_eq!(average_rgb(&RgbaImage::new(4, 4)), [0.; 3]);
         let stride = 128 * 128 * 3;
         let mut maps = vec![0; 2 * stride];

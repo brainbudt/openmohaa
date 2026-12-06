@@ -37,12 +37,73 @@ pub struct SkyShader {
     pub parms: Option<SkyParms>,
     pub portal_sky: bool,
     pub cull: Cull,
-    surface_flags: u32,
+    pub(crate) surface_flags: u32,
 }
 
 impl SkyShader {
+    /// Zero-allocation byte-slice equivalent of `parse_directive` for the shader lexer.
+    pub fn parse_directive_bytes(&mut self, keyword: &[u8], args: &[&[u8]]) -> usize {
+        let arg = |i: usize| {
+            args.get(i)
+                .copied()
+                .filter(|s| !matches!(*s, b"" | b"{" | b"}" | b"\n"))
+        };
+        if keyword.eq_ignore_ascii_case(b"portalsky") {
+            self.portal_sky = true;
+            return 0;
+        }
+        let Some(first) = arg(0) else { return 0 };
+        if keyword.eq_ignore_ascii_case(b"skyparms") {
+            let (Some(height), Some(nearbox)) = (arg(1), arg(2)) else {
+                return 0;
+            };
+            let box_name =
+                |b: &[u8]| (b != b"-").then(|| String::from_utf8_lossy(b).replace('\\', "/"));
+            self.parms = Some(SkyParms {
+                farbox: box_name(first),
+                cloud_height: std::str::from_utf8(height)
+                    .ok()
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .filter(|n| n.is_finite() && *n > 0.)
+                    .unwrap_or(512.),
+                nearbox: box_name(nearbox),
+            });
+            return 3;
+        }
+        if keyword.eq_ignore_ascii_case(b"surfaceparm") {
+            self.surface_flags |= if first.eq_ignore_ascii_case(b"sky") {
+                SURF_SKY
+            } else if first.eq_ignore_ascii_case(b"hint") {
+                SURF_HINT
+            } else if first.eq_ignore_ascii_case(b"nodraw") || first.eq_ignore_ascii_case(b"skip") {
+                SURF_NODRAW
+            } else {
+                return 0;
+            };
+            return 1;
+        }
+        if keyword.eq_ignore_ascii_case(b"cull") {
+            self.cull = if first.eq_ignore_ascii_case(b"disable")
+                || first.eq_ignore_ascii_case(b"none")
+                || first.eq_ignore_ascii_case(b"twosided")
+            {
+                Cull::TwoSided
+            } else if first.eq_ignore_ascii_case(b"back")
+                || first.eq_ignore_ascii_case(b"backside")
+                || first.eq_ignore_ascii_case(b"backsided")
+            {
+                Cull::Back
+            } else {
+                return 0;
+            };
+            return 1;
+        }
+        0
+    }
+
     /// Call for top-level material directives, passing the remaining tokens
     /// from assets' line-preserving lexer. Returns the number of arguments used.
+    #[allow(dead_code)]
     pub fn parse_directive(&mut self, keyword: &str, args: &[impl AsRef<str>]) -> usize {
         let arg = |i: usize| {
             args.get(i)

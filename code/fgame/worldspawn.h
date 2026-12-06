@@ -35,6 +35,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 
 #include "gamescript.h"
 
+#include <cstdint>
+#include <cstring>
+#include <unordered_map>
+
 #define WORLD_CINEMATIC 1
 
 typedef Container<SafePtr<SimpleEntity>> ConSimple;
@@ -100,9 +104,27 @@ public:
 
 class World : public Entity
 {
-    Container<TargetList *> m_targetListContainer;
-    qboolean                world_dying;
-    Vector                  bounds[2];
+    struct TargetNameHash {
+        size_t operator()(const str& s) const noexcept
+        {
+            const unsigned char *p = reinterpret_cast<const unsigned char *>(s.c_str());
+            uint64_t             h = 14695981039346656037ULL;
+            while (*p) {
+                h ^= static_cast<uint64_t>(*p++);
+                h *= 1099511628211ULL;
+            }
+            return static_cast<size_t>(h);
+        }
+    };
+
+    struct TargetNameEqual {
+        bool operator()(const str& a, const str& b) const noexcept { return strcmp(a.c_str(), b.c_str()) == 0; }
+    };
+
+    Container<TargetList *>                                       m_targetListContainer;
+    std::unordered_map<str, int, TargetNameHash, TargetNameEqual> m_targetListIndex;
+    qboolean                                                      world_dying;
+    Vector                                                        bounds[2];
 
 public:
     // farplane variables

@@ -1159,53 +1159,6 @@ static void SV_BuildClientSnapshot( client_t *client, snapshotCandidates_t *list
     frame->ps.radarInfo = client->radarInfo;
 }
 
-#ifdef USE_VOIP
-/*
-==================
-SV_WriteVoipToClient
-
-Check to see if there is any VoIP queued for a client, and send if there is.
-==================
-*/
-static void SV_WriteVoipToClient(client_t *cl, msg_t *msg)
-{
-	int totalbytes = 0;
-	int i;
-	voipServerPacket_t *packet;
-
-	if(cl->queuedVoipPackets)
-	{
-		// Write as many VoIP packets as we reasonably can...
-		for(i = 0; i < cl->queuedVoipPackets; i++)
-		{
-			packet = cl->voipPacket[(i + cl->queuedVoipIndex) % ARRAY_LEN(cl->voipPacket)];
-
-			if(!*cl->downloadName)
-			{
-        			totalbytes += packet->len;
-	        		if (totalbytes > (msg->maxsize - msg->cursize) / 2)
-		        		break;
-
-        			MSG_WriteByte(msg, svc_voipOpus);
-        			MSG_WriteShort(msg, packet->sender);
-	        		MSG_WriteByte(msg, (byte) packet->generation);
-		        	MSG_WriteLong(msg, packet->sequence);
-		        	MSG_WriteByte(msg, packet->frames);
-        			MSG_WriteShort(msg, packet->len);
-        			MSG_WriteBits(msg, packet->flags, VOIP_FLAGCNT);
-	        		MSG_WriteData(msg, packet->data, packet->len);
-                        }
-
-			Z_Free(packet);
-		}
-
-		cl->queuedVoipPackets -= i;
-		cl->queuedVoipIndex += i;
-		cl->queuedVoipIndex %= ARRAY_LEN(cl->voipPacket);
-	}
-}
-#endif
-
 /*
 =======================
 SV_SendMessageToClient
@@ -1270,10 +1223,6 @@ static void SV_SendSnapshot(client_t *client, snapshotCandidates_t *list) {
 
 		// su44: write any pending MoHAA cg messages
 		SV_WriteCGMToClient( client, &msg );
-
-#ifdef USE_VOIP
-		SV_WriteVoipToClient(client, &msg);
-#endif
 	} else {
 		// Fixed in 2.0
 		//  Don't send snapshots until the player has acknowledged the server id (which happens when the client enters the world).

@@ -41,6 +41,7 @@ extern "C" {
     void         TIKI_End(void);
     void         TIKI_FinishLoad(void);
     void         TIKI_FreeImages(void);
+    void         TIKI_PurgeStandbyCache(void);
     void         TIKI_TikiAnimList_f(void);
     void         TIKI_TikiList_f(void);
 

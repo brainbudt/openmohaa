@@ -243,6 +243,7 @@ const char	*NET_AdrToString (netadr_t a);
 const char	*NET_AdrToStringwPort (netadr_t a);
 int		NET_StringToAdr ( const char *s, netadr_t *a, netadrtype_t family);
 qboolean	NET_GetLoopPacket (netsrc_t sock, netadr_t *net_from, msg_t *net_message);
+qboolean	NET_HasPendingLoopback (void);
 void		NET_JoinMulticast6(void);
 void		NET_LeaveMulticast6(void);
 void		NET_Sleep(int msec);
@@ -417,7 +418,7 @@ enum svc_ops_e {
 	svc_EOF,
 
 // new commands, supported only by ioquake3 protocol but not legacy
-	svc_voipSpeex,     // not wrapped in USE_VOIP, so this value is reserved.
+	svc_voipSpeex,     // reserved protocol command id.
 	svc_voipOpus,      //
 };
 
@@ -433,73 +434,9 @@ enum clc_ops_e {
 	clc_EOF,
 
 // new commands, supported only by ioquake3 protocol but not legacy
-	clc_voipSpeex,   // not wrapped in USE_VOIP, so this value is reserved.
+	clc_voipSpeex,   // reserved protocol command id.
 	clc_voipOpus,    //
 };
-
-/*
-==============================================================
-
-VIRTUAL MACHINE
-
-==============================================================
-*/
-
-typedef struct vm_s vm_t;
-
-typedef enum {
-	VMI_NATIVE,
-	VMI_BYTECODE,
-	VMI_COMPILED
-} vmInterpret_t;
-
-typedef enum {
-	TRAP_MEMSET = 100,
-	TRAP_MEMCPY,
-	TRAP_STRNCPY,
-	TRAP_SIN,
-	TRAP_COS,
-	TRAP_ATAN2,
-	TRAP_SQRT,
-	TRAP_MATRIXMULTIPLY,
-	TRAP_ANGLEVECTORS,
-	TRAP_PERPENDICULARVECTOR,
-	TRAP_FLOOR,
-	TRAP_CEIL,
-
-	TRAP_TESTPRINTINT,
-	TRAP_TESTPRINTFLOAT
-} sharedTraps_t;
-
-typedef intptr_t (QDECL *vmMainProc)(int callNum, int arg0, int arg1, int arg2, int arg3, int arg4, int arg5, int arg6, int arg7, int arg8, int arg9, int arg10, int arg11);
-
-void	VM_Init( void );
-vm_t	*VM_Create( const char *module, intptr_t (*systemCalls)(intptr_t *), 
-				   vmInterpret_t interpret );
-// module should be bare: "cgame", not "cgame.dll" or "vm/cgame.qvm"
-
-void	VM_Free( vm_t *vm );
-void	VM_Clear(void);
-void	VM_Forced_Unload_Start(void);
-void	VM_Forced_Unload_Done(void);
-vm_t	*VM_Restart(vm_t *vm, qboolean unpure);
-
-intptr_t		QDECL VM_Call( vm_t *vm, int callNum, ... );
-
-void	VM_Debug( int level );
-
-void	*VM_ArgPtr( intptr_t intValue );
-void	*VM_ExplicitArgPtr( vm_t *vm, intptr_t intValue );
-
-#define	VMA(x) VM_ArgPtr(args[x])
-static ID_INLINE float _vmf(intptr_t x)
-{
-    floatint_t fi;
-    fi.i = (int)x;
-    return fi.f;
-}
-#define	VMF(x)	_vmf(args[x])
-
 
 /*
 ==============================================================
@@ -1009,8 +946,6 @@ int			Com_RealTime(qtime_t *qtime);
 qboolean	Com_SafeMode( void );
 void		Com_RunAndTimeServerPacket(netadr_t *evFrom, msg_t *buf);
 
-qboolean	Com_IsVoipTarget(uint8_t *voipTargets, int voipTargetsSize, int clientNum);
-
 void		Com_StartupVariable( const char *match );
 // checks for and removes command line "+set var arg" constructs
 // if match is NULL, all set commands will be executed, otherwise
@@ -1018,6 +953,17 @@ void		Com_StartupVariable( const char *match );
 qboolean		Com_PlayerNameToFieldString( char *str, int length, const char *name );
 qboolean		Com_FieldStringToPlayerName( char *name, int length, const char *rawname );
 int QDECL	Com_strCompare( const void *a, const void *b );
+
+qboolean	Sys_IsHeadless( void );
+int64_t		Sys_Microseconds( void );
+
+void		Com_SetBootTimeUs( int64_t us );
+qboolean	Com_TimingEnabled( void );
+void		Com_RecordTiming( const char *phase, int64_t startUs, int64_t endUs, const char *detail );
+qboolean	Com_HasStartupMapOrConnectCommand( void );
+#ifndef DEDICATED
+qboolean	CL_IsLocalHandshake( void );
+#endif
 
 
 extern	float currentfps;
@@ -1047,12 +993,10 @@ extern	cvar_t	*com_unfocused;
 extern	cvar_t	*com_maxfpsUnfocused;
 extern	cvar_t	*com_minimized;
 extern	cvar_t	*com_maxfpsMinimized;
-extern	cvar_t	*com_altivec;
 extern	cvar_t	*com_standalone;
 extern	cvar_t	*com_gamename;
 extern	cvar_t	*com_basegame;
 extern	cvar_t	*com_homepath;
-extern	cvar_t	*com_altivec;
 
 // both client and server must agree to pause
 extern	cvar_t	*cl_paused;
@@ -1141,13 +1085,16 @@ temp file loading
 
 #ifdef ZONE_DEBUG
 #define Z_TagMalloc(size, tag)			Z_TagMallocDebug(size, tag, #size, __FILE__, __LINE__)
+#define Z_TagCalloc(size, tag)			Z_TagCallocDebug(size, tag, #size, __FILE__, __LINE__)
 #define Z_Malloc(size)					Z_MallocDebug(size, #size, __FILE__, __LINE__)
 #define S_Malloc(size)					S_MallocDebug(size, #size, __FILE__, __LINE__)
 void *Z_TagMallocDebug( int size, int tag, const char *label, const char *file, int line );	// NOT 0 filled memory
+void *Z_TagCallocDebug( int size, memtag_t tag, const char *label, const char *file, int line );	// returns 0 filled memory
 void *Z_MallocDebug( int size, const char *label, const char *file, int line );			// returns 0 filled memory
 void *S_MallocDebug( int size, const char *label, const char *file, int line );			// returns 0 filled memory
 #else
 void *Z_TagMalloc( int size, int tag );	// NOT 0 filled memory
+void *Z_TagCalloc( int size, memtag_t tag );	// returns 0 filled memory
 void *Z_Malloc( int size );			// returns 0 filled memory
 void *S_Malloc( int size );			// NOT 0 filled memory only for small allocations
 #endif

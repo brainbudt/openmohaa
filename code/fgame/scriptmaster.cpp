@@ -272,6 +272,10 @@ void ScriptMaster::RegisterAlias(Event *ev)
         } else {
             subtitle = s.icmp("subtitle") == 0;
 
+            if (!subtitle) {
+                subtitle = s.icmp("forcesubtitle") == 0;
+            }
+
             strcat(parameters, s);
         }
 
@@ -344,6 +348,10 @@ void ScriptMaster::InitConstStrings(void)
             Event::setterCommandList[name] = eventnum;
         }
     }
+
+    // Warm the deterministic EventDef schema hash once after events are initialized,
+    // before any script compilation can mutate variable-arity opcode stack offsets.
+    GameScript::GetEventDefSchemaHash();
 }
 
 ScriptThread *ScriptMaster::CreateThread(str filename, str label, Listener *self)
@@ -477,6 +485,8 @@ void ScriptMaster::Reset(qboolean samemap)
     m_menus.ClearObjectList();
 #endif
 
+    GameScript::ResetDiskCacheSession();
+
     if (!samemap) {
         for (int i = 0; i < SE_MAX; i++) {
             scriptedEvents[i] = ScriptEvent();
@@ -581,7 +591,7 @@ void ScriptMaster::CloseGameScript(void)
     m_GameScripts.clear();
 }
 
-GameScript *ScriptMaster::GetGameScriptInternal(str& filename)
+GameScript *ScriptMaster::GetGameScriptInternal(str& filename, bool recompile)
 {
     void       *sourceBuffer = NULL;
     int         sourceLength;
@@ -606,18 +616,35 @@ GameScript *ScriptMaster::GetGameScriptInternal(str& filename)
 
     m_GameScripts[StringDict.addKeyIndex(filename)] = scr;
 
-    if (GetCompiledScript(scr)) {
+    if (recompile) {
+        GameScript::ResetDiskCacheSession();
+    }
+
+    const bool allowCacheRead   = !recompile && (!g_showopcodes || !g_showopcodes->integer);
+    bool       manifestFastPath = false;
+    if (allowCacheRead && scr->LoadFromDiskCache(filename.c_str(), manifestFastPath)) {
         scr->m_Filename = Director.AddString(filename);
         return scr;
     }
 
     sourceLength = gi.FS_ReadFile(filename.c_str(), &sourceBuffer, true);
 
-    if (sourceLength == -1) {
+    if (sourceLength < 0) {
         throw ScriptException("Can't find '%s'\n", filename.c_str());
     }
 
-    scr->Load(sourceBuffer, sourceLength);
+    if (allowCacheRead && !manifestFastPath
+        && scr->LoadFromDiskCacheByContent(filename.c_str(), sourceBuffer, static_cast<size_t>(sourceLength))) {
+        gi.FS_FreeFile(sourceBuffer);
+        scr->m_Filename = Director.AddString(filename);
+        return scr;
+    }
+
+    scr->Load(sourceBuffer, static_cast<size_t>(sourceLength));
+
+    if (scr->successCompile) {
+        scr->SaveToDiskCache(filename.c_str(), sourceBuffer, static_cast<size_t>(sourceLength));
+    }
 
     gi.FS_FreeFile(sourceBuffer);
 
@@ -665,7 +692,7 @@ GameScript *ScriptMaster::GetGameScript(str filename, qboolean recompile)
             delete scr;
         }
 
-        return GetGameScriptInternal(filename);
+        return GetGameScriptInternal(filename, recompile != 0);
     }
 }
 

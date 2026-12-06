@@ -1,13 +1,19 @@
 use crate::{
     abi::*,
     assets::{self, AlphaTest, Blend},
+    cache::{
+        CacheWriterPool, CachedEntTextureInput, LooseTracker, MaterialDb, SearchDirs, TcacheBuild,
+        serialize_tcache, write_atomic_and_prune,
+    },
     font::Font,
-    metal::{Batch, Gpu, PictureTexture, Vertex},
+    metal::{Batch, Gpu, PictureGroups, PictureTexture, Vertex},
 };
 use std::{
     collections::{HashMap, HashSet},
     ffi::{CStr, CString, c_char},
+    path::PathBuf,
     ptr,
+    sync::Arc,
 };
 pub struct Texture<T = crate::metal::PictureGroups> {
     pub name: CString,
@@ -177,7 +183,12 @@ fn line_loop_quads(
     (verts, uvs, indices)
 }
 
-fn should_skip_picmip(name: &str, path: &str, no_picmip: bool, no_mipmaps: bool) -> bool {
+pub(crate) fn should_skip_picmip(
+    name: &str,
+    path: &str,
+    no_picmip: bool,
+    no_mipmaps: bool,
+) -> bool {
     if no_picmip || no_mipmaps {
         return true;
     }
@@ -192,7 +203,7 @@ fn should_skip_picmip(name: &str, path: &str, no_picmip: bool, no_mipmaps: bool)
     is_ui_or_font(name) || is_ui_or_font(path)
 }
 
-fn apply_picmip(img: image::RgbaImage, picmip: u32) -> image::RgbaImage {
+pub(crate) fn apply_picmip(img: image::RgbaImage, picmip: u32) -> image::RgbaImage {
     if picmip == 0 {
         return img;
     }
@@ -248,7 +259,7 @@ pub struct Ui {
     scenes: Vec<(usize, crate::world_gpu::Scene)>,
 }
 impl Ui {
-    fn new(gpu: Gpu, ri: &RefImport, effect_cvars: [*const cvar_t; 3]) -> Self {
+    fn new(mut gpu: Gpu, ri: &RefImport, effect_cvars: [*const cvar_t; 3]) -> Self {
         let white_img = image::RgbaImage::from_pixel(1, 1, image::Rgba([255; 4]));
         let white_pic = gpu.create_picture(1, 1, false);
         gpu.write_picture(&white_pic, &white_img);
@@ -302,6 +313,7 @@ impl Ui {
         ui.begin();
         ui
     }
+    #[allow(dead_code)]
     pub(crate) fn upload(
         &mut self,
         name: &str,
@@ -309,8 +321,9 @@ impl Ui {
         clamp: bool,
         replace: Option<i32>,
     ) -> Option<i32> {
-        self.upload_with(name, data, clamp, true, data.dimensions(), replace)
+        self.upload_with(name, data, clamp, true, data.dimensions(), true, replace)
     }
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn upload_with(
         &mut self,
         name: &str,
@@ -318,6 +331,7 @@ impl Ui {
         clamp: bool,
         mipmaps: bool,
         logical_size: (u32, u32),
+        compute_albedo: bool,
         replace: Option<i32>,
     ) -> Option<i32> {
         let (w, h) = data.dimensions();
@@ -329,7 +343,16 @@ impl Ui {
         } else {
             self.gpu.create_picture(w, h, clamp)
         };
-        self.gpu.write_picture(&picture, data);
+        let (albedo, transparent) = if mipmaps {
+            let (albedo, transparent) = crate::rt_bvh::analyze_rgba(data.as_raw());
+            (albedo, Some(transparent))
+        } else if compute_albedo {
+            (crate::rt_bvh::analyze_rgba(data.as_raw()).0, Some(false))
+        } else {
+            ([0.5; 3], Some(false))
+        };
+        self.gpu
+            .write_picture_with_transparency(&picture, data, transparent);
         store_texture(
             &mut self.textures,
             &mut self.free_slots,
@@ -338,8 +361,66 @@ impl Ui {
             logical_size.0,
             logical_size.1,
             picture.groups,
-            crate::rt_bvh::average_rgb(data),
+            albedo,
             picture.bytes,
+            replace,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn upload_mip_chain(
+        &mut self,
+        name: &str,
+        tex_w: u32,
+        tex_h: u32,
+        mip_count: u32,
+        mip_data: &[u8],
+        mip_offsets: &[u32],
+        clamp: bool,
+        logical_size: (u32, u32),
+        albedo: [f32; 3],
+        replace: Option<i32>,
+    ) -> Option<i32> {
+        let limit = self.gpu.max_texture();
+        if tex_w == 0 || tex_h == 0 || tex_w > limit || tex_h > limit || mip_count == 0 {
+            return None;
+        }
+        let picture = self
+            .gpu
+            .picture_precomputed_mips(tex_w, tex_h, clamp, mip_count);
+        self.gpu
+            .write_picture_mip_chain(&picture, mip_data, mip_offsets);
+        store_texture(
+            &mut self.textures,
+            &mut self.free_slots,
+            &mut self.texture_bytes,
+            name,
+            logical_size.0,
+            logical_size.1,
+            picture.groups,
+            albedo,
+            picture.bytes,
+            replace,
+        )
+    }
+    pub(crate) fn store_prewarmed_group(
+        &mut self,
+        name: &str,
+        logical_size: (u32, u32),
+        groups: PictureGroups,
+        albedo: [f32; 3],
+        bytes: usize,
+        replace: Option<i32>,
+    ) -> Option<i32> {
+        store_texture(
+            &mut self.textures,
+            &mut self.free_slots,
+            &mut self.texture_bytes,
+            name,
+            logical_size.0,
+            logical_size.1,
+            groups,
+            albedo,
+            bytes,
             replace,
         )
     }
@@ -648,7 +729,7 @@ impl Ui {
             self.draw(&verts, &uvs, &indices, Picture::Shader(0));
         }
     }
-    pub fn draw_to(&mut self, view: &wgpu::TextureView) -> Result<(), wgpu::SurfaceError> {
+    fn effects(&self) -> crate::post::Effects {
         let [gamma, bloom, sharpen] = self.effect_cvars;
         let value = |p: *const cvar_t, default, min, max| {
             unsafe { p.as_ref() }
@@ -657,13 +738,22 @@ impl Ui {
                 .unwrap_or(default)
                 .clamp(min, max)
         };
-        let effects = crate::post::Effects {
+        crate::post::Effects {
             gamma: value(gamma, 1., 0.5, 3.),
             bloom: value(bloom, 0.25, 0., 1.),
             sharpen: value(sharpen, 0.35, 0., 1.),
-        };
+        }
+    }
+    pub fn draw_to(&mut self, view: &wgpu::TextureView) -> Result<(), wgpu::SurfaceError> {
+        let effects = self.effects();
         self.gpu
             .draw_to(view, &self.vertices, &self.batches, &self.scenes, effects)
+            .map(|_| ())
+    }
+    pub fn draw_offscreen(&mut self) -> Result<wgpu::Texture, wgpu::SurfaceError> {
+        let effects = self.effects();
+        self.gpu
+            .present_offscreen(&self.vertices, &self.batches, &self.scenes, effects)
     }
     // CL_SaveShot_f submits a menu-free scene and calls screenshot synchronously before EndFrame.
     pub fn request_capture(&mut self, request: crate::capture::Request, sized: bool) {
@@ -686,6 +776,17 @@ impl Ui {
         }
     }
     fn present(&mut self) -> Result<(), wgpu::SurfaceError> {
+        if self.gpu.is_offscreen() {
+            let target = self.draw_offscreen()?;
+            if !self.captures.is_empty() {
+                let requests = std::mem::take(&mut self.captures);
+                match crate::capture::read(&self.gpu.device, &self.gpu.queue, &target) {
+                    Ok(img) => crate::capture::write(img, requests),
+                    Err(e) => crate::log(&format!("wgpu readback: {e}\n")),
+                }
+            }
+            return Ok(());
+        }
         let frame = self.gpu.acquire_frame()?;
         self.draw_to(&frame.texture.create_view(&Default::default()))?;
         if !self.captures.is_empty() {
@@ -1014,9 +1115,22 @@ impl FogSettings {
         value(self.nofog) == 0.
     }
 }
+#[derive(Clone)]
+pub(crate) struct PrewarmedTexture {
+    pub groups: PictureGroups,
+    pub logical_w: u32,
+    pub logical_h: u32,
+    pub albedo: [f32; 3],
+    pub bytes: usize,
+    pub claimed: bool,
+}
+
+/// Keyed by `(image_path_lower, picmip_applied, mipmaps, clamp)`.
+pub(crate) type PrewarmedTexKey = (String, bool, bool, bool);
+
 pub struct Renderer {
     pub image_options: assets::ImageOptions,
-    picmip: u32,
+    pub(crate) picmip: u32,
     rt_cvars: [*const cvar_t; 6],
     rt_scale_cvar: *const cvar_t,
     pub shadows: *const cvar_t,
@@ -1029,7 +1143,18 @@ pub struct Renderer {
     pub shader_remaps: HashMap<String, String>,
     remap_backups: HashMap<String, RemapBackup>,
     font_handles: HashSet<i32>,
-    pub materials: assets::Materials,
+    pub materials: MaterialDb,
+    pub shader_db_key16: [u8; 16],
+    pub cache_writers: CacheWriterPool,
+    pub cache_max_bytes: u64,
+    pub(crate) prewarmed_textures: HashMap<PrewarmedTexKey, PrewarmedTexture>,
+    pub(crate) prewarmed_missing: HashSet<String>,
+    tcache_target: Option<(PathBuf, [u8; 32])>,
+    recording_ent_textures: bool,
+    recorded_ent_dirty: bool,
+    recorded_ent_textures: HashMap<PrewarmedTexKey, CachedEntTextureInput>,
+    recorded_ent_missing: HashSet<String>,
+    ent_loose_tracker: Option<LooseTracker>,
     pub autosprites: HashSet<i32>,
     pub models: crate::tiki::ModelRegistry,
     extra_images: HashMap<(String, bool), i32>,
@@ -1043,6 +1168,9 @@ pub struct Renderer {
     pub pending_vis: *const u8,
     pub front: std::time::Duration,
     pub fonts: HashMap<String, Font>,
+    pub timing: bool,
+    pub awaiting_first_3d_frame: bool,
+    pub first_3d_scene_start: Option<std::time::Instant>,
 }
 const ARCHIVE: i32 = 1;
 const LATCH: i32 = 32;
@@ -1136,9 +1264,18 @@ impl Renderer {
         } else {
             modes.get(mode as usize).copied().unwrap_or([1280, 720])
         };
-        let fullscreen = requested_fullscreen(ri);
-        let resizable = cvar(ri, c"r_allowResize", c"0", ARCHIVE | LATCH) != 0;
-        let vsync = cvar(ri, c"r_swapInterval", c"0", ARCHIVE) != 0;
+        let headless =
+            cvar(ri, c"r_headless", c"0", LATCH) != 0 || crate::env_enabled("MOHAA_HEADLESS");
+        let timing = crate::timing_enabled(headless);
+        let (fullscreen, resizable, vsync) = if headless {
+            (false, false, false)
+        } else {
+            (
+                requested_fullscreen(ri),
+                cvar(ri, c"r_allowResize", c"0", ARCHIVE | LATCH) != 0,
+                cvar(ri, c"r_swapInterval", c"0", ARCHIVE) != 0,
+            )
+        };
         let samples = if cvar(ri, c"r_wgpu_msaa", c"4", ARCHIVE | LATCH) >= 2 {
             4
         } else {
@@ -1155,9 +1292,47 @@ impl Renderer {
                 get(name.as_ptr(), default.as_ptr(), ARCHIVE)
             })
         });
-        let m = Gpu::new(w, h, fullscreen, resizable, vsync, samples, anisotropy)?;
-        if m.fullscreen() != fullscreen {
+        let init_start = std::time::Instant::now();
+        let m = Gpu::new(
+            w, h, fullscreen, resizable, vsync, samples, anisotropy, headless,
+        )?;
+        if timing {
+            let [dw, dh] = m.drawable();
+            crate::emit_timing(
+                "wgpu_device_init",
+                init_start.elapsed(),
+                &format!(
+                    "{} ({}) {}x{} headless={} msaa={}",
+                    m.backend, m.adapter_name, dw, dh, headless, samples
+                ),
+            );
+        }
+        if !headless && m.fullscreen() != fullscreen {
             record_fullscreen(ri, m.fullscreen());
+        }
+        let cache_writers = CacheWriterPool::new();
+        let cache_max_bytes = crate::cache::cache_max_bytes(ri);
+        let mat_start = std::time::Instant::now();
+        let (materials, shader_db_key16, shader_db_hit) =
+            crate::cache::load_or_build_materials(ri, &cache_writers);
+        if timing {
+            let elapsed = mat_start.elapsed();
+            if shader_db_hit {
+                crate::emit_timing(
+                    "wgpu_shader_db_cache_hit",
+                    elapsed,
+                    &format!("{} materials", materials.len()),
+                );
+            }
+            crate::emit_timing(
+                "wgpu_materials_parse",
+                elapsed,
+                &format!(
+                    "{} materials (cache_hit={})",
+                    materials.len(),
+                    u8::from(shader_db_hit)
+                ),
+            );
         }
         Ok(Self {
             image_options: image_options(ri),
@@ -1200,7 +1375,18 @@ impl Renderer {
             shader_remaps: HashMap::new(),
             remap_backups: HashMap::new(),
             font_handles: HashSet::new(),
-            materials: assets::materials(ri),
+            materials,
+            shader_db_key16,
+            cache_writers,
+            cache_max_bytes,
+            prewarmed_textures: HashMap::new(),
+            prewarmed_missing: HashSet::new(),
+            tcache_target: None,
+            recording_ent_textures: false,
+            recorded_ent_dirty: false,
+            recorded_ent_textures: HashMap::new(),
+            recorded_ent_missing: HashSet::new(),
+            ent_loose_tracker: None,
             autosprites: Default::default(),
             models: Default::default(),
             extra_images: HashMap::new(),
@@ -1212,6 +1398,9 @@ impl Renderer {
             pending_vis: ptr::null(),
             front: Default::default(),
             fonts: HashMap::new(),
+            timing,
+            awaiting_first_3d_frame: false,
+            first_3d_scene_start: None,
         })
     }
     #[allow(dead_code)]
@@ -1331,14 +1520,35 @@ impl Renderer {
         cfg
     }
     pub fn end_frame(&mut self, ri: &RefImport) {
+        let offscreen = self.ui.gpu.is_offscreen();
         // Cvar_Get also applies pending values if a previous renderer registered
         // these cvars with CVAR_LATCH. Those flags survive a renderer switch.
-        if self.ui.visible {
+        if self.ui.visible && !offscreen {
             self.ui
                 .gpu
                 .set_vsync(cvar(ri, c"r_swapInterval", c"0", ARCHIVE) != 0);
         }
+        let first_3d = self.awaiting_first_3d_frame && !self.ui.scenes.is_empty();
+        let frame_start = first_3d.then(std::time::Instant::now);
+        let scene_count = self.ui.scenes.len();
         self.ui.end();
+        if let Some(start) = frame_start {
+            self.awaiting_first_3d_frame = false;
+            self.finish_first_3d_frame_caching();
+            let elapsed_start = self.first_3d_scene_start.take().unwrap_or(start);
+            if self.timing {
+                self.ui.gpu.wait_idle();
+                let [dw, dh] = self.ui.gpu.drawable();
+                crate::emit_timing(
+                    "wgpu_first_3d_frame",
+                    elapsed_start.elapsed(),
+                    &format!("{dw}x{dh} scenes={scene_count}"),
+                );
+            }
+        }
+        if offscreen {
+            return;
+        }
         let fullscreen = requested_fullscreen(ri);
         if fullscreen != self.ui.gpu.fullscreen() {
             if let Err(e) = self.ui.gpu.set_fullscreen(fullscreen) {
@@ -1353,11 +1563,87 @@ impl Renderer {
             }
         }
     }
+    pub(crate) fn clear_ent_texture_cache_state(&mut self) {
+        self.prewarmed_textures.clear();
+        self.prewarmed_missing.clear();
+        self.tcache_target = None;
+        self.recording_ent_textures = false;
+        self.recorded_ent_dirty = false;
+        self.recorded_ent_textures.clear();
+        self.recorded_ent_missing.clear();
+        self.ent_loose_tracker = None;
+    }
+    pub(crate) fn start_ent_texture_recording(
+        &mut self,
+        tcache_path: PathBuf,
+        config_hash: [u8; 32],
+        ri: &RefImport,
+    ) {
+        self.tcache_target = Some((tcache_path, config_hash));
+        self.recording_ent_textures = true;
+        self.recorded_ent_dirty = false;
+        self.recorded_ent_textures.clear();
+        self.recorded_ent_missing.clear();
+        self.ent_loose_tracker = Some(LooseTracker::new(&SearchDirs::from_engine(ri)));
+    }
+    fn spawn_tcache_write(&mut self) {
+        if !self.recording_ent_textures || !self.recorded_ent_dirty {
+            return;
+        }
+        let Some((path, config_hash)) = self.tcache_target.clone() else {
+            return;
+        };
+        if self.recorded_ent_textures.is_empty() && self.recorded_ent_missing.is_empty() {
+            return;
+        }
+        let (loose_dirs, loose_files) = self
+            .ent_loose_tracker
+            .as_ref()
+            .map(LooseTracker::finalize)
+            .unwrap_or_default();
+        let mut textures: Vec<CachedEntTextureInput> =
+            self.recorded_ent_textures.values().cloned().collect();
+        textures.sort_by(|a, b| {
+            (&a.key, a.picmip_applied, a.mipmaps, a.clamp).cmp(&(
+                &b.key,
+                b.picmip_applied,
+                b.mipmaps,
+                b.clamp,
+            ))
+        });
+        let mut missing_images: Vec<String> = self.recorded_ent_missing.iter().cloned().collect();
+        missing_images.sort_unstable();
+        let build = TcacheBuild {
+            config_hash,
+            loose_dirs,
+            loose_files,
+            textures,
+            missing_images,
+        };
+        let max_bytes = self.cache_max_bytes;
+        self.recorded_ent_dirty = false;
+        self.cache_writers.spawn(move || {
+            if let Some(blob) = serialize_tcache(&build) {
+                let _ = write_atomic_and_prune(&path, &blob, max_bytes);
+            }
+        });
+    }
+    pub fn on_end_registration(&mut self) {
+        self.spawn_tcache_write();
+    }
+    fn finish_first_3d_frame_caching(&mut self) {
+        self.spawn_tcache_write();
+        self.clear_ent_texture_cache_state();
+    }
     pub fn reset(&mut self) {
         // UIFont can retain a page pointer until CL_InitRef bumps the client
         // sequence. Keep slot 0 (*white) and pinned font page handles (plus any
         // stage frames they reference) at stable indices while releasing all
         // other map/world GPU textures to avoid VRAM leaks across map changes.
+        self.ui.gpu.clear_upload_batch();
+        self.clear_ent_texture_cache_state();
+        self.awaiting_first_3d_frame = false;
+        self.first_3d_scene_start = None;
         self.sprites.clear();
         self.map = None;
         self.submission = Default::default();
@@ -1448,11 +1734,15 @@ impl Renderer {
         let material = self
             .materials
             .get(&assets::shader_key(tex.name.to_str().ok()?));
+        let scale = material.as_deref().map_or(1., |m| m.sprite_scale);
+        let mode = material
+            .as_deref()
+            .map(|m| m.sprite_gen)
+            .unwrap_or_default();
         Some(crate::scene::SpriteModel {
             shader,
-            half_size: [tex.width, tex.height]
-                .map(|s| s as f32 * 0.5 * material.map_or(1., |m| m.sprite_scale)),
-            mode: material.map(|m| m.sprite_gen).unwrap_or_default(),
+            half_size: [tex.width, tex.height].map(|s| s as f32 * 0.5 * scale),
+            mode,
         })
     }
     pub fn cached_shader(&self, name: &str) -> Option<bool> {
@@ -1505,18 +1795,86 @@ impl Renderer {
                 slot,
             )
         } else {
-            let img = assets::decode(ri, path, self.image_options)?;
+            let path_lower = path.to_ascii_lowercase();
+            let do_picmip =
+                allow_picmip && self.picmip > 0 && !should_skip_picmip(name, path, false, !mipmaps);
+            let tex_key: PrewarmedTexKey = (path_lower.clone(), do_picmip, mipmaps, clamp);
+
+            if slot.is_none() {
+                if let Some(pw) = self.prewarmed_textures.get_mut(&tex_key) {
+                    let bytes = if pw.claimed {
+                        0
+                    } else {
+                        pw.claimed = true;
+                        pw.bytes
+                    };
+                    let groups = pw.groups.clone();
+                    let logical_size = (pw.logical_w, pw.logical_h);
+                    let albedo = pw.albedo;
+                    return self.ui.store_prewarmed_group(
+                        name,
+                        logical_size,
+                        groups,
+                        albedo,
+                        bytes,
+                        None,
+                    );
+                }
+                if self.prewarmed_missing.contains(&path_lower) {
+                    return None;
+                }
+            }
+
+            let Some((img, resolved_qpath)) =
+                assets::decode_with_path(ri, path, self.image_options)
+            else {
+                if slot.is_none() && self.recording_ent_textures {
+                    self.recorded_ent_missing.insert(path_lower);
+                    self.recorded_ent_dirty = true;
+                }
+                return None;
+            };
             let logical_size = img.dimensions();
-            let upload_img = if allow_picmip
-                && self.picmip > 0
-                && !should_skip_picmip(name, path, false, !mipmaps)
-            {
+            let upload_img = if do_picmip {
                 apply_picmip(img, self.picmip)
             } else {
                 img
             };
-            self.ui
-                .upload_with(name, &upload_img, clamp, mipmaps, logical_size, slot)
+            let (tw, th) = upload_img.dimensions();
+            if !self.ui.gpu.valid_picture(tw, th, &upload_img) {
+                return None;
+            }
+            let chain = crate::mipgen::generate_cpu_chain(upload_img.as_raw(), tw, th, mipmaps)?;
+            let handle = self.ui.upload_mip_chain(
+                name,
+                chain.width,
+                chain.height,
+                chain.mip_count,
+                &chain.data,
+                &chain.mip_offsets,
+                clamp,
+                logical_size,
+                chain.average_rgb,
+                slot,
+            )?;
+            if slot.is_none() && self.recording_ent_textures {
+                if let Some(tracker) = self.ent_loose_tracker.as_mut() {
+                    tracker.record_asset(&resolved_qpath);
+                }
+                self.recorded_ent_textures
+                    .entry(tex_key)
+                    .or_insert_with(|| CachedEntTextureInput {
+                        key: path_lower,
+                        picmip_applied: do_picmip,
+                        mipmaps,
+                        clamp,
+                        logical_w: logical_size.0,
+                        logical_h: logical_size.1,
+                        chain: Arc::new(chain),
+                    });
+                self.recorded_ent_dirty = true;
+            }
+            Some(handle)
         }
     }
     pub fn refresh(&mut self, ri: &RefImport, name: &str) -> i32 {
@@ -1544,6 +1902,7 @@ impl Renderer {
         let mipmaps = !force_nomip && !material.no_mipmaps;
         let allow_picmip = !force_nomip && !material.no_picmip && !material.no_mipmaps;
         let mut defs = material.stages.clone();
+        drop(material);
         // Collapse the common two-pass diffuse/filter-lightmap combination.
         let standalone = defs.iter().any(|d| d.lightmap && d.frames.is_empty());
         defs.retain(|d| !d.frames.is_empty());
@@ -1632,7 +1991,7 @@ impl Renderer {
         }
         let mut handles = Vec::new();
         let Some(font) = Font::new(ri, name, |s| {
-            let h = self.shader(ri, s);
+            let h = self.shader_nomip(ri, s);
             if h > 0 {
                 handles.push(h);
             }
@@ -2156,5 +2515,18 @@ mod tests {
         pool.release_frame();
         assert_eq!(pool.slots.len(), CACHED_CINEMATICS);
         assert_eq!(pool.slots[slot], ([2, 1], 100));
+    }
+
+    #[test]
+    fn format_timing_emits_escaped_json_line() {
+        let line = crate::format_timing(
+            "wgpu_load_world",
+            std::time::Duration::from_micros(12_340),
+            "maps/\"m1l1\"\\test\nline",
+        );
+        assert_eq!(
+            line,
+            "MOHAA_TIMING {\"phase\":\"wgpu_load_world\",\"duration_ms\":12.34,\"detail\":\"maps/\\\"m1l1\\\"\\\\test\\nline\"}\n"
+        );
     }
 }

@@ -1,11 +1,15 @@
-"""Capture live OpenMoHAA scenes and compare each candidate against OpenGL 1.
+"""Capture OpenMoHAA scenes and verify or compare renderers against OpenGL 1.
 
-Requires Pillow and a graphical session on macOS or Linux. Each client uses its
-own temporary home and command FIFO. Images are lossless PNGs unless the engine
-capture itself is JPEG. Differences include animation and simulation timing.
+Requires Pillow on macOS or Linux. Runs in invisible silent headless mode by
+default on macOS/Linux (pass --visible, --window-capture, or --fullscreen for
+windowed/display captures). Each client uses its own temporary home and command
+FIFO. Images are lossless PNGs unless the engine capture itself is JPEG.
+Differences include animation and simulation timing.
 
-Use --renderers opengl1 for engine reference images. Use --window-capture on
-macOS to compare both clients when a renderer lacks framebuffer readback.
+Use --renderers wgpu for standalone wgpu capture/verification, --renderers opengl1
+for engine reference images, or --renderers opengl1 wgpu (default) to compare
+both side-by-side. Use --window-capture on macOS to compare both clients when a
+renderer lacks framebuffer readback.
 """
 
 import argparse
@@ -23,7 +27,13 @@ from PIL import Image, ImageChops, ImageStat
 ROOT = Path(__file__).resolve().parents[2]
 EXE_EXT = ".exe" if os.name == "nt" else ""
 SCENES = ("main", "training", "dm/mohdm1")
-RENDERERS = ("opengl1", "wgpu", "opengl2")
+RENDERERS = ("opengl1", "wgpu")
+HEADLESS_ENV = {
+    "MOHAA_HEADLESS": "1",
+    "SDL_MAC_BACKGROUND_APP": "1",
+    "SDL_AUDIODRIVER": "dummy",
+    "ALSOFT_DRIVERS": "null",
+}
 
 
 def default_build_dir():
@@ -104,6 +114,8 @@ def capture(args, output, scene, renderer):
                         g_gametype=int(scene.startswith("dm/")), name="RendererTest")
         if scene.startswith("dm/"):
             settings.update(cheats=1, thereisnomonkey=1)
+        if args.headless:
+            settings["r_headless"] = 1
         binary = args.binary.resolve()
         cmd = [str(binary)]
         for name, value in settings.items():
@@ -112,6 +124,10 @@ def capture(args, output, scene, renderer):
             cmd.extend(("+devmap" if scene.startswith("dm/") else "+spmap", scene))
         env = os.environ.copy()
         env.pop("MOHAA_WGPU_DUMP_PNG", None)
+        if args.headless:
+            env.update(HEADLESS_ENV)
+        else:
+            env.pop("MOHAA_HEADLESS", None)
         if renderer == "wgpu" and not args.window_capture:
             env["MOHAA_WGPU_DUMP_PNG"] = str(dump)
         deadline = time.monotonic() + args.timeout
@@ -201,7 +217,7 @@ def capture(args, output, scene, renderer):
                     proc.kill()
                 proc.wait()
     img.save(output / f"{stem}.png")
-    return img, {"capture": source, "size": img.size, "camera_xyz_yaw": pose}
+    return img, {"capture": source, "headless": bool(args.headless), "size": img.size, "camera_xyz_yaw": pose}
 
 
 def pixel_metrics(img):
@@ -210,7 +226,13 @@ def pixel_metrics(img):
     white = ImageChops.darker(ImageChops.darker(r, g), b).histogram()[255]
     black = ImageChops.lighter(ImageChops.lighter(r, g), b).histogram()[0]
     pixels = img.width * img.height
-    return {"white_pct": 100 * white / pixels, "black_pct": 100 * black / pixels}
+    gray_stat = ImageStat.Stat(img.convert("L"))
+    return {
+        "white_pct": 100 * white / pixels,
+        "black_pct": 100 * black / pixels,
+        "mean_brightness": round(float(gray_stat.mean[0]), 3),
+        "std_brightness": round(float(gray_stat.stddev[0]), 3),
+    }
 
 
 def main():
@@ -232,6 +254,20 @@ def main():
     parser.add_argument("--jpeg", action="store_true", help="use screenshotJPEG instead of lossless screenshot")
     parser.add_argument("--window-capture", action="store_true",
                         help="capture both renderers via macOS WindowServer (requires screen recording access and Swift)")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--headless",
+        dest="headless",
+        action="store_true",
+        default=None,
+        help="run client in invisible silent headless mode (default on macOS/Linux unless --visible, --window-capture, or --fullscreen is passed)",
+    )
+    mode_group.add_argument(
+        "--visible",
+        dest="headless",
+        action="store_false",
+        help="run client with a visible window instead of headless mode",
+    )
     args = parser.parse_args()
     if args.binary is None:
         args.binary = find_client(args.build_dir)
@@ -239,8 +275,14 @@ def main():
         args.output = args.build_dir / "renderer-comparisons"
     if os.name == "nt":
         parser.error("compare_renderers.py requires POSIX FIFOs (macOS or Linux)")
-    if "opengl1" not in args.renderers:
-        parser.error("--renderers must include opengl1 as the comparison reference")
+    if args.headless is True and (args.window_capture or args.fullscreen):
+        parser.error("--headless is incompatible with --window-capture and --fullscreen")
+    if args.headless is None:
+        args.headless = (
+            sys.platform in ("darwin", "linux")
+            and not args.window_capture
+            and not args.fullscreen
+        )
     if args.window_capture and (sys.platform != "darwin" or args.jpeg or args.fullscreen):
         parser.error("--window-capture requires macOS windowed mode and is incompatible with --jpeg or --fullscreen")
     if min(args.width, args.height, args.timeout) < 1:
@@ -273,6 +315,14 @@ def main():
                     pair.save(output / f"{scene.replace('/', '-')}-opengl1-vs-{renderer}.png")
                     diff = ImageStat.Stat(ImageChops.difference(baseline, img)).mean
                     row["mean_abs_rgb_0_255"] = sum(diff) / 3
+                else:
+                    if not args.fullscreen and img.size != (args.width, args.height):
+                        raise RuntimeError(f"unexpected standalone {renderer} frame size {img.size} for {args.width}x{args.height}")
+                    if row["mean_brightness"] <= 5.0 or row["std_brightness"] <= 5.0:
+                        raise RuntimeError(
+                            f"standalone {renderer} captured a black or flat frame "
+                            f"(mean={row['mean_brightness']:.2f}, std={row['std_brightness']:.2f})"
+                        )
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 rows.setdefault(renderer, {})["error"] = str(exc)
                 failed = True

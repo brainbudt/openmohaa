@@ -26,11 +26,1139 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 //
 
 #include <climits>
+#include <cstddef>
+#include <stdint.h>
+#include <string>
+#include <vector>
 #include "q_shared.h"
 #include "qcommon.h"
 #include "../skeletor/skeletor.h"
 #include "../client/client.h"
 #include "../corepp/tiki.h"
+#include "tiki_disk_cache.h"
+
+namespace {
+
+constexpr uint32_t SKEL_HASH_SIZE = 4096;
+constexpr uint32_t SKEL_HASH_MASK = SKEL_HASH_SIZE - 1;
+
+int16_t s_skelPathHash[SKEL_HASH_SIZE];
+int16_t s_skelHeaderHash[SKEL_HASH_SIZE];
+bool    s_skelHashInit = false;
+bool    s_skelStandby[TIKI_MAX_SKELCACHE];
+int     s_skelFreeHint = 0;
+
+void SkelHashEnsureInit()
+{
+    if (!s_skelHashInit) {
+        for (uint32_t i = 0; i < SKEL_HASH_SIZE; i++) {
+            s_skelPathHash[i]   = -1;
+            s_skelHeaderHash[i] = -1;
+        }
+        memset(s_skelStandby, 0, sizeof(s_skelStandby));
+        s_skelFreeHint = 0;
+        s_skelHashInit = true;
+    }
+}
+
+uint32_t SkelHashPath(const char *path)
+{
+    uint32_t hash = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)path; *p; ++p) {
+        hash ^= *p;
+        hash *= 16777619u;
+    }
+    return hash;
+}
+
+uint32_t SkelHashPtr(const void *ptr)
+{
+    uint64_t x = (uint64_t)(uintptr_t)ptr;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (uint32_t)x;
+}
+
+void SkelHashInsert(int idx)
+{
+    SkelHashEnsureInit();
+
+    uint32_t slot = SkelHashPath(skelcache[idx].path) & SKEL_HASH_MASK;
+    while (s_skelPathHash[slot] >= 0) {
+        if (s_skelPathHash[slot] == idx) {
+            break;
+        }
+        slot = (slot + 1) & SKEL_HASH_MASK;
+    }
+    s_skelPathHash[slot] = (int16_t)idx;
+
+    slot = SkelHashPtr(skelcache[idx].skel) & SKEL_HASH_MASK;
+    while (s_skelHeaderHash[slot] >= 0) {
+        if (s_skelHeaderHash[slot] == idx) {
+            break;
+        }
+        slot = (slot + 1) & SKEL_HASH_MASK;
+    }
+    s_skelHeaderHash[slot] = (int16_t)idx;
+}
+
+void SkelHashRemove(int idx)
+{
+    if (!s_skelHashInit) {
+        return;
+    }
+
+    // Remove from path hash table with Knuth backward-shift deletion.
+    uint32_t slot = SkelHashPath(skelcache[idx].path) & SKEL_HASH_MASK;
+    while (s_skelPathHash[slot] >= 0) {
+        if (s_skelPathHash[slot] == idx) {
+            uint32_t hole = slot;
+            uint32_t cur  = (hole + 1) & SKEL_HASH_MASK;
+            while (s_skelPathHash[cur] >= 0) {
+                uint32_t ideal = SkelHashPath(skelcache[s_skelPathHash[cur]].path) & SKEL_HASH_MASK;
+                if (((hole - ideal) & SKEL_HASH_MASK) < ((cur - ideal) & SKEL_HASH_MASK)) {
+                    s_skelPathHash[hole] = s_skelPathHash[cur];
+                    hole                 = cur;
+                }
+                cur = (cur + 1) & SKEL_HASH_MASK;
+            }
+            s_skelPathHash[hole] = -1;
+            break;
+        }
+        slot = (slot + 1) & SKEL_HASH_MASK;
+    }
+
+    // Remove from header pointer hash table with Knuth backward-shift deletion.
+    slot = SkelHashPtr(skelcache[idx].skel) & SKEL_HASH_MASK;
+    while (s_skelHeaderHash[slot] >= 0) {
+        if (s_skelHeaderHash[slot] == idx) {
+            uint32_t hole = slot;
+            uint32_t cur  = (hole + 1) & SKEL_HASH_MASK;
+            while (s_skelHeaderHash[cur] >= 0) {
+                uint32_t ideal = SkelHashPtr(skelcache[s_skelHeaderHash[cur]].skel) & SKEL_HASH_MASK;
+                if (((hole - ideal) & SKEL_HASH_MASK) < ((cur - ideal) & SKEL_HASH_MASK)) {
+                    s_skelHeaderHash[hole] = s_skelHeaderHash[cur];
+                    hole                   = cur;
+                }
+                cur = (cur + 1) & SKEL_HASH_MASK;
+            }
+            s_skelHeaderHash[hole] = -1;
+            break;
+        }
+        slot = (slot + 1) & SKEL_HASH_MASK;
+    }
+
+    s_skelStandby[idx] = false;
+    if (idx < s_skelFreeHint) {
+        s_skelFreeHint = idx;
+    }
+}
+
+void TIKI_SortLOD_Fallback(skelSurfaceGame_t *surf)
+{
+    int collapse[TIKI_MAX_VERTEXES];
+    int render_count = surf->numTriangles * 3;
+    int nTriVerts    = surf->numVerts - 1;
+    int i;
+    int iTemp;
+
+    for (i = 0; i < surf->numVerts; i++) {
+        collapse[i] = i;
+    }
+
+    while (nTriVerts > 1) {
+        for (i = nTriVerts; i > 1; i--) {
+            if (surf->pCollapseIndex[i - 1] != surf->pCollapseIndex[i]) {
+                break;
+            }
+        }
+
+        nTriVerts = i - 1;
+        for (; i < surf->numVerts; i++) {
+            collapse[i] = collapse[surf->pCollapse[i]];
+        }
+
+        i = 0;
+        while (i < render_count) {
+            if (collapse[surf->pTriangles[i]] != collapse[surf->pTriangles[i + 1]]
+                && collapse[surf->pTriangles[i + 1]] != collapse[surf->pTriangles[i + 2]]
+                && collapse[surf->pTriangles[i + 2]] != collapse[surf->pTriangles[i]]) {
+                i += 3;
+            } else {
+                render_count -= 3;
+
+                iTemp                          = surf->pTriangles[i];
+                surf->pTriangles[i]            = surf->pTriangles[render_count];
+                surf->pTriangles[render_count] = iTemp;
+
+                iTemp                              = surf->pTriangles[i + 1];
+                surf->pTriangles[i + 1]            = surf->pTriangles[render_count + 1];
+                surf->pTriangles[render_count + 1] = iTemp;
+
+                iTemp                              = surf->pTriangles[i + 2];
+                surf->pTriangles[i + 2]            = surf->pTriangles[render_count + 2];
+                surf->pTriangles[render_count + 2] = iTemp;
+            }
+        }
+    }
+}
+
+constexpr char     SKD_CACHE_MAGIC[8]     = {'O', 'M', 'S', 'K', 'D', 'B', '0', '1'};
+constexpr uint32_t SKD_CACHE_FORMAT_VER   = 1u;
+constexpr uint32_t SKD_CACHE_ENDIAN_TAG   = 0x01020304u;
+constexpr size_t   SKD_CACHE_MAX_FILE_LEN = 64u * 1024u * 1024u;
+constexpr int32_t  SKD_CACHE_MAX_SURFACES = 1024;
+constexpr int32_t  SKD_CACHE_MAX_BOXES    = 4096;
+constexpr int32_t  SKD_CACHE_MAX_MORPHS   = 4096;
+
+constexpr uint32_t SKD_SRC_FLAG_IS_SKD  = 1u << 0;
+constexpr uint32_t SKD_SRC_FLAG_LOOSE   = 1u << 1;
+constexpr uint32_t SKD_SRC_FLAG_HAS_LOD = 1u << 2;
+
+constexpr uint8_t SKD_BONE_FLAG_HAS_CHANNEL = 1u << 0;
+constexpr uint8_t SKD_BONE_FLAG_HAS_PARENT  = 1u << 1;
+constexpr uint8_t SKD_BONE_FLAG_HAS_CHAN0   = 1u << 2;
+constexpr uint8_t SKD_BONE_FLAG_HAS_CHAN1   = 1u << 3;
+constexpr uint8_t SKD_BONE_FLAG_HAS_REF0    = 1u << 4;
+constexpr uint8_t SKD_BONE_FLAG_HAS_REF1    = 1u << 5;
+
+struct SkdCacheHeader {
+    char     magic[8];
+    uint32_t formatVersion;
+    uint32_t payloadCrc32;
+    uint32_t endianTag;
+    uint32_t sourceFileLen;
+    uint32_t lodFileLen;
+    uint32_t sourceFlags;
+    uint64_t sourceKeyHash;
+    uint32_t canonicalPathLen;
+    int32_t  skelVersion;
+    float    scale;
+    int32_t  numSurfaces;
+    int32_t  numBones;
+    int32_t  numBoxes;
+    int32_t  numMorphTargets;
+    uint32_t morphTargetsBytes;
+    uint32_t boneNamesBytes;
+    uint32_t surfacesDataBytes;
+    uint8_t  hasLOD;
+    uint8_t  reserved0[3];
+    int32_t  lodIndex[TIKI_SKEL_LOD_INDEXES];
+    char     skelName[64];
+    uint32_t reserved1;
+};
+
+struct SkdCacheBoneDesc {
+    int32_t  boneType;
+    uint8_t  numChannels;
+    uint8_t  numRefs;
+    uint8_t  flags;
+    uint8_t  reserved;
+    uint16_t channelNameLen;
+    uint16_t parentNameLen;
+    uint16_t chanIdxNameLen[2];
+    uint16_t refIdxNameLen[2];
+    float    offset[3];
+    float    length;
+    float    weight;
+    float    bendRatio;
+    float    bendMax;
+    float    spinRatio;
+};
+
+struct SkdCacheSurfaceDesc {
+    int32_t  ident;
+    char     name[MAX_QPATH];
+    int32_t  numTriangles;
+    int32_t  numVerts;
+    uint32_t vertexBytes;
+    uint8_t  hasCollapseIndex;
+    uint8_t  reserved[3];
+};
+
+static_assert(sizeof(SkdCacheHeader) == 192, "Unexpected SkdCacheHeader layout");
+static_assert(offsetof(SkdCacheHeader, endianTag) == 16, "Unexpected SkdCacheHeader CRC offset");
+static_assert(sizeof(SkdCacheBoneDesc) == 52, "Unexpected SkdCacheBoneDesc layout");
+static_assert(sizeof(SkdCacheSurfaceDesc) == 20 + MAX_QPATH, "Unexpected SkdCacheSurfaceDesc layout");
+
+bool IsValidBoneTypeValue(int32_t boneType)
+{
+    return (boneType >= 0 && boneType < SKELBONE_NUMBONETYPES) || boneType == SKELBONE_WORLD
+        || boneType == SKELBONE_HOSEROTBOTH || boneType == SKELBONE_HOSEROTPARENT;
+}
+
+bool BuildLodPath(const char *skelPath, char *pathLOD, size_t pathLODSize)
+{
+    Q_strncpyz(pathLOD, skelPath, pathLODSize);
+    char *ext = strrchr(pathLOD, '.');
+    if (!ext || strlen(ext) != 4) {
+        pathLOD[0] = '\0';
+        return false;
+    }
+    ++ext;
+    strcpy(ext, "lod");
+    return true;
+}
+
+uint64_t HashLooseBuffer(uint64_t seed, const void *data, size_t len)
+{
+    const uint32_t crc32 = skeletor_c::ComputeCRC32(data, len);
+    uint64_t       h     = tiki_cache_detail::Fnv1a64Update(seed, data, len);
+    h                    = tiki_cache_detail::Fnv1a64Update(h, &crc32, sizeof(crc32));
+    const uint64_t len64 = static_cast<uint64_t>(len);
+    h                    = tiki_cache_detail::Fnv1a64Update(h, &len64, sizeof(len64));
+    return h;
+}
+
+bool EnsureSkdCacheDirCached(const char *baseDir)
+{
+    static std::string s_lastBase;
+    static bool        s_lastOk = false;
+
+    if (s_lastBase == baseDir) {
+        return s_lastOk;
+    }
+
+    s_lastOk   = tiki_cache_detail::EnsureCacheSubdir(baseDir, "skd");
+    s_lastBase = baseDir;
+    return s_lastOk;
+}
+
+bool ValidateSkdSurfaceVerts(
+    const uint8_t *vertData, size_t vertBytes, int numVerts, int numBones, int numMorphTargets
+)
+{
+    size_t pos = 0;
+    for (int v = 0; v < numVerts; v++) {
+        if (pos + sizeof(skeletorVertex_t) > vertBytes) {
+            return false;
+        }
+        skeletorVertex_t hdrVert;
+        memcpy(&hdrVert, vertData + pos, sizeof(hdrVert));
+        pos += sizeof(skeletorVertex_t);
+
+        if (hdrVert.numMorphs < 0 || hdrVert.numWeights <= 0) {
+            return false;
+        }
+
+        const uint64_t morphBytes  = static_cast<uint64_t>(hdrVert.numMorphs) * sizeof(skeletorMorph_t);
+        const uint64_t weightBytes = static_cast<uint64_t>(hdrVert.numWeights) * sizeof(skelWeight_t);
+        if (morphBytes > vertBytes - pos) {
+            return false;
+        }
+        for (int m = 0; m < hdrVert.numMorphs; m++) {
+            skeletorMorph_t morph;
+            memcpy(&morph, vertData + pos + static_cast<size_t>(m) * sizeof(skeletorMorph_t), sizeof(morph));
+            if (morph.morphIndex < 0 || morph.morphIndex >= numMorphTargets) {
+                return false;
+            }
+        }
+        pos += static_cast<size_t>(morphBytes);
+
+        if (weightBytes > vertBytes - pos) {
+            return false;
+        }
+        for (int w = 0; w < hdrVert.numWeights; w++) {
+            skelWeight_t weight;
+            memcpy(&weight, vertData + pos + static_cast<size_t>(w) * sizeof(skelWeight_t), sizeof(weight));
+            if (weight.boneIndex < 0 || weight.boneIndex >= numBones) {
+                return false;
+            }
+        }
+        pos += static_cast<size_t>(weightBytes);
+    }
+    return pos == vertBytes;
+}
+
+bool TryLoadSkelDiskCache(
+    const char  *path,
+    skelcache_t *cache,
+    uint32_t     sourceFileLen,
+    uint32_t     lodFileLen,
+    uint32_t     sourceFlags,
+    uint64_t     sourceKeyHash
+)
+{
+    const char *baseDir = tiki_cache_detail::GetDiskCacheBaseDir();
+    if (!baseDir || !path || !path[0]) {
+        return false;
+    }
+
+    std::string canonicalPath;
+    tiki_cache_detail::CanonicalizePath(path, canonicalPath);
+    if (canonicalPath.empty()) {
+        return false;
+    }
+
+    const uint64_t pathHash = tiki_cache_detail::Fnv1a64(canonicalPath.data(), canonicalPath.size());
+    char           filePath[MAX_OSPATH];
+    if (!tiki_cache_detail::BuildCacheFilePath(baseDir, "skd", pathHash, "skdbin", filePath, sizeof(filePath))) {
+        return false;
+    }
+
+    std::vector<uint8_t> raw;
+    if (!tiki_cache_detail::ReadWholeOsFile(filePath, raw, sizeof(SkdCacheHeader), SKD_CACHE_MAX_FILE_LEN)) {
+        return false;
+    }
+
+    SkdCacheHeader hdr;
+    memcpy(&hdr, raw.data(), sizeof(hdr));
+
+    if (memcmp(hdr.magic, SKD_CACHE_MAGIC, sizeof(SKD_CACHE_MAGIC)) != 0
+        || hdr.formatVersion != SKD_CACHE_FORMAT_VER || hdr.endianTag != SKD_CACHE_ENDIAN_TAG
+        || hdr.sourceFileLen != sourceFileLen || hdr.lodFileLen != lodFileLen || hdr.sourceFlags != sourceFlags
+        || hdr.sourceKeyHash != sourceKeyHash || hdr.canonicalPathLen != canonicalPath.size()
+        || hdr.numSurfaces <= 0 || hdr.numSurfaces > SKD_CACHE_MAX_SURFACES || hdr.numBones < 0
+        || hdr.numBones > TIKI_MAX_BONES || hdr.numBoxes < 0 || hdr.numBoxes > SKD_CACHE_MAX_BOXES
+        || hdr.numMorphTargets < 0 || hdr.numMorphTargets > SKD_CACHE_MAX_MORPHS || hdr.hasLOD > 1) {
+        return false;
+    }
+
+    const uint64_t lodBytes      = hdr.hasLOD ? static_cast<uint64_t>(sizeof(lodControl_t)) : 0u;
+    const uint64_t boneDescsSize = static_cast<uint64_t>(hdr.numBones) * sizeof(SkdCacheBoneDesc);
+    const uint64_t boxesSize     = static_cast<uint64_t>(hdr.numBoxes) * sizeof(skelHitBox_t);
+    const uint64_t surfDescsSize = static_cast<uint64_t>(hdr.numSurfaces) * sizeof(SkdCacheSurfaceDesc);
+    const uint64_t expectedSize  = static_cast<uint64_t>(sizeof(SkdCacheHeader))
+                                 + static_cast<uint64_t>(hdr.canonicalPathLen) + lodBytes + boneDescsSize
+                                 + static_cast<uint64_t>(hdr.boneNamesBytes) + boxesSize
+                                 + static_cast<uint64_t>(hdr.morphTargetsBytes) + surfDescsSize
+                                 + static_cast<uint64_t>(hdr.surfacesDataBytes);
+    if (expectedSize != static_cast<uint64_t>(raw.size())) {
+        return false;
+    }
+
+    const size_t   crcStart = offsetof(SkdCacheHeader, endianTag);
+    const uint32_t crc      = skeletor_c::ComputeCRC32(raw.data() + crcStart, raw.size() - crcStart);
+    if (crc != hdr.payloadCrc32) {
+        return false;
+    }
+
+    const uint8_t *cursor = raw.data() + sizeof(SkdCacheHeader);
+    if (memcmp(cursor, canonicalPath.data(), canonicalPath.size()) != 0) {
+        return false;
+    }
+    cursor += hdr.canonicalPathLen;
+
+    const uint8_t *lodPtr = NULL;
+    if (hdr.hasLOD) {
+        lodPtr = cursor;
+        cursor += sizeof(lodControl_t);
+    }
+
+    const uint8_t *boneDescsPtr = cursor;
+    cursor += static_cast<size_t>(boneDescsSize);
+
+    const uint8_t *boneNamesPtr = cursor;
+    cursor += hdr.boneNamesBytes;
+
+    const uint8_t *boxesPtr = cursor;
+    cursor += static_cast<size_t>(boxesSize);
+
+    const uint8_t *morphTargetsPtr = cursor;
+    cursor += hdr.morphTargetsBytes;
+
+    const uint8_t *surfDescsPtr = cursor;
+    cursor += static_cast<size_t>(surfDescsSize);
+
+    const uint8_t *surfacesDataPtr = cursor;
+
+    // Validate morph target string table.
+    if (hdr.numMorphTargets == 0) {
+        if (hdr.morphTargetsBytes != 0) {
+            return false;
+        }
+    } else {
+        if (hdr.morphTargetsBytes == 0 || morphTargetsPtr[hdr.morphTargetsBytes - 1] != '\0') {
+            return false;
+        }
+        uint32_t pos = 0;
+        for (int32_t m = 0; m < hdr.numMorphTargets; m++) {
+            if (pos >= hdr.morphTargetsBytes) {
+                return false;
+            }
+            const void *nul = memchr(morphTargetsPtr + pos, '\0', hdr.morphTargetsBytes - pos);
+            if (!nul) {
+                return false;
+            }
+            pos = static_cast<uint32_t>(static_cast<const uint8_t *>(nul) - morphTargetsPtr) + 1u;
+        }
+        if (pos != hdr.morphTargetsBytes) {
+            return false;
+        }
+    }
+
+    // Validate bone descriptors and bone/channel/ref name spans.
+    uint32_t boneNameOff = 0;
+    auto     validateBoneName = [&](bool present, uint16_t len) -> bool {
+        if (!present) {
+            return len == 0;
+        }
+        if (len == 0 || len >= MAX_CHANNEL_NAME
+            || static_cast<uint64_t>(boneNameOff) + len > hdr.boneNamesBytes) {
+            return false;
+        }
+        if (memchr(boneNamesPtr + boneNameOff, '\0', len) != NULL) {
+            return false;
+        }
+        boneNameOff += len;
+        return true;
+    };
+
+    for (int32_t b = 0; b < hdr.numBones; b++) {
+        SkdCacheBoneDesc bd;
+        memcpy(&bd, boneDescsPtr + static_cast<size_t>(b) * sizeof(bd), sizeof(bd));
+        if (!IsValidBoneTypeValue(bd.boneType) || bd.numChannels > 2 || bd.numRefs > 2) {
+            return false;
+        }
+        if (!validateBoneName((bd.flags & SKD_BONE_FLAG_HAS_CHANNEL) != 0, bd.channelNameLen)
+            || !validateBoneName((bd.flags & SKD_BONE_FLAG_HAS_PARENT) != 0, bd.parentNameLen)) {
+            return false;
+        }
+        for (int c = 0; c < 2; c++) {
+            const uint8_t flag = (c == 0) ? SKD_BONE_FLAG_HAS_CHAN0 : SKD_BONE_FLAG_HAS_CHAN1;
+            const bool    used = (c < bd.numChannels) && ((bd.flags & flag) != 0);
+            if ((c >= bd.numChannels) && ((bd.flags & flag) != 0)) {
+                return false;
+            }
+            if (!validateBoneName(used, bd.chanIdxNameLen[c])) {
+                return false;
+            }
+        }
+        for (int r = 0; r < 2; r++) {
+            const uint8_t flag = (r == 0) ? SKD_BONE_FLAG_HAS_REF0 : SKD_BONE_FLAG_HAS_REF1;
+            const bool    used = (r < bd.numRefs) && ((bd.flags & flag) != 0);
+            if ((r >= bd.numRefs) && ((bd.flags & flag) != 0)) {
+                return false;
+            }
+            if (!validateBoneName(used, bd.refIdxNameLen[r])) {
+                return false;
+            }
+        }
+    }
+    if (boneNameOff != hdr.boneNamesBytes) {
+        return false;
+    }
+
+    // Validate all surface descriptors and data spans before allocating engine memory.
+    size_t   nSurfBytes      = 0;
+    uint64_t surfDataCursor  = 0;
+    for (int32_t s = 0; s < hdr.numSurfaces; s++) {
+        SkdCacheSurfaceDesc sd;
+        memcpy(&sd, surfDescsPtr + static_cast<size_t>(s) * sizeof(sd), sizeof(sd));
+        if (sd.numVerts < 0 || sd.numVerts > TIKI_MAX_VERTEXES || sd.numTriangles < 0
+            || sd.numTriangles > TIKI_MAX_TRIANGLES || sd.hasCollapseIndex > 1) {
+            return false;
+        }
+        if (sd.numTriangles > 0 && sd.numVerts <= 0) {
+            return false;
+        }
+        if (sd.numVerts == 0 && sd.vertexBytes != 0) {
+            return false;
+        }
+
+        const uint64_t triBytes       = static_cast<uint64_t>(sd.numTriangles) * 3u * sizeof(skelIndex_t);
+        const uint64_t vertBytes      = static_cast<uint64_t>(sd.vertexBytes);
+        const uint64_t collapseBytes  = static_cast<uint64_t>(sd.numVerts) * sizeof(skelIndex_t);
+        const uint64_t collapseIBytes = sd.hasCollapseIndex ? collapseBytes : 0u;
+        const uint64_t surfTotal      = triBytes + vertBytes + collapseBytes + collapseIBytes;
+        if (surfTotal > hdr.surfacesDataBytes - surfDataCursor) {
+            return false;
+        }
+
+        const uint8_t *surfData = surfacesDataPtr + static_cast<size_t>(surfDataCursor);
+        for (int32_t t = 0; t < sd.numTriangles * 3; t++) {
+            skelIndex_t idx;
+            memcpy(&idx, surfData + static_cast<size_t>(t) * sizeof(skelIndex_t), sizeof(idx));
+            if (idx < 0 || idx >= sd.numVerts) {
+                return false;
+            }
+        }
+
+        const uint8_t *vertData = surfData + static_cast<size_t>(triBytes);
+        if (sd.numVerts > 0
+            && !ValidateSkdSurfaceVerts(vertData, sd.vertexBytes, sd.numVerts, hdr.numBones, hdr.numMorphTargets)) {
+            return false;
+        }
+
+        const uint8_t *collapseData = vertData + static_cast<size_t>(vertBytes);
+        for (int32_t v = 0; v < sd.numVerts; v++) {
+            skelIndex_t idx;
+            memcpy(&idx, collapseData + static_cast<size_t>(v) * sizeof(skelIndex_t), sizeof(idx));
+            if (idx < 0 || idx >= sd.numVerts) {
+                return false;
+            }
+        }
+
+        surfDataCursor += surfTotal;
+
+        nSurfBytes += sizeof(skelSurfaceGame_t);
+        nSurfBytes += static_cast<size_t>(triBytes);
+        nSurfBytes = PAD(nSurfBytes, sizeof(void *));
+        nSurfBytes += static_cast<size_t>(vertBytes);
+        nSurfBytes = PAD(nSurfBytes, sizeof(void *));
+        nSurfBytes += static_cast<size_t>(collapseBytes);
+        if (sd.hasCollapseIndex) {
+            nSurfBytes += static_cast<size_t>(collapseIBytes);
+        }
+        nSurfBytes = PAD(nSurfBytes, alignof(skelSurfaceGame_t));
+    }
+    if (surfDataCursor != hdr.surfacesDataBytes) {
+        return false;
+    }
+
+    const size_t nBoneBytes  = static_cast<size_t>(hdr.numBones) * sizeof(boneData_t);
+    const size_t nBoxBytes   = static_cast<size_t>(hdr.numBoxes) * sizeof(skelHitBox_t);
+    const size_t nMorphBytes = hdr.morphTargetsBytes;
+
+    size_t slabSize = sizeof(skelHeaderGame_t);
+    slabSize += nSurfBytes;
+    slabSize = PAD(slabSize, sizeof(void *));
+    slabSize += nBoneBytes;
+    slabSize = PAD(slabSize, sizeof(void *));
+    slabSize += nBoxBytes;
+    slabSize = PAD(slabSize, sizeof(void *));
+    slabSize += nMorphBytes;
+    slabSize = PAD(slabSize, alignof(int));
+    slabSize += static_cast<size_t>(hdr.numMorphTargets) * sizeof(int);
+
+    if (slabSize > static_cast<size_t>(INT_MAX)) {
+        return false;
+    }
+
+    // Allocate pLOD separately to preserve exact TIKI_FreeSkelCache ownership semantics.
+    lodControl_t *pLOD = NULL;
+    if (hdr.hasLOD) {
+        pLOD = static_cast<lodControl_t *>(TIKI_Alloc(sizeof(lodControl_t)));
+        if (!pLOD) {
+            return false;
+        }
+        memcpy(pLOD, lodPtr, sizeof(lodControl_t));
+    }
+
+    skelHeaderGame_t *pSkel = static_cast<skelHeaderGame_t *>(TIKI_Alloc(slabSize));
+    if (!pSkel) {
+        if (pLOD) {
+            TIKI_Free(pLOD);
+        }
+        return false;
+    }
+
+    byte *startPtr = reinterpret_cast<byte *>(pSkel);
+    byte *ptr      = startPtr + sizeof(skelHeaderGame_t);
+
+    pSkel->version     = hdr.skelVersion;
+    pSkel->scale       = hdr.scale;
+    pSkel->numSurfaces = hdr.numSurfaces;
+    pSkel->numBones    = hdr.numBones;
+    pSkel->pSurfaces   = reinterpret_cast<skelSurfaceGame_t *>(ptr);
+    ptr += nSurfBytes;
+    ptr           = static_cast<byte *>(PADP(ptr, sizeof(void *)));
+    pSkel->pBones = nBoneBytes ? reinterpret_cast<boneData_t *>(ptr) : NULL;
+    ptr += nBoneBytes;
+    ptr             = static_cast<byte *>(PADP(ptr, sizeof(void *)));
+    pSkel->numBoxes = nBoxBytes ? hdr.numBoxes : 0;
+    pSkel->pBoxes   = nBoxBytes ? reinterpret_cast<skelHitBox_t *>(ptr) : NULL;
+    ptr += nBoxBytes;
+    ptr                    = static_cast<byte *>(PADP(ptr, sizeof(void *)));
+    pSkel->pLOD            = pLOD;
+    pSkel->numMorphTargets = nMorphBytes ? hdr.numMorphTargets : 0;
+    pSkel->pMorphTargets   = nMorphBytes ? reinterpret_cast<char *>(ptr) : NULL;
+    ptr += nMorphBytes;
+    pSkel->morphSlots = nullptr;
+
+    if (hdr.numMorphTargets > 0) {
+        memcpy(pSkel->pMorphTargets, morphTargetsPtr, nMorphBytes);
+        ptr             = static_cast<byte *>(PADP(ptr, alignof(int)));
+        int *morphSlots = reinterpret_cast<int *>(ptr);
+        const char *mName = pSkel->pMorphTargets;
+        for (int32_t m = 0; m < hdr.numMorphTargets; m++) {
+            morphSlots[m] = skeletor_c::MorphSlot(mName);
+            mName += strlen(mName) + 1;
+        }
+        pSkel->morphSlots = morphSlots;
+    }
+
+    memcpy(pSkel->name, hdr.skelName, sizeof(pSkel->name));
+    for (int i = 0; i < TIKI_SKEL_LOD_INDEXES; i++) {
+        pSkel->lodIndex[i] = hdr.lodIndex[i];
+    }
+
+    if (nBoxBytes) {
+        memcpy(pSkel->pBoxes, boxesPtr, nBoxBytes);
+    }
+
+    // Reconstruct surfaces (triangles are already post-TIKI_SortLOD).
+    skelSurfaceGame_t *pGameSurf = pSkel->pSurfaces;
+    const uint8_t     *srcSurf   = surfacesDataPtr;
+    for (int32_t s = 0; s < hdr.numSurfaces; s++) {
+        SkdCacheSurfaceDesc sd;
+        memcpy(&sd, surfDescsPtr + static_cast<size_t>(s) * sizeof(sd), sizeof(sd));
+
+        const size_t triBytes      = static_cast<size_t>(sd.numTriangles) * 3u * sizeof(skelIndex_t);
+        const size_t vertBytes     = sd.vertexBytes;
+        const size_t collapseBytes = static_cast<size_t>(sd.numVerts) * sizeof(skelIndex_t);
+
+        byte *gsPtr = reinterpret_cast<byte *>(pGameSurf + 1);
+
+        pGameSurf->ident            = sd.ident;
+        pGameSurf->numTriangles     = sd.numTriangles;
+        pGameSurf->numVerts         = sd.numVerts;
+        pGameSurf->pStaticXyz       = NULL;
+        pGameSurf->pStaticNormal    = NULL;
+        pGameSurf->pStaticTexCoords = NULL;
+        memcpy(pGameSurf->name, sd.name, sizeof(pGameSurf->name));
+
+        if (sd.numTriangles > 0) {
+            pGameSurf->pTriangles = reinterpret_cast<skelIndex_t *>(gsPtr);
+            memcpy(pGameSurf->pTriangles, srcSurf, triBytes);
+        } else {
+            pGameSurf->pTriangles = NULL;
+        }
+        srcSurf += triBytes;
+        gsPtr += triBytes;
+        gsPtr = static_cast<byte *>(PADP(gsPtr, sizeof(void *)));
+
+        pGameSurf->vertexBytes = vertBytes;
+        if (sd.numVerts > 0) {
+            pGameSurf->pVerts = reinterpret_cast<skeletorVertex_t *>(gsPtr);
+            memcpy(pGameSurf->pVerts, srcSurf, vertBytes);
+
+            // Remap mesh-local morph indices to current session renderer morph slots.
+            if (pSkel->numMorphTargets > 0 && pSkel->morphSlots) {
+                byte *vPtr = reinterpret_cast<byte *>(pGameSurf->pVerts);
+                for (int32_t v = 0; v < sd.numVerts; v++) {
+                    skeletorVertex_t *sv = reinterpret_cast<skeletorVertex_t *>(vPtr);
+                    vPtr += sizeof(skeletorVertex_t);
+                    if (sv->numMorphs > 0) {
+                        skeletorMorph_t *sm = reinterpret_cast<skeletorMorph_t *>(vPtr);
+                        for (int m = 0; m < sv->numMorphs; m++) {
+                            sm[m].morphIndex = pSkel->morphSlots[sm[m].morphIndex];
+                        }
+                        vPtr += static_cast<size_t>(sv->numMorphs) * sizeof(skeletorMorph_t);
+                    }
+                    vPtr += static_cast<size_t>(sv->numWeights) * sizeof(skelWeight_t);
+                }
+            }
+        } else {
+            pGameSurf->pVerts = NULL;
+        }
+        srcSurf += vertBytes;
+        gsPtr += vertBytes;
+        gsPtr = static_cast<byte *>(PADP(gsPtr, sizeof(void *)));
+
+        if (sd.numVerts > 0) {
+            pGameSurf->pCollapse = reinterpret_cast<skelIndex_t *>(gsPtr);
+            memcpy(pGameSurf->pCollapse, srcSurf, collapseBytes);
+            srcSurf += collapseBytes;
+            gsPtr += collapseBytes;
+
+            if (sd.hasCollapseIndex) {
+                pGameSurf->pCollapseIndex = reinterpret_cast<skelIndex_t *>(gsPtr);
+                memcpy(pGameSurf->pCollapseIndex, srcSurf, collapseBytes);
+                srcSurf += collapseBytes;
+                gsPtr += collapseBytes;
+            } else {
+                pGameSurf->pCollapseIndex = NULL;
+            }
+        } else {
+            pGameSurf->pCollapse      = NULL;
+            pGameSurf->pCollapseIndex = NULL;
+        }
+
+        if (s != hdr.numSurfaces - 1) {
+            pGameSurf->pNext = static_cast<skelSurfaceGame_t *>(PADP(gsPtr, alignof(skelSurfaceGame_t)));
+            pGameSurf        = pGameSurf->pNext;
+        } else {
+            pGameSurf->pNext = NULL;
+        }
+    }
+
+    // Reconstruct boneData_t with current session channel/bone registrations.
+    uint32_t readNameOff = 0;
+    auto     readBoneName = [&](uint16_t len, char *outBuf) {
+        memcpy(outBuf, boneNamesPtr + readNameOff, len);
+        outBuf[len] = '\0';
+        readNameOff += len;
+    };
+
+    for (int32_t b = 0; b < hdr.numBones; b++) {
+        SkdCacheBoneDesc bd;
+        memcpy(&bd, boneDescsPtr + static_cast<size_t>(b) * sizeof(bd), sizeof(bd));
+
+        boneData_t& dst = pSkel->pBones[b];
+        memset(&dst, 0, sizeof(dst));
+        dst.boneType    = static_cast<boneType_t>(bd.boneType);
+        dst.numChannels = bd.numChannels;
+        dst.numRefs     = bd.numRefs;
+
+        char nameBuf[MAX_CHANNEL_NAME];
+        if (bd.flags & SKD_BONE_FLAG_HAS_CHANNEL) {
+            readBoneName(bd.channelNameLen, nameBuf);
+            dst.channel = static_cast<short int>(skeletor_c::m_boneNames.RegisterChannel(nameBuf));
+        } else {
+            dst.channel = -1;
+        }
+
+        if (bd.flags & SKD_BONE_FLAG_HAS_PARENT) {
+            readBoneName(bd.parentNameLen, nameBuf);
+            dst.parent = static_cast<short int>(skeletor_c::m_boneNames.RegisterChannel(nameBuf));
+        } else {
+            dst.parent = -1;
+        }
+
+        for (int c = 0; c < bd.numChannels; c++) {
+            const uint8_t flag = (c == 0) ? SKD_BONE_FLAG_HAS_CHAN0 : SKD_BONE_FLAG_HAS_CHAN1;
+            if (bd.flags & flag) {
+                readBoneName(bd.chanIdxNameLen[c], nameBuf);
+                dst.channelIndex[c] = static_cast<short int>(skeletor_c::m_channelNames.RegisterChannel(nameBuf));
+                if (dst.channelIndex[c] < 0) {
+                    dst.boneType = SKELBONE_ZERO;
+                }
+            } else {
+                dst.channelIndex[c] = -1;
+            }
+        }
+
+        for (int r = 0; r < bd.numRefs; r++) {
+            const uint8_t flag = (r == 0) ? SKD_BONE_FLAG_HAS_REF0 : SKD_BONE_FLAG_HAS_REF1;
+            if (bd.flags & flag) {
+                readBoneName(bd.refIdxNameLen[r], nameBuf);
+                dst.refIndex[r] = static_cast<short int>(skeletor_c::m_boneNames.RegisterChannel(nameBuf));
+            } else {
+                dst.refIndex[r] = -1;
+            }
+        }
+
+        dst.offset[0] = bd.offset[0];
+        dst.offset[1] = bd.offset[1];
+        dst.offset[2] = bd.offset[2];
+        dst.length    = bd.length;
+        dst.weight    = bd.weight;
+        dst.bendRatio = bd.bendRatio;
+        dst.bendMax   = bd.bendMax;
+        dst.spinRatio = bd.spinRatio;
+    }
+
+    memset(cache, 0, sizeof(skelcache_t));
+    Q_strncpyz(cache->path, path, sizeof(cache->path));
+    cache->skel = pSkel;
+    cache->size = slabSize;
+    cache_numskel++;
+    if (cache >= skelcache && cache < skelcache + TIKI_MAX_SKELCACHE) {
+        const int idx = static_cast<int>(cache - skelcache);
+        SkelHashInsert(idx);
+        s_skelStandby[idx] = false;
+    }
+
+    return true;
+}
+
+void SaveSkelDiskCache(
+    const skelcache_t *cache,
+    const char        *path,
+    uint32_t           sourceFileLen,
+    uint32_t           lodFileLen,
+    uint32_t           sourceFlags,
+    uint64_t           sourceKeyHash
+)
+{
+    const char *baseDir = tiki_cache_detail::GetDiskCacheBaseDir();
+    if (!baseDir || !cache || !cache->skel || !path || !path[0]) {
+        return;
+    }
+
+    const skelHeaderGame_t *pSkel = cache->skel;
+    if (pSkel->numSurfaces <= 0 || pSkel->numSurfaces > SKD_CACHE_MAX_SURFACES || pSkel->numBones < 0
+        || pSkel->numBones > TIKI_MAX_BONES || pSkel->numBoxes < 0 || pSkel->numBoxes > SKD_CACHE_MAX_BOXES
+        || pSkel->numMorphTargets < 0 || pSkel->numMorphTargets > SKD_CACHE_MAX_MORPHS) {
+        return;
+    }
+
+    std::string canonicalPath;
+    tiki_cache_detail::CanonicalizePath(path, canonicalPath);
+    if (canonicalPath.empty() || canonicalPath.size() > 4096) {
+        return;
+    }
+
+    // Measure morph target string table.
+    uint32_t morphTargetsBytes = 0;
+    if (pSkel->numMorphTargets > 0) {
+        if (!pSkel->pMorphTargets || !pSkel->morphSlots) {
+            return;
+        }
+        const char *mName = pSkel->pMorphTargets;
+        for (int m = 0; m < pSkel->numMorphTargets; m++) {
+            const size_t bytes = strlen(mName) + 1;
+            if (morphTargetsBytes + bytes > SKD_CACHE_MAX_FILE_LEN) {
+                return;
+            }
+            morphTargetsBytes += static_cast<uint32_t>(bytes);
+            mName += bytes;
+        }
+    }
+
+    // Serialize bones by channel/bone string names so cache is session-independent.
+    std::vector<SkdCacheBoneDesc> boneDescs(static_cast<size_t>(pSkel->numBones));
+    std::vector<uint8_t>          boneNamesBlob;
+    boneNamesBlob.reserve(static_cast<size_t>(pSkel->numBones) * 32u);
+
+    auto appendBoneTableName = [&](ChannelNameTable& table, int idx, uint16_t& outLen) -> bool {
+        if (idx < 0 || idx >= table.NumChannels()) {
+            return false;
+        }
+        const char *s = table.FindName(idx);
+        if (!s || !s[0]) {
+            return false;
+        }
+        const size_t len = strlen(s);
+        if (len >= MAX_CHANNEL_NAME) {
+            return false;
+        }
+        outLen = static_cast<uint16_t>(len);
+        boneNamesBlob.insert(boneNamesBlob.end(), reinterpret_cast<const uint8_t *>(s),
+                             reinterpret_cast<const uint8_t *>(s) + len);
+        return true;
+    };
+
+    for (int b = 0; b < pSkel->numBones; b++) {
+        const boneData_t& src = pSkel->pBones[b];
+        SkdCacheBoneDesc& dst = boneDescs[static_cast<size_t>(b)];
+        memset(&dst, 0, sizeof(dst));
+
+        if (!IsValidBoneTypeValue(static_cast<int32_t>(src.boneType)) || src.numChannels < 0 || src.numChannels > 2
+            || src.numRefs < 0 || src.numRefs > 2) {
+            return;
+        }
+
+        dst.boneType    = static_cast<int32_t>(src.boneType);
+        dst.numChannels = static_cast<uint8_t>(src.numChannels);
+        dst.numRefs     = static_cast<uint8_t>(src.numRefs);
+
+        if (src.channel >= 0) {
+            if (!appendBoneTableName(skeletor_c::m_boneNames, src.channel, dst.channelNameLen)) {
+                return;
+            }
+            dst.flags |= SKD_BONE_FLAG_HAS_CHANNEL;
+        }
+        if (src.parent >= 0) {
+            if (!appendBoneTableName(skeletor_c::m_boneNames, src.parent, dst.parentNameLen)) {
+                return;
+            }
+            dst.flags |= SKD_BONE_FLAG_HAS_PARENT;
+        }
+        for (int c = 0; c < src.numChannels; c++) {
+            if (src.channelIndex[c] >= 0) {
+                if (!appendBoneTableName(skeletor_c::m_channelNames, src.channelIndex[c], dst.chanIdxNameLen[c])) {
+                    return;
+                }
+                dst.flags |= (c == 0) ? SKD_BONE_FLAG_HAS_CHAN0 : SKD_BONE_FLAG_HAS_CHAN1;
+            }
+        }
+        for (int r = 0; r < src.numRefs; r++) {
+            if (src.refIndex[r] >= 0) {
+                if (!appendBoneTableName(skeletor_c::m_boneNames, src.refIndex[r], dst.refIdxNameLen[r])) {
+                    return;
+                }
+                dst.flags |= (r == 0) ? SKD_BONE_FLAG_HAS_REF0 : SKD_BONE_FLAG_HAS_REF1;
+            }
+        }
+
+        dst.offset[0] = src.offset[0];
+        dst.offset[1] = src.offset[1];
+        dst.offset[2] = src.offset[2];
+        dst.length    = src.length;
+        dst.weight    = src.weight;
+        dst.bendRatio = src.bendRatio;
+        dst.bendMax   = src.bendMax;
+        dst.spinRatio = src.spinRatio;
+    }
+
+    // Collect surface descriptors and measure surface payload size.
+    std::vector<SkdCacheSurfaceDesc> surfDescs(static_cast<size_t>(pSkel->numSurfaces));
+    uint64_t                         surfacesDataBytes = 0;
+    const skelSurfaceGame_t         *pSurf             = pSkel->pSurfaces;
+    for (int s = 0; s < pSkel->numSurfaces; s++) {
+        if (!pSurf) {
+            return;
+        }
+        if (pSurf->numVerts < 0 || pSurf->numVerts > TIKI_MAX_VERTEXES || pSurf->numTriangles < 0
+            || pSurf->numTriangles > TIKI_MAX_TRIANGLES) {
+            return;
+        }
+        if (pSurf->numTriangles > 0 && (!pSurf->pTriangles || pSurf->numVerts <= 0)) {
+            return;
+        }
+        if (pSurf->numVerts > 0 && (!pSurf->pVerts || !pSurf->pCollapse)) {
+            return;
+        }
+
+        SkdCacheSurfaceDesc& sd = surfDescs[static_cast<size_t>(s)];
+        memset(&sd, 0, sizeof(sd));
+        sd.ident            = pSurf->ident;
+        memcpy(sd.name, pSurf->name, sizeof(sd.name));
+        sd.numTriangles     = pSurf->numTriangles;
+        sd.numVerts         = pSurf->numVerts;
+        sd.vertexBytes      = static_cast<uint32_t>(pSurf->numVerts > 0 ? pSurf->vertexBytes : 0u);
+        sd.hasCollapseIndex = (pSurf->numVerts > 0 && pSurf->pCollapseIndex != NULL) ? 1u : 0u;
+
+        surfacesDataBytes += static_cast<uint64_t>(sd.numTriangles) * 3u * sizeof(skelIndex_t);
+        surfacesDataBytes += sd.vertexBytes;
+        surfacesDataBytes += static_cast<uint64_t>(sd.numVerts) * sizeof(skelIndex_t);
+        if (sd.hasCollapseIndex) {
+            surfacesDataBytes += static_cast<uint64_t>(sd.numVerts) * sizeof(skelIndex_t);
+        }
+        if (surfacesDataBytes > SKD_CACHE_MAX_FILE_LEN) {
+            return;
+        }
+        pSurf = pSurf->pNext;
+    }
+
+    const uint8_t  hasLOD        = (pSkel->pLOD != NULL) ? 1u : 0u;
+    const uint64_t lodBytes      = hasLOD ? static_cast<uint64_t>(sizeof(lodControl_t)) : 0u;
+    const uint64_t boneDescsSize = static_cast<uint64_t>(boneDescs.size()) * sizeof(SkdCacheBoneDesc);
+    const uint64_t boxesSize     = static_cast<uint64_t>(pSkel->numBoxes) * sizeof(skelHitBox_t);
+    const uint64_t surfDescsSize = static_cast<uint64_t>(surfDescs.size()) * sizeof(SkdCacheSurfaceDesc);
+    const uint64_t totalSize     = static_cast<uint64_t>(sizeof(SkdCacheHeader))
+                                 + static_cast<uint64_t>(canonicalPath.size()) + lodBytes + boneDescsSize
+                                 + static_cast<uint64_t>(boneNamesBlob.size()) + boxesSize
+                                 + static_cast<uint64_t>(morphTargetsBytes) + surfDescsSize + surfacesDataBytes;
+    if (totalSize > SKD_CACHE_MAX_FILE_LEN) {
+        return;
+    }
+
+    if (!EnsureSkdCacheDirCached(baseDir)) {
+        return;
+    }
+
+    std::vector<uint8_t> out(static_cast<size_t>(totalSize), 0);
+
+    SkdCacheHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, SKD_CACHE_MAGIC, sizeof(SKD_CACHE_MAGIC));
+    hdr.formatVersion     = SKD_CACHE_FORMAT_VER;
+    hdr.endianTag         = SKD_CACHE_ENDIAN_TAG;
+    hdr.sourceFileLen     = sourceFileLen;
+    hdr.lodFileLen        = lodFileLen;
+    hdr.sourceFlags       = sourceFlags;
+    hdr.sourceKeyHash     = sourceKeyHash;
+    hdr.canonicalPathLen  = static_cast<uint32_t>(canonicalPath.size());
+    hdr.skelVersion       = pSkel->version;
+    hdr.scale             = pSkel->scale;
+    hdr.numSurfaces       = pSkel->numSurfaces;
+    hdr.numBones          = pSkel->numBones;
+    hdr.numBoxes          = pSkel->numBoxes;
+    hdr.numMorphTargets   = pSkel->numMorphTargets;
+    hdr.morphTargetsBytes = morphTargetsBytes;
+    hdr.boneNamesBytes    = static_cast<uint32_t>(boneNamesBlob.size());
+    hdr.surfacesDataBytes = static_cast<uint32_t>(surfacesDataBytes);
+    hdr.hasLOD            = hasLOD;
+    for (int i = 0; i < TIKI_SKEL_LOD_INDEXES; i++) {
+        hdr.lodIndex[i] = pSkel->lodIndex[i];
+    }
+    memcpy(hdr.skelName, pSkel->name, sizeof(hdr.skelName));
+
+    uint8_t *dst = out.data() + sizeof(SkdCacheHeader);
+    memcpy(dst, canonicalPath.data(), canonicalPath.size());
+    dst += canonicalPath.size();
+
+    if (hasLOD) {
+        memcpy(dst, pSkel->pLOD, sizeof(lodControl_t));
+        dst += sizeof(lodControl_t);
+    }
+
+    if (!boneDescs.empty()) {
+        memcpy(dst, boneDescs.data(), static_cast<size_t>(boneDescsSize));
+        dst += static_cast<size_t>(boneDescsSize);
+    }
+
+    if (!boneNamesBlob.empty()) {
+        memcpy(dst, boneNamesBlob.data(), boneNamesBlob.size());
+        dst += boneNamesBlob.size();
+    }
+
+    if (boxesSize > 0 && pSkel->pBoxes) {
+        memcpy(dst, pSkel->pBoxes, static_cast<size_t>(boxesSize));
+        dst += static_cast<size_t>(boxesSize);
+    }
+
+    if (morphTargetsBytes > 0 && pSkel->pMorphTargets) {
+        memcpy(dst, pSkel->pMorphTargets, morphTargetsBytes);
+        dst += morphTargetsBytes;
+    }
+
+    if (!surfDescs.empty()) {
+        memcpy(dst, surfDescs.data(), static_cast<size_t>(surfDescsSize));
+        dst += static_cast<size_t>(surfDescsSize);
+    }
+
+    pSurf = pSkel->pSurfaces;
+    for (int s = 0; s < pSkel->numSurfaces; s++, pSurf = pSurf->pNext) {
+        const SkdCacheSurfaceDesc& sd       = surfDescs[static_cast<size_t>(s)];
+        const size_t               triBytes = static_cast<size_t>(sd.numTriangles) * 3u * sizeof(skelIndex_t);
+        if (triBytes > 0) {
+            memcpy(dst, pSurf->pTriangles, triBytes);
+            dst += triBytes;
+        }
+        if (sd.vertexBytes > 0) {
+            uint8_t *vertDst = dst;
+            memcpy(vertDst, pSurf->pVerts, sd.vertexBytes);
+
+            // Convert session-global morphSlots back to mesh-local target indices before saving.
+            if (pSkel->numMorphTargets > 0 && pSkel->morphSlots) {
+                uint8_t *vPtr = vertDst;
+                for (int v = 0; v < sd.numVerts; v++) {
+                    skeletorVertex_t sv;
+                    memcpy(&sv, vPtr, sizeof(sv));
+                    vPtr += sizeof(skeletorVertex_t);
+                    for (int m = 0; m < sv.numMorphs; m++) {
+                        skeletorMorph_t sm;
+                        memcpy(&sm, vPtr, sizeof(sm));
+                        int localIdx = -1;
+                        for (int t = 0; t < pSkel->numMorphTargets; t++) {
+                            if (pSkel->morphSlots[t] == sm.morphIndex) {
+                                localIdx = t;
+                                break;
+                            }
+                        }
+                        if (localIdx < 0) {
+                            return;
+                        }
+                        sm.morphIndex = localIdx;
+                        memcpy(vPtr, &sm, sizeof(sm));
+                        vPtr += sizeof(skeletorMorph_t);
+                    }
+                    vPtr += static_cast<size_t>(sv.numWeights) * sizeof(skelWeight_t);
+                }
+            }
+            dst += sd.vertexBytes;
+        }
+        if (sd.numVerts > 0) {
+            const size_t collapseBytes = static_cast<size_t>(sd.numVerts) * sizeof(skelIndex_t);
+            memcpy(dst, pSurf->pCollapse, collapseBytes);
+            dst += collapseBytes;
+            if (sd.hasCollapseIndex) {
+                memcpy(dst, pSurf->pCollapseIndex, collapseBytes);
+                dst += collapseBytes;
+            }
+        }
+    }
+
+    memcpy(out.data(), &hdr, sizeof(hdr));
+    const size_t crcStart = offsetof(SkdCacheHeader, endianTag);
+    hdr.payloadCrc32      = skeletor_c::ComputeCRC32(out.data() + crcStart, out.size() - crcStart);
+    memcpy(out.data(), &hdr, sizeof(hdr));
+
+    const uint64_t pathHash = tiki_cache_detail::Fnv1a64(canonicalPath.data(), canonicalPath.size());
+    char           finalPath[MAX_OSPATH];
+    if (!tiki_cache_detail::BuildCacheFilePath(baseDir, "skd", pathHash, "skdbin", finalPath, sizeof(finalPath))) {
+        return;
+    }
+
+    tiki_cache_detail::WriteCacheFileAtomic(finalPath, out.data(), out.size());
+}
+
+} // namespace
 
 /*
 ===============
@@ -484,55 +1612,188 @@ TIKI_SortLOD
 void TIKI_SortLOD(skelHeaderGame_t *skelmodel)
 {
     skelSurfaceGame_t *surf;
-    int                render_count;
-    int                nTriVerts;
-    int                i;
-    int                collapse[TIKI_MAX_VERTEXES];
-    int                iTemp;
+    int16_t            parent[TIKI_MAX_VERTEXES];
+    int16_t            root[TIKI_MAX_VERTEXES];
+    int16_t            depth[TIKI_MAX_VERTEXES];
+    int16_t            step[TIKI_MAX_VERTEXES];
+    int16_t            up[10][TIKI_MAX_VERTEXES];
+    int16_t            triBucket[TIKI_MAX_TRIANGLES];
+    int                bucketCount[TIKI_MAX_VERTEXES + 2];
+    int                bucketOffset[TIKI_MAX_VERTEXES + 2];
+    skelIndex_t        sortedTris[TIKI_MAX_TRIANGLES * 3];
 
     for (surf = skelmodel->pSurfaces; surf != NULL; surf = surf->pNext) {
-        for (i = 0; i < surf->numVerts; i++) {
-            collapse[i] = i;
+        const int numVerts = surf->numVerts;
+        const int numTris  = surf->numTriangles;
+
+        if (numVerts <= 2 || numTris <= 0 || !surf->pCollapse || !surf->pCollapseIndex || !surf->pTriangles) {
+            continue;
         }
 
-        render_count = surf->numTriangles * 3;
+        if (numVerts > TIKI_MAX_VERTEXES || numTris > TIKI_MAX_TRIANGLES) {
+            continue;
+        }
 
-        nTriVerts = surf->numVerts - 1;
+        // Validate that pCollapse forms a downward forest (pCollapse[v] <= v for v >= 1)
+        // and compute tree roots and depths in O(V). Vertex 0 is never collapsed in the
+        // reference loop (which only collapses indices >= 1), so vertex 0 is always a root.
+        bool isValidForest = true;
+        int  maxDepth      = 0;
+        parent[0]          = 0;
+        root[0]            = 0;
+        depth[0]           = 0;
+
+        for (int v = 1; v < numVerts; v++) {
+            const int p = surf->pCollapse[v];
+            if (p < 0 || p > v) {
+                isValidForest = false;
+                break;
+            }
+            if (p == v) {
+                parent[v] = (int16_t)v;
+                root[v]   = (int16_t)v;
+                depth[v]  = 0;
+            } else {
+                parent[v] = (int16_t)p;
+                root[v]   = root[p];
+                depth[v]  = (int16_t)(depth[p] + 1);
+                if (depth[v] > maxDepth) {
+                    maxDepth = depth[v];
+                }
+            }
+        }
+
+        if (!isValidForest) {
+            TIKI_SortLOD_Fallback(surf);
+            continue;
+        }
+
+        // Partition vertices into collapse groups matching the reference loop's exact cutoffs.
+        // Bucket 0 is reserved for already-degenerate input triangles (a==b || b==c || c==a).
+        // Group 0 collapses first (step = 1), group numGroups-1 collapses last (step = numGroups),
+        // and vertices strictly below the final cutoff never collapse (step = numGroups + 1).
+        int numGroups = 0;
+        int nTriVerts = numVerts - 1;
         while (nTriVerts > 1) {
+            int i;
             for (i = nTriVerts; i > 1; i--) {
                 if (surf->pCollapseIndex[i - 1] != surf->pCollapseIndex[i]) {
                     break;
                 }
             }
-
-            nTriVerts = i - 1;
-            for (; i < surf->numVerts; i++) {
-                collapse[i] = collapse[surf->pCollapse[i]];
+            const int16_t groupBucket = (int16_t)(numGroups + 1);
+            for (int v = i; v <= nTriVerts; v++) {
+                step[v] = groupBucket;
             }
+            numGroups++;
+            nTriVerts = i - 1;
+        }
+        const int maxBucket = numGroups + 1;
+        for (int v = 0; v <= nTriVerts; v++) {
+            step[v] = (int16_t)maxBucket;
+        }
 
-            i = 0;
-            while (i < render_count) {
-                if (collapse[surf->pTriangles[i]] != collapse[surf->pTriangles[i + 1]]
-                    && collapse[surf->pTriangles[i + 1]] != collapse[surf->pTriangles[i + 2]]
-                    && collapse[surf->pTriangles[i + 2]] != collapse[surf->pTriangles[i]]) {
-                    i += 3;
-                } else {
-                    render_count -= 3;
-
-                    iTemp                          = surf->pTriangles[i];
-                    surf->pTriangles[i]            = surf->pTriangles[render_count];
-                    surf->pTriangles[render_count] = iTemp;
-
-                    iTemp                              = surf->pTriangles[i + 1];
-                    surf->pTriangles[i + 1]            = surf->pTriangles[render_count + 1];
-                    surf->pTriangles[render_count + 1] = iTemp;
-
-                    iTemp                              = surf->pTriangles[i + 2];
-                    surf->pTriangles[i + 2]            = surf->pTriangles[render_count + 2];
-                    surf->pTriangles[render_count + 2] = iTemp;
-                }
+        // Build binary-lifting table only up to floor(log2(maxDepth)).
+        int maxLog = 0;
+        while ((1 << (maxLog + 1)) <= maxDepth) {
+            maxLog++;
+        }
+        memcpy(up[0], parent, (size_t)numVerts * sizeof(int16_t));
+        for (int k = 1; k <= maxLog; k++) {
+            const int16_t *prev = up[k - 1];
+            int16_t       *curr = up[k];
+            for (int v = 0; v < numVerts; v++) {
+                curr[v] = prev[prev[v]];
             }
         }
+
+        // Exact bucket at which collapse[u] == collapse[v] first occurs:
+        //   0            : already equal (u == v)
+        //   1..numGroups : collapses in group (bucket - 1)
+        //   maxBucket    : never collapses
+        auto pairCollapseStep = [&](int u, int v) -> int {
+            if (u == v) {
+                return 0;
+            }
+            if (root[u] != root[v]) {
+                return maxBucket;
+            }
+            if (depth[u] < depth[v]) {
+                int tmp = u;
+                u       = v;
+                v       = tmp;
+            }
+            int diff = depth[u] - depth[v];
+            if (diff > 0) {
+                int lift = diff - 1;
+                for (int k = 0; lift > 0; k++, lift >>= 1) {
+                    if (lift & 1) {
+                        u = up[k][u];
+                    }
+                }
+                if (parent[u] == v) {
+                    return step[u];
+                }
+                u = parent[u];
+            }
+            for (int k = maxLog; k >= 0; k--) {
+                if (up[k][u] != up[k][v]) {
+                    u = up[k][u];
+                    v = up[k][v];
+                }
+            }
+            return step[u < v ? u : v];
+        };
+
+        // Single O(T) pass to classify each triangle into its exact collapse-group bucket.
+        memset(bucketCount, 0, (size_t)(maxBucket + 1) * sizeof(int));
+        const skelIndex_t *tris = surf->pTriangles;
+        for (int t = 0; t < numTris; t++) {
+            const int a = tris[t * 3 + 0];
+            const int b = tris[t * 3 + 1];
+            const int c = tris[t * 3 + 2];
+
+            int s;
+            if ((unsigned)a >= (unsigned)numVerts || (unsigned)b >= (unsigned)numVerts
+                || (unsigned)c >= (unsigned)numVerts) {
+                s = 0;
+            } else {
+                s = pairCollapseStep(a, b);
+                if (s > 0) {
+                    const int s2 = pairCollapseStep(b, c);
+                    if (s2 < s) {
+                        s = s2;
+                    }
+                    if (s > 0) {
+                        const int s3 = pairCollapseStep(c, a);
+                        if (s3 < s) {
+                            s = s3;
+                        }
+                    }
+                }
+            }
+
+            triBucket[t] = (int16_t)s;
+            bucketCount[s]++;
+        }
+
+        // Prefix sums: non-collapsing triangles (maxBucket) first, earliest-collapsed
+        // triangles (bucket 1) near the end, and already-degenerate triangles (bucket 0)
+        // last, matching the renderer's early-break LOD invariant at every cutoff.
+        int offset = 0;
+        for (int b = maxBucket; b >= 0; b--) {
+            bucketOffset[b] = offset;
+            offset += bucketCount[b];
+        }
+
+        for (int t = 0; t < numTris; t++) {
+            const int dst       = bucketOffset[triBucket[t]]++ * 3;
+            sortedTris[dst + 0] = tris[t * 3 + 0];
+            sortedTris[dst + 1] = tris[t * 3 + 1];
+            sortedTris[dst + 2] = tris[t * 3 + 2];
+        }
+
+        memcpy(surf->pTriangles, sortedTris, (size_t)numTris * 3 * sizeof(skelIndex_t));
     }
 }
 
@@ -717,23 +1978,63 @@ qboolean TIKI_LoadSKB(const char *path, skelcache_t *cache)
     skelSurface_t *surf;
     int            version;
     unsigned int   header;
-    int            length;
-    char          *buf;
+    int            length        = 0;
+    char          *buf           = NULL;
     int            totalVerts;
     int            newLength;
     skelHeader_t  *newHeader;
     skelSurface_t *oldSurf;
     skelSurface_t *newSurf;
+    bool           useDiskCache  = (tiki_cache_detail::GetDiskCacheBaseDir() != NULL);
+    uint32_t       sourceFlags   = 0;
+    uint64_t       sourceKeyHash = 0;
 
-    length = TIKI_ReadFileEx(path, (void **)&buf, true);
-    if (length < 0) {
-        TIKI_DPrintf("Tiki:LoadAnim Couldn't load %s\n", path);
-        return qfalse;
+    if (useDiskCache) {
+        const bool isLoose = TIKI_ProbeLooseFile(path, NULL, NULL) || (FS_FileIsInPAK(path, NULL) != 1);
+        if (!isLoose) {
+            const int probeLen = TIKI_ReadFileEx(path, NULL, qtrue);
+            if (probeLen < 0) {
+                TIKI_DPrintf("Tiki:LoadAnim Couldn't load %s\n", path);
+                return qfalse;
+            }
+            if (probeLen < 8) {
+                return qfalse;
+            }
+            sourceFlags   = 0u;
+            sourceKeyHash = TIKI_GetSessionManifestHash();
+            if (TryLoadSkelDiskCache(path, cache, static_cast<uint32_t>(probeLen), 0u, sourceFlags, sourceKeyHash)) {
+                return qtrue;
+            }
+        } else {
+            length = TIKI_ReadFileEx(path, (void **)&buf, true);
+            if (length < 0) {
+                TIKI_DPrintf("Tiki:LoadAnim Couldn't load %s\n", path);
+                return qfalse;
+            }
+            if (length < 8) {
+                TIKI_FreeFile(buf);
+                return qfalse;
+            }
+            sourceFlags   = SKD_SRC_FLAG_LOOSE;
+            sourceKeyHash = HashLooseBuffer(14695981039346656037ULL, buf, static_cast<size_t>(length));
+            if (TryLoadSkelDiskCache(path, cache, static_cast<uint32_t>(length), 0u, sourceFlags, sourceKeyHash)) {
+                TIKI_FreeFile(buf);
+                return qtrue;
+            }
+        }
     }
 
-    if (length < 8) {
-        TIKI_FreeFile(buf);
-        return qfalse;
+    if (!buf) {
+        length = TIKI_ReadFileEx(path, (void **)&buf, true);
+        if (length < 0) {
+            TIKI_DPrintf("Tiki:LoadAnim Couldn't load %s\n", path);
+            return qfalse;
+        }
+
+        if (length < 8) {
+            TIKI_FreeFile(buf);
+            return qfalse;
+        }
     }
     pheader = (skelHeader_t *)TIKI_Alloc(length);
     memcpy(pheader, buf, length);
@@ -860,6 +2161,15 @@ qboolean TIKI_LoadSKB(const char *path, skelcache_t *cache)
     TIKI_CacheFileSkel(newHeader, cache, length + newLength);
     TIKI_Free(newHeader);
     cache_numskel++;
+    if (cache >= skelcache && cache < skelcache + TIKI_MAX_SKELCACHE) {
+        const int idx = (int)(cache - skelcache);
+        SkelHashInsert(idx);
+        s_skelStandby[idx] = false;
+    }
+
+    if (useDiskCache) {
+        SaveSkelDiskCache(cache, path, static_cast<uint32_t>(length), 0u, sourceFlags, sourceKeyHash);
+    }
 
     return qtrue;
 }
@@ -1001,20 +2311,101 @@ TIKI_LoadSKD
 */
 qboolean TIKI_LoadSKD(const char *path, skelcache_t *cache)
 {
-    skelHeader_t  *pheader;
-    int            version;
-    unsigned int   header;
-    int            length;
+    skelHeader_t *pheader = NULL;
+    int           version;
+    unsigned int  header;
+    int           length        = 0;
+    bool          useDiskCache  = (tiki_cache_detail::GetDiskCacheBaseDir() != NULL);
+    uint32_t      lodFileLen    = 0;
+    uint32_t      sourceFlags   = SKD_SRC_FLAG_IS_SKD;
+    uint64_t      sourceKeyHash = 0;
 
-    length = TIKI_ReadFileEx(path, (void **)&pheader, qtrue);
-    if (length < 0) {
-        TIKI_DPrintf("Tiki:LoadAnim Couldn't load %s\n", path);
-        return qfalse;
+    if (useDiskCache) {
+        char       pathLOD[256];
+        const bool hasLodPath   = BuildLodPath(path, pathLOD, sizeof(pathLOD));
+        const bool skelHasLoose = TIKI_ProbeLooseFile(path, NULL, NULL);
+        const bool skelInPak    = (FS_FileIsInPAK(path, NULL) == 1);
+        const bool skelIsLoose  = skelHasLoose || !skelInPak;
+        const bool lodHasLoose  = hasLodPath && TIKI_ProbeLooseFile(pathLOD, NULL, NULL);
+        const bool lodInPak     = hasLodPath && (FS_FileIsInPAK(pathLOD, NULL) == 1);
+
+        if (!skelIsLoose && !lodHasLoose) {
+            const int probeLen = TIKI_ReadFileEx(path, NULL, qtrue);
+            if (probeLen < 0) {
+                TIKI_DPrintf("Tiki:LoadAnim Couldn't load %s\n", path);
+                return qfalse;
+            }
+            if (probeLen < 8) {
+                return qfalse;
+            }
+            if (lodInPak) {
+                const int lodProbe = TIKI_ReadFileEx(pathLOD, NULL, qtrue);
+                if (lodProbe > 0) {
+                    lodFileLen = static_cast<uint32_t>(lodProbe);
+                }
+            }
+            sourceFlags = SKD_SRC_FLAG_IS_SKD
+                        | ((lodFileLen == static_cast<uint32_t>(sizeof(lodControl_t))) ? SKD_SRC_FLAG_HAS_LOD : 0u);
+            sourceKeyHash = TIKI_GetSessionManifestHash();
+            if (TryLoadSkelDiskCache(
+                    path, cache, static_cast<uint32_t>(probeLen), lodFileLen, sourceFlags, sourceKeyHash
+                )) {
+                return qtrue;
+            }
+        } else {
+            length = TIKI_ReadFileEx(path, (void **)&pheader, qtrue);
+            if (length < 0) {
+                TIKI_DPrintf("Tiki:LoadAnim Couldn't load %s\n", path);
+                return qfalse;
+            }
+            if (length < 8) {
+                TIKI_FreeFile(pheader);
+                return qfalse;
+            }
+
+            sourceKeyHash = HashLooseBuffer(14695981039346656037ULL, pheader, static_cast<size_t>(length));
+            if (hasLodPath) {
+                if (lodHasLoose) {
+                    void     *lodBuf = NULL;
+                    const int lodLen = TIKI_ReadFileEx(pathLOD, &lodBuf, qtrue);
+                    if (lodLen > 0) {
+                        lodFileLen    = static_cast<uint32_t>(lodLen);
+                        sourceKeyHash = HashLooseBuffer(sourceKeyHash, lodBuf, static_cast<size_t>(lodLen));
+                    }
+                    if (lodLen >= 0 && lodBuf) {
+                        TIKI_FreeFile(lodBuf);
+                    }
+                } else if (lodInPak) {
+                    const int lodProbe = TIKI_ReadFileEx(pathLOD, NULL, qtrue);
+                    if (lodProbe > 0) {
+                        lodFileLen = static_cast<uint32_t>(lodProbe);
+                        const uint64_t pakHash = TIKI_GetSessionManifestHash();
+                        sourceKeyHash = tiki_cache_detail::Fnv1a64Update(sourceKeyHash, &pakHash, sizeof(pakHash));
+                    }
+                }
+            }
+            sourceFlags = SKD_SRC_FLAG_IS_SKD | SKD_SRC_FLAG_LOOSE
+                        | ((lodFileLen == static_cast<uint32_t>(sizeof(lodControl_t))) ? SKD_SRC_FLAG_HAS_LOD : 0u);
+            if (TryLoadSkelDiskCache(
+                    path, cache, static_cast<uint32_t>(length), lodFileLen, sourceFlags, sourceKeyHash
+                )) {
+                TIKI_FreeFile(pheader);
+                return qtrue;
+            }
+        }
     }
 
-    if (length < 8) {
-        TIKI_FreeFile(pheader);
-        return qfalse;
+    if (!pheader) {
+        length = TIKI_ReadFileEx(path, (void **)&pheader, qtrue);
+        if (length < 0) {
+            TIKI_DPrintf("Tiki:LoadAnim Couldn't load %s\n", path);
+            return qfalse;
+        }
+
+        if (length < 8) {
+            TIKI_FreeFile(pheader);
+            return qfalse;
+        }
     }
 
     memset(cache, 0, sizeof(skelcache_t));
@@ -1047,10 +2438,19 @@ qboolean TIKI_LoadSKD(const char *path, skelcache_t *cache)
     TIKI_CacheFileSkel(pheader, cache, length);
     TIKI_FreeFile(pheader);
     cache_numskel++;
+    if (cache >= skelcache && cache < skelcache + TIKI_MAX_SKELCACHE) {
+        const int idx = (int)(cache - skelcache);
+        SkelHashInsert(idx);
+        s_skelStandby[idx] = false;
+    }
 
     // Get the lod file associated with the skeleton
     GetLODFile(cache);
     TIKI_SortLOD(cache->skel);
+
+    if (useDiskCache) {
+        SaveSkelDiskCache(cache, path, static_cast<uint32_t>(length), lodFileLen, sourceFlags, sourceKeyHash);
+    }
 
     return true;
 }
@@ -1072,10 +2472,9 @@ TIKI_GetSkelCache
 */
 int TIKI_GetSkelCache(skelHeaderGame_t *pSkel)
 {
-    for (int index = 0; index < cache_maxskel; index++) {
-        if (skelcache[index].skel == pSkel) {
-            return index;
-        }
+    skelcache_t *cache = TIKI_FindSkelByHeader(pSkel);
+    if (cache) {
+        return (int)(cache - skelcache);
     }
 
     return -1;
@@ -1088,7 +2487,7 @@ TIKI_FreeSkel
 */
 void TIKI_FreeSkel(int index)
 {
-    if (index < 0 || index > cache_maxskel) {
+    if (index < 0 || index >= cache_maxskel) {
         TIKI_Error("TIKI_FreeSkel: handle %d out of range\n", index);
         return;
     }
@@ -1115,6 +2514,10 @@ void TIKI_FreeSkelCache(skelcache_t *cache)
         return;
     }
 
+    if (cache >= skelcache && cache < skelcache + TIKI_MAX_SKELCACHE) {
+        SkelHashRemove((int)(cache - skelcache));
+    }
+
     for (pSurf = cache->skel->pSurfaces; pSurf != NULL; pSurf = pSurf->pNext) {
         if (pSurf->pStaticXyz) {
             TIKI_Free(pSurf->pStaticXyz);
@@ -1139,27 +2542,17 @@ TIKI_FindSkel
 */
 skelcache_t *TIKI_FindSkel(const char *path)
 {
-    int          i;
-    int          num;
-    skelcache_t *cache;
+    if (!path || !s_skelHashInit || cache_numskel <= 0) {
+        return NULL;
+    }
 
-    num = cache_numskel;
-
-    for (i = 0; i < TIKI_MAX_SKELCACHE; i++) {
-        cache = &skelcache[i];
-
-        if (!cache->skel) {
-            continue;
-        }
-
-        if (!strcmp(path, cache->path)) {
+    uint32_t slot = SkelHashPath(path) & SKEL_HASH_MASK;
+    while (s_skelPathHash[slot] >= 0) {
+        skelcache_t *cache = &skelcache[s_skelPathHash[slot]];
+        if (cache->skel && !strcmp(path, cache->path)) {
             return cache;
         }
-
-        if (num == 0) {
-            break;
-        }
-        num--;
+        slot = (slot + 1) & SKEL_HASH_MASK;
     }
 
     return NULL;
@@ -1175,27 +2568,17 @@ Return the skelcache associated with the specified skelmodel
 */
 skelcache_t *TIKI_FindSkelByHeader(skelHeaderGame_t *skelmodel)
 {
-    int          i;
-    int          num;
-    skelcache_t *cache;
+    if (!skelmodel || !s_skelHashInit || cache_numskel <= 0) {
+        return NULL;
+    }
 
-    num = cache_numskel;
-
-    for (i = 0; i < TIKI_MAX_SKELCACHE; i++) {
-        cache = &skelcache[i];
-
-        if (!cache->skel) {
-            continue;
-        }
-
+    uint32_t slot = SkelHashPtr(skelmodel) & SKEL_HASH_MASK;
+    while (s_skelHeaderHash[slot] >= 0) {
+        skelcache_t *cache = &skelcache[s_skelHeaderHash[slot]];
         if (cache->skel == skelmodel) {
             return cache;
         }
-
-        if (num == 0) {
-            break;
-        }
-        num--;
+        slot = (slot + 1) & SKEL_HASH_MASK;
     }
 
     return NULL;
@@ -1208,18 +2591,67 @@ TIKI_FindFreeSkel
 */
 skelcache_t *TIKI_FindFreeSkel(void)
 {
-    int          i;
-    skelcache_t *cache;
+    int i;
 
-    for (i = 0; i < TIKI_MAX_SKELCACHE; i++) {
-        cache = &skelcache[i];
+    SkelHashEnsureInit();
 
-        if (!cache->skel) {
-            return cache;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        for (i = s_skelFreeHint; i < TIKI_MAX_SKELCACHE; i++) {
+            if (!skelcache[i].skel) {
+                s_skelFreeHint = (i + 1 < TIKI_MAX_SKELCACHE) ? i + 1 : 0;
+                return &skelcache[i];
+            }
+        }
+        for (i = 0; i < s_skelFreeHint; i++) {
+            if (!skelcache[i].skel) {
+                s_skelFreeHint = (i + 1 < TIKI_MAX_SKELCACHE) ? i + 1 : 0;
+                return &skelcache[i];
+            }
+        }
+
+        if (attempt == 0) {
+            TIKI_PurgeStandbyCache();
         }
     }
 
     return NULL;
+}
+
+void TIKI_MarkAllSkelsStandby(void)
+{
+    SkelHashEnsureInit();
+    for (int i = 0; i < cache_maxskel; i++) {
+        if (!skelcache[i].skel) {
+            s_skelStandby[i] = false;
+            continue;
+        }
+        s_skelStandby[i] = true;
+        // Release renderer-baked static model buffers so the next map re-bakes cleanly.
+        for (skelSurfaceGame_t *pSurf = skelcache[i].skel->pSurfaces; pSurf != NULL; pSurf = pSurf->pNext) {
+            if (pSurf->pStaticXyz) {
+                TIKI_Free(pSurf->pStaticXyz);
+                pSurf->pStaticXyz       = NULL;
+                pSurf->pStaticNormal    = NULL;
+                pSurf->pStaticTexCoords = NULL;
+            }
+        }
+    }
+}
+
+void TIKI_MarkSkelActive(int index)
+{
+    if (index >= 0 && index < TIKI_MAX_SKELCACHE) {
+        s_skelStandby[index] = false;
+    }
+}
+
+void TIKI_PurgeStandbySkels(void)
+{
+    for (int i = 0; i < cache_maxskel; i++) {
+        if (skelcache[i].skel && s_skelStandby[i] && skelcache[i].numuses <= 0) {
+            TIKI_FreeSkel(i);
+        }
+    }
 }
 
 /*
@@ -1236,7 +2668,9 @@ int TIKI_RegisterSkel(const char *path, dtiki_t *tiki)
     // Find a skel with the same name
     cache = TIKI_FindSkel(path);
     if (cache) {
-        return cache - skelcache;
+        const int idx = (int)(cache - skelcache);
+        s_skelStandby[idx] = false;
+        return idx;
     }
 
     // Find a free skel
@@ -1266,8 +2700,13 @@ int TIKI_RegisterSkel(const char *path, dtiki_t *tiki)
         return -1;
     }
 
-    Com_sprintf(tempName, sizeof(tempName), "l%s", path);
+#ifndef DEDICATED
+    tempName[0] = 'l';
+    Q_strncpyz(tempName + 1, path, sizeof(tempName) - 1);
     UI_LoadResource(tempName);
+#else
+    (void)tempName;
+#endif
 
     return cache - skelcache;
 }

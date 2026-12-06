@@ -644,3 +644,72 @@ fn patch_capsule_uses_box_bounds_and_handles_pinched_grid() {
     );
     assert!((pinched_hit.endpos[2] - 50.125).abs() < 1e-3);
 }
+
+#[test]
+fn parallel_patch_generation_matches_all_patches_and_reports_earliest_error() {
+    use mohaa_cm::BspError;
+
+    let patch_count = 32usize;
+    let (mut bytes, ranges) = fixture(19);
+    let mut surfaces = Vec::new();
+    let mut verts = Vec::new();
+    let mut leaf_surfaces = Vec::new();
+
+    for p in 0..patch_count {
+        let mut s = [0i32; 27];
+        s[2] = 2; // MST_PATCH
+        s[3] = (p * 9) as i32;
+        s[4] = 9;
+        s[24] = 3;
+        s[25] = 3;
+        surfaces.extend(ints(&s));
+        leaf_surfaces.push(p as i32);
+
+        let x0 = 50.0 + (p as f32) * 40.0;
+        let z0 = (p as f32) * 2.0;
+        for y in 0..3 {
+            for x in 0..3 {
+                let bump = if x == 1 && y == 1 { 8.0 } else { 0.0 };
+                verts.extend(floats(&[x0 + 10.0 * x as f32, 10.0 * y as f32, z0 + bump]));
+                verts.extend([0; 32]);
+            }
+        }
+    }
+
+    append_lump(&mut bytes, 3, &surfaces);
+    append_lump(&mut bytes, 4, &verts);
+    append_lump(&mut bytes, 7, &ints(&leaf_surfaces));
+    bytes[ranges[8].start + 36..ranges[8].start + 40].copy_from_slice(&ints(&[patch_count as i32]));
+    bytes[ranges[13].start + 68..ranges[13].start + 72]
+        .copy_from_slice(&ints(&[patch_count as i32]));
+
+    let map = CollisionMap::from_bsp_bytes(&bytes).unwrap();
+    let zero = [0.0; 3];
+    for p in 0..patch_count {
+        let x = 50.0 + (p as f32) * 40.0 + 10.0;
+        let z = (p as f32) * 2.0;
+        let hit = map.box_trace(
+            [x, 10.0, z + 30.0],
+            [x, 10.0, z - 20.0],
+            zero,
+            zero,
+            0,
+            1,
+            false,
+        );
+        assert!(hit.fraction < 1.0, "missed parallel patch {p}");
+        assert!(hit.endpos[2] >= z && hit.endpos[2] <= z + 9.0);
+    }
+
+    // Corrupt two patches in parallel batch and ensure deterministic earliest-index error.
+    let mut bad_surfaces = surfaces;
+    for bad_idx in [2usize, 25usize] {
+        let off = bad_idx * 108 + 96;
+        bad_surfaces[off..off + 4].copy_from_slice(&4i32.to_le_bytes()); // invalid even width
+    }
+    append_lump(&mut bytes, 3, &bad_surfaces);
+    assert_eq!(
+        CollisionMap::from_bsp_bytes(&bytes).err(),
+        Some(BspError::Record("patch grid", 2))
+    );
+}

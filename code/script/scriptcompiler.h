@@ -69,12 +69,15 @@ public:
     int            iContinueJumpLocCount;
 
     bool compileSuccess;
+    bool hasUnsupportedOpcode;
 
     static int current_label;
 
 public:
     ScriptCompiler();
     void Reset();
+
+    static bool IsCacheableOpcode(int opcode);
 
     unsigned char PrevOpcode();
     signed char   PrevVarStackOffset();

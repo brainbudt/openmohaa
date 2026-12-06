@@ -2,7 +2,6 @@ if(NOT BUILD_CLIENT)
     return()
 endif()
 
-include(utils/add_git_dependency)
 include(utils/set_output_dirs)
 include(shared_sources)
 include(shared_script)
@@ -14,7 +13,6 @@ set(CLIENT_SOURCES
     ${SOURCE_DIR}/client/cl_cgame.cpp
     ${SOURCE_DIR}/client/cl_cin.cpp
     ${SOURCE_DIR}/client/cl_consolecmds.cpp
-    ${SOURCE_DIR}/client/cl_curl.c
     ${SOURCE_DIR}/client/cl_input.cpp
     ${SOURCE_DIR}/client/cl_instantAction.cpp
     ${SOURCE_DIR}/client/cl_inv.cpp
@@ -42,7 +40,6 @@ set(CLIENT_SOURCES
     ${SOURCE_DIR}/client/cl_uisoundpicker.cpp
     ${SOURCE_DIR}/client/cl_uistd.cpp
     ${SOURCE_DIR}/client/cl_uiview3d.cpp
-    ${SOURCE_DIR}/client/libmumblelink.c
     ${SOURCE_DIR}/client/qal.c
     ${SOURCE_DIR}/client/snd_codec_mp3.c
     ${SOURCE_DIR}/client/snd_codec_ogg.c
@@ -52,7 +49,6 @@ set(CLIENT_SOURCES
     ${SOURCE_DIR}/client/snd_dma_new.cpp
     ${SOURCE_DIR}/client/snd_info.cpp
     ${SOURCE_DIR}/client/snd_mem_new.cpp
-    ${SOURCE_DIR}/client/snd_miles_new.cpp
     ${SOURCE_DIR}/client/snd_openal_new.cpp
     ${SOURCE_DIR}/client/usignal.cpp
     ${SOURCE_DIR}/sdl/sdl_input.c
@@ -67,11 +63,8 @@ list(APPEND CLIENT_SOURCES
 
 file(GLOB_RECURSE UI_SOURCES "${SOURCE_DIR}/uilib/*.c" "${SOURCE_DIR}/uilib/*.cpp")
 
-add_git_dependency(${SOURCE_DIR}/client/cl_console.c)
-
 set(CLIENT_BINARY ${CLIENT_NAME})
 
-list(APPEND CLIENT_DEFINITIONS BOTLIB)
 list(APPEND CLIENT_DEFINITIONS APP_MODULE)
 
 if(BUILD_STANDALONE)
@@ -86,15 +79,6 @@ if(USE_HTTP)
     list(APPEND CLIENT_DEFINITIONS USE_HTTP)
 endif()
 
-if(USE_VOIP)
-    list(APPEND CLIENT_DEFINITIONS USE_VOIP)
-endif()
-
-if(USE_MUMBLE)
-    list(APPEND CLIENT_DEFINITIONS USE_MUMBLE)
-    list(APPEND CLIENT_LIBRARY_SOURCES ${SOURCE_DIR}/client/libmumblelink.c)
-endif()
-
 list(APPEND CLIENT_BINARY_SOURCES
     ${SERVER_SOURCES}
     ${CLIENT_SOURCES}
@@ -102,9 +86,7 @@ list(APPEND CLIENT_BINARY_SOURCES
     ${COMMON_SOURCES}
     ${SCRIPT_SYSTEM_SOURCES}
     ${SOURCE_DIR}/corepp/lz77.cpp
-    ${BOTLIB_SOURCES}
     ${SYSTEM_SOURCES}
-    ${ASM_SOURCES}
     ${CLIENT_LIBRARY_SOURCES})
 
 add_executable(${CLIENT_BINARY} ${CLIENT_EXECUTABLE_OPTIONS} ${CLIENT_BINARY_SOURCES})
@@ -120,9 +102,7 @@ set_output_dirs(${CLIENT_BINARY})
 
 if(NOT USE_RENDERER_DLOPEN)
     target_sources(${CLIENT_BINARY} PRIVATE
-        # These are never simultaneously populated
-        ${RENDERER_GL1_BINARY_SOURCES}
-        ${RENDERER_GL2_BINARY_SOURCES})
+        ${RENDERER_GL1_BINARY_SOURCES})
 
     target_include_directories( ${CLIENT_BINARY} PRIVATE ${RENDERER_INCLUDE_DIRS})
     target_compile_definitions( ${CLIENT_BINARY} PRIVATE ${RENDERER_DEFINITIONS})

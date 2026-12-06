@@ -1120,11 +1120,20 @@ dialogResult_t Sys_Dialog( dialogType_t type, const char *message, const char *t
 	} dialogCommandType_t;
 	typedef void (*dialogCommandBuilder_t)( dialogType_t, const char *, const char * );
 
-	const char              *session = getenv( "DESKTOP_SESSION" );
+	const char              *session;
 	qboolean                tried[ NUM_DIALOG_PROGRAMS ] = { qfalse };
 	dialogCommandBuilder_t  commands[ NUM_DIALOG_PROGRAMS ] = { NULL };
 	dialogCommandType_t     preferredCommandType = NONE;
 	int                     i;
+
+	if( Sys_IsHeadless() )
+	{
+		fprintf( stderr, "[headless] Sys_Dialog (%s): %s\n",
+			title ? title : "", message ? message : "" );
+		return ( type == DT_YES_NO ) ? DR_NO : DR_OK;
+	}
+
+	session = getenv( "DESKTOP_SESSION" );
 
 	commands[ ZENITY ] = &Sys_ZenityCommand;
 	commands[ KDIALOG ] = &Sys_KdialogCommand;
@@ -1195,7 +1204,12 @@ Unix specific GL implementation initialisation
 */
 void Sys_GLimpInit( void )
 {
-	// NOP
+#ifdef __APPLE__
+	if ( Sys_IsHeadless() )
+	{
+		Sys_MacConfigureHeadlessApp();
+	}
+#endif
 }
 
 void Sys_SetFloatEnv(void)

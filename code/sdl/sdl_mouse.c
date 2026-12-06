@@ -35,6 +35,12 @@ static SDL_Cursor *cursor = NULL;
 qboolean IN_SetCursorFromImage(const byte *pic, int width, int height, pCursorFree cursorFreeFn) {
     SDL_Cursor *newCursor = NULL;
     SDL_Surface *surface = NULL;
+    if (Sys_IsHeadless() || !SDL_WasInit(SDL_INIT_VIDEO)) {
+        if (pic && cursorFreeFn) {
+            cursorFreeFn((byte *)pic);
+        }
+        return qfalse;
+    }
     if (pic && width > 0 && width <= INT_MAX / 4 && height > 0) {
         surface = SDL_CreateRGBSurfaceWithFormatFrom((void *)pic, width, height, 32,
             4 * width, SDL_PIXELFORMAT_ABGR8888);
@@ -64,5 +70,8 @@ void IN_FreeCursor(void) {
 
 qboolean IN_IsCursorActive(void)
 {
+    if (Sys_IsHeadless() || !SDL_WasInit(SDL_INIT_VIDEO)) {
+        return qfalse;
+    }
     return SDL_GetRelativeMouseMode() == SDL_TRUE;
 }

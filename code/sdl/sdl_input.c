@@ -354,6 +354,11 @@ static void IN_MouseToPixels(int *x, int *y)
 
 void IN_GetMousePosition(int *x, int *y)
 {
+	if (Sys_IsHeadless() || !SDL_window || !SDL_WasInit(SDL_INIT_VIDEO)) {
+		if (x) *x = 0;
+		if (y) *y = 0;
+		return;
+	}
 	SDL_GetMouseState(x, y);
 	IN_MouseToPixels(x, y);
 }
@@ -1218,6 +1223,11 @@ void IN_Frame( void )
 {
 	qboolean loading;
 
+	if( Sys_IsHeadless() || !SDL_window )
+	{
+		return;
+	}
+
 	// If not DISCONNECTED (main menu) or ACTIVE (in game), we're loading
 	loading = ( clc.state != CA_DISCONNECTED && clc.state != CA_ACTIVE );
 
@@ -1282,17 +1292,6 @@ void IN_Init( void *windowData )
 {
 	int appState;
 
-	if( !SDL_WasInit( SDL_INIT_VIDEO ) )
-	{
-		Com_Error( ERR_FATAL, "IN_Init called before SDL_Init( SDL_INIT_VIDEO )" );
-		return;
-	}
-
-	SDL_window = (SDL_Window *)windowData;
-	windowChangePending = qfalse;
-	eventClockOffset = (Uint32)Sys_Milliseconds() - SDL_GetTicks();
-	SDL_GetWindowSize(SDL_window, &initialWindowWidth, &initialWindowHeight);
-
 	Com_DPrintf( "\n------- Input Initialization -------\n" );
 
 	in_keyboardDebug = Cvar_Get( "in_keyboardDebug", "0", CVAR_ARCHIVE );
@@ -1303,6 +1302,29 @@ void IN_Init( void *windowData )
 
 	in_joystick = Cvar_Get( "in_joystick", "0", CVAR_ARCHIVE|CVAR_LATCH );
 	in_joystickThreshold = Cvar_Get( "joy_threshold", "0.15", CVAR_ARCHIVE );
+
+	if( Sys_IsHeadless() || !windowData )
+	{
+		SDL_window = NULL;
+		windowChangePending = qfalse;
+		mouseAvailable = qfalse;
+		mouseActive = qfalse;
+		Cvar_SetValue( "com_unfocused", 0 );
+		Cvar_SetValue( "com_minimized", 0 );
+		Com_DPrintf( "------------------------------------\n" );
+		return;
+	}
+
+	if( !SDL_WasInit( SDL_INIT_VIDEO ) )
+	{
+		Com_Error( ERR_FATAL, "IN_Init called before SDL_Init( SDL_INIT_VIDEO )" );
+		return;
+	}
+
+	SDL_window = (SDL_Window *)windowData;
+	windowChangePending = qfalse;
+	eventClockOffset = (Uint32)Sys_Milliseconds() - SDL_GetTicks();
+	SDL_GetWindowSize(SDL_window, &initialWindowWidth, &initialWindowHeight);
 
 #if defined(PROTOCOL_HANDLER) && defined(__APPLE__)
 	SDL_EventState( SDL_DROPFILE, SDL_ENABLE );
@@ -1328,6 +1350,14 @@ IN_Shutdown
 */
 void IN_Shutdown( void )
 {
+	if( Sys_IsHeadless() || !SDL_window )
+	{
+		mouseAvailable = qfalse;
+		mouseActive = qfalse;
+		SDL_window = NULL;
+		return;
+	}
+
 	SDL_StopTextInput( );
 
 	IN_DeactivateMouse( Cvar_VariableIntegerValue( "r_fullscreen" ) != 0 );
@@ -1345,6 +1375,12 @@ IN_Restart
 */
 void IN_Restart( void )
 {
+	if( Sys_IsHeadless() || !SDL_window )
+	{
+		IN_Init( NULL );
+		return;
+	}
+
 	IN_ShutdownJoystick( );
 	IN_Init( SDL_window );
 }

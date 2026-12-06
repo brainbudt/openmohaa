@@ -30,8 +30,10 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../corepp/tiki.h"
 #include "cg_archive.h"
 #include "memarchiver.h"
+#include "../qcommon/ubersound_cache.h"
 #include <climits>
 #include <cmath>
+#include <unordered_set>
 
 refEntity_t *current_entity        = NULL;
 int          current_entity_number = -1;
@@ -44,6 +46,13 @@ cvar_t      *cg_physics_fps;
 Vector last_trace_end;
 
 void CacheResource(const char *stuff);
+
+static std::unordered_set<const dtiki_t *> s_cacheInitProcessedTikis;
+
+extern "C" void CG_ResetCacheInitTracking(void)
+{
+    s_cacheInitProcessedTikis.clear();
+}
 
 ClientGameCommandManager commandManager;
 
@@ -5220,6 +5229,8 @@ void ClientGameCommandManager::RestartAllEmitters(void)
 //===============
 void CG_RestartCommandManager()
 {
+    s_cacheInitProcessedTikis.clear();
+
     commandManager.FreeAllTempModels();
 
     // Added in OPM
@@ -5245,8 +5256,10 @@ void CG_ProcessInitCommands(dtiki_t *tiki, refEntity_t *ent)
     refEntity_t *old_entity;
     dtiki_t     *old_tiki;
     dtikicmd_t  *pcmd;
+    const bool   canTrackCache = (ent == NULL && current_entity_number < 0);
+    bool         allCacheRan   = canTrackCache;
 
-    if (!tiki) {
+    if (!tiki || !tiki->a) {
         return;
     }
 
@@ -5268,11 +5281,20 @@ void CG_ProcessInitCommands(dtiki_t *tiki, refEntity_t *ent)
             ev->AddToken(pcmd->args[j]);
         }
 
+        const qboolean isCacheCmd =
+            (canTrackCache && ((commandManager.GetFlags(ev) & EV_CACHE) != 0)) ? qtrue : qfalse;
         if (!commandManager.SelectProcessEvent(ev)) {
+            if (isCacheCmd) {
+                allCacheRan = false;
+            }
             cgi.DPrintf(
                 "^~^~^ CG_ProcessInitCommands: Bad init client command '%s' in '%s'\n", pcmd->args[0], tiki->name
             );
         }
+    }
+
+    if (allCacheRan && tiki->a->num_client_initcmds > 0) {
+        s_cacheInitProcessedTikis.insert(tiki);
     }
 
     current_entity = old_entity;
@@ -5290,7 +5312,11 @@ void CG_ProcessCacheInitCommands(dtiki_t *tiki)
     dtiki_t     *old_tiki;
     dtikicmd_t  *pcmd;
 
-    if (!tiki) {
+    if (!tiki || !tiki->a || tiki->a->num_client_initcmds <= 0) {
+        return;
+    }
+
+    if (s_cacheInitProcessedTikis.find(tiki) != s_cacheInitProcessedTikis.end()) {
         return;
     }
 
@@ -5299,30 +5325,38 @@ void CG_ProcessCacheInitCommands(dtiki_t *tiki)
     current_entity = NULL;
     current_tiki   = tiki;
 
-    for (i = 0; i < tiki->a->num_client_initcmds; i++) {
-        Event *ev;
+    const bool canTrackCache = (current_entity_number < 0);
+    bool       allCacheRan   = canTrackCache;
 
+    for (i = 0; i < tiki->a->num_client_initcmds; i++) {
         pcmd     = &tiki->a->client_initcmds[i];
         num_args = pcmd->num_args;
+        if (num_args <= 0 || !pcmd->args || !pcmd->args[0]) {
+            continue;
+        }
 
-        // Create the event and Process it.
-        ev = new Event(pcmd->args[0]);
-        if (commandManager.GetFlags(ev) & EV_CACHE) {
-            // only process even in which the cache flag is set
+        const unsigned int evnum = Event::FindEventNum(pcmd->args[0]);
+        EventDef          *def   = evnum ? commandManager.classinfo()->GetDef(static_cast<int>(evnum)) : nullptr;
+        if (def && (def->flags & EV_CACHE)) {
+            // only process event in which the cache flag is set
+            Event *ev = (num_args > 1) ? new Event(static_cast<int>(evnum), num_args - 1)
+                                       : new Event(static_cast<int>(evnum));
 
             for (j = 1; j < num_args; j++) {
                 ev->AddToken(pcmd->args[j]);
             }
 
             if (!commandManager.SelectProcessEvent(ev)) {
+                allCacheRan = false;
                 cgi.DPrintf(
                     "^~^~^ CG_ProcessInitCommands: Bad init client command '%s' in '%s'\n", pcmd->args[0], tiki->name
                 );
             }
-        } else {
-            // no cache flags
-            delete ev;
         }
+    }
+
+    if (allCacheRan) {
+        s_cacheInitProcessedTikis.insert(tiki);
     }
 
     current_entity = old_entity;
@@ -5331,6 +5365,9 @@ void CG_ProcessCacheInitCommands(dtiki_t *tiki)
 
 void CG_EndTiki(dtiki_t *tiki)
 {
+    if (tiki) {
+        s_cacheInitProcessedTikis.erase(tiki);
+    }
     CG_DeleteEmitters(tiki);
 }
 
@@ -5537,6 +5574,7 @@ void CG_ClientCommands(refEntity_t *ent, centity_t *cent, int slot)
 //===============
 void CG_InitializeCommandManager(void)
 {
+    s_cacheInitProcessedTikis.clear();
     cg_showemitters = cgi.Cvar_Get("cg_showemitters", "0", 0);
     commandManager.InitializeTempModelCvars();
     commandManager.InitializeVSSCvars();
@@ -5560,6 +5598,171 @@ void CG_RemoveClientEntity(int number, dtiki_t *tiki, centity_t *cent)
     RemoveBeamList(number);
 }
 
+static const char *CG_UberGetCvarString(void *, const char *name)
+{
+    const cvar_t *cv = cgi.Cvar_Find ? cgi.Cvar_Find(name) : NULL;
+    return (cv && cv->string) ? cv->string : "";
+}
+
+static long CG_UberReadFile(void *, const char *qpath, void **buffer, bool quiet)
+{
+    return cgi.FS_ReadFile(qpath, buffer, quiet ? qtrue : qfalse);
+}
+
+static void CG_UberFreeFile(void *, void *buffer)
+{
+    cgi.FS_FreeFile(buffer);
+}
+
+static const char *CG_GetClientMapNameForUbersound(void)
+{
+    if (!Q_stricmpn(cgs.mapname, "maps/", 5)) {
+        return cgs.mapname + 5;
+    }
+    return cgs.mapname;
+}
+
+struct CG_UberExecCallbacks {
+    int fileStartMs = 0;
+
+    void OnFileBegin(const char *filename, bool missing)
+    {
+        Com_Printf("\n\n-----------PARSING '%s'------------\n", filename);
+        Com_Printf(
+            "Any SetCurrentTiki errors means that tiki wasn't prefetched and tiki-specific sounds for it won't work. To "
+            "fix prefetch the tiki. Ignore if you don't use that tiki on this level.\n"
+        );
+        fileStartMs = cgi.Milliseconds();
+        if (!missing) {
+            cgi.DPrintf("CG_Command_ProcessFile: %s\n", filename);
+            current_tiki = NULL;
+            char tempName[MAX_QPATH + 1];
+            Com_sprintf(tempName, sizeof(tempName), "m%s", filename);
+            cgi.LoadResource(tempName);
+        }
+    }
+
+    void OnFileEnd(const char *filename, bool missing)
+    {
+        if (!missing) {
+            char tempName[MAX_QPATH + 1];
+            Com_sprintf(tempName, sizeof(tempName), "o%s", filename);
+            cgi.LoadResource(tempName);
+        }
+        const int endTime = cgi.Milliseconds();
+        Com_Printf("Parse/Load time: %f seconds.\n", (float)(endTime - fileStartMs) / 1000.0);
+        Com_Printf("-------------PARSING '%s' DONE---------------\n\n", filename);
+    }
+
+    void OnSetTiki(const char *tikiName, uint8_t flags)
+    {
+        if (flags & ubersound_cache::kUberRecFlagSetTikiBadArgs) {
+            cgi.DPrintf("ERROR: settiki command takes 1 parameter.\n");
+            return;
+        }
+        if (flags & ubersound_cache::kUberRecFlagSetTikiNone) {
+            current_tiki = NULL;
+        } else {
+            current_tiki = cgi.TIKI_FindTiki(tikiName);
+        }
+    }
+
+    void OnAlias(const char *aliasName, const char *realName, const char *parms)
+    {
+        AliasResource(current_tiki, aliasName, realName, parms);
+    }
+
+    void OnCacheResource(const char *realName)
+    {
+        CacheResource(realName);
+    }
+
+    void OnEmptyMapsError(const char *aliasName)
+    {
+        cgi.DPrintf("ERROR bLoadForMap: %s alias with empty maps specification.\n", aliasName);
+    }
+
+    void OnFallbackCommand(const char *cmd, const char *const *args, size_t argCount)
+    {
+        Event *ev = new Event(cmd);
+        for (size_t i = 0; i < argCount; ++i) {
+            ev->AddToken(args[i]);
+        }
+        commandManager.SelectProcessEvent(ev);
+    }
+};
+
+extern "C" qboolean CG_RegisterSoundsCached(char **fileList, int numFiles)
+{
+    ubersound_cache::UberHost host;
+    host.getCvarString = CG_UberGetCvarString;
+    host.readFile      = CG_UberReadFile;
+    host.freeFile      = CG_UberFreeFile;
+
+    const ubersound_cache::UberFingerprint fp =
+        ubersound_cache::ComputeUberFingerprint(host, static_cast<int>(cg_target_game), fileList, numFiles);
+
+    std::shared_ptr<ubersound_cache::UberBlob> blob =
+        ubersound_cache::LoadOrBuildUberCache(host, fp, fileList, numFiles);
+    if (!blob || !blob->Valid()) {
+        return qfalse;
+    }
+
+    const char *mapStr = CG_GetClientMapNameForUbersound();
+
+    std::vector<uint8_t> groupMatches;
+    ubersound_cache::EvaluateMapGroups(*blob, mapStr, /*isServer=*/false, groupMatches);
+
+    // Listen-server deduplication:
+    // In SH/BT MP (cg_target_game >= TG_MOHTA && cgs.gametype != GT_SINGLE_PLAYER) on a local
+    // listen server (sv_running == 1), G_RegisterSounds just cleared and populated the shared
+    // global alias list. Verify every precondition (sv_serverid, target_game, 128-bit fingerprint,
+    // pure global ubersound records, exact matched-record hash, AND live global alias list count +
+    // head name to detect CL_Vid_Restart_f's Alias_Clear()) before skipping Alias_Clear() and
+    // redundant global Alias_Add() calls. Client CacheResource() calls for aliascache ALWAYS run.
+    bool skipGlobalAliases = false;
+    if (cgs.localServer && cg_target_game >= TG_MOHTA && cgs.gametype != GT_SINGLE_PLAYER
+        && blob->Header()->flags == 0u) {
+        const cvar_t                       *svRunning = cgi.Cvar_Find ? cgi.Cvar_Find("sv_running") : NULL;
+        const cvar_t                       *syncCvar  = cgi.Cvar_Find ? cgi.Cvar_Find("_uber_sv_sync") : NULL;
+        const cvar_t                       *svIdCvar  = cgi.Cvar_Find ? cgi.Cvar_Find("sv_serverid") : NULL;
+        ubersound_cache::UberServerSyncInfo syncInfo;
+        if (svRunning && svRunning->integer && syncCvar && syncCvar->string
+            && ubersound_cache::ParseUberServerSync(syncCvar->string, syncInfo) && svIdCvar
+            && svIdCvar->integer == syncInfo.serverId && static_cast<int>(cg_target_game) == syncInfo.targetGame
+            && syncInfo.keyLo == fp.lo && syncInfo.keyHi == fp.hi) {
+            const AliasList_t *globalList = cgi.Alias_GetGlobalList();
+            if (globalList && globalList->num_in_list == static_cast<int>(syncInfo.uniqueAliasCount)
+                && globalList->data_list
+                && std::strcmp(globalList->data_list->alias_name, syncInfo.lastAlias) == 0) {
+                const uint64_t clientMatchedHash =
+                    ubersound_cache::ComputeMatchedGlobalAliasHash(*blob, groupMatches);
+                if (clientMatchedHash == syncInfo.matchedAliasHash) {
+                    skipGlobalAliases = true;
+                }
+            }
+        }
+    }
+
+    if (!skipGlobalAliases) {
+        if (cg_target_game >= TG_MOHTA) {
+            // Fixed in 2.0
+            //  The behavior has changed, all aliases get cleared
+            if (cgs.gametype != GT_SINGLE_PLAYER) {
+                cgi.Alias_Clear();
+            }
+        } else {
+            if (!cgs.localServer) {
+                cgi.Alias_Clear();
+            }
+        }
+    }
+
+    CG_UberExecCallbacks cb;
+    ubersound_cache::ExecuteUberBlob(*blob, groupMatches, /*isServer=*/false, skipGlobalAliases, cb);
+    return qtrue;
+}
+
 //=================
 // CG_Command_ProcessFile
 //=================
@@ -5567,7 +5770,6 @@ qboolean CG_Command_ProcessFile(const char *filename, qboolean quiet, dtiki_t *c
 {
     char       *buffer;
     const char *bufstart;
-    char        com_token[MAX_STRING_CHARS];
     char        tempName[MAX_QPATH + 1];
 
     if (cgi.FS_ReadFile(filename, (void **)&buffer, quiet) == -1) {
@@ -5587,40 +5789,9 @@ qboolean CG_Command_ProcessFile(const char *filename, qboolean quiet, dtiki_t *c
 
     bufstart = buffer;
 
-    while (1) {
-        Event *ev;
+    CG_UberExecCallbacks cb;
+    ubersound_cache::ExecuteScriptBufferDirect(buffer, CG_GetClientMapNameForUbersound(), /*isServer=*/false, cb);
 
-        // grab each line as we go
-        Q_strncpyz(com_token, COM_ParseExt(&buffer, qtrue), sizeof(com_token));
-        if (!com_token[0]) {
-            break;
-        }
-
-        if (!Q_stricmp(com_token, "end") || !Q_stricmp(com_token, "server")) {
-            // skip the line
-            while (1) {
-                Q_strncpyz(com_token, COM_ParseExt(&buffer, qfalse), sizeof(com_token));
-                if (!com_token[0]) {
-                    break;
-                }
-            }
-            continue;
-        }
-
-        // Create the event
-        ev = new Event(com_token);
-
-        // get the rest of the line
-        while (1) {
-            Q_strncpyz(com_token, COM_ParseExt(&buffer, qfalse), sizeof(com_token));
-            if (!com_token[0]) {
-                break;
-            }
-
-            ev->AddToken(com_token);
-        }
-        commandManager.SelectProcessEvent(ev);
-    }
     cgi.FS_FreeFile((void *)bufstart);
 
     // Update the loading screen

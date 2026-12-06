@@ -42,7 +42,16 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "uistatus.h"
 #include "uilabel.h"
 #include "uislider.h"
-#include "uihorizscroll.h"
+
+typedef enum {
+    VS_NONE,
+    VS_UP_ARROW,
+    VS_DOWN_ARROW,
+    VS_THUMB,
+    VS_PAGE_DOWN,
+    VS_PAGE_UP
+} whatspressed;
+
 #include "uivertscroll.h"
 #include "uibutton.h"
 #include "../client/cl_uibind.h"
@@ -55,8 +64,6 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "uidialog.h"
 #include "editfield.h"
 #include "uifield.h"
-#include "uilangamelist.h"
-#include "uiglobalgamelist.h"
 #include "uilayout.h"
 #include "uilist.h"
 #include "uilistbox.h"

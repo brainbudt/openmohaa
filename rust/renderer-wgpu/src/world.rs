@@ -2,6 +2,7 @@
 //! indices on disk are local to each surface.
 use crate::abi::refdef_t;
 use bytemuck::{Pod, Zeroable};
+use rayon::prelude::*;
 use std::{array, ops::Range};
 pub type V3 = [f32; 3];
 pub type Matrix = [[f32; 4]; 4];
@@ -9,14 +10,14 @@ pub fn dot(a: V3, b: V3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 #[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable, Debug, Default)]
+#[derive(Clone, Copy, Pod, Zeroable, Debug, Default, PartialEq)]
 pub struct Vertex {
     pub xyz: V3,
     pub uv: [f32; 2],
     pub lm: [f32; 2],
     pub color: [u8; 4],
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bounds(pub V3, pub V3);
 impl Bounds {
     pub fn of(v: &[Vertex]) -> Self {
@@ -96,21 +97,24 @@ impl Camera {
         })
     }
 }
+#[derive(Clone, Debug, PartialEq)]
 pub struct Face {
     pub indices: Range<u32>,
     pub shader: usize,
     pub lightmap: Option<usize>,
     pub bounds: Bounds,
 }
-struct Node {
-    plane: usize,
-    children: [i32; 2],
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Node {
+    pub(crate) plane: usize,
+    pub(crate) children: [i32; 2],
 }
-struct Leaf {
-    cluster: i32,
-    area: usize,
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Leaf {
+    pub(crate) cluster: i32,
+    pub(crate) area: usize,
     pub bounds: Bounds,
-    marks: Range<usize>,
+    pub(crate) marks: Range<usize>,
 }
 pub struct World {
     pub version: i32,
@@ -124,14 +128,14 @@ pub struct World {
     pub maps: Vec<u8>,
     pub models: Vec<Range<usize>>,
     pub model_bounds: Vec<Bounds>,
-    planes: Vec<[f32; 4]>,
-    nodes: Vec<Node>,
-    leaves: Vec<Leaf>,
-    marks: Vec<usize>,
+    pub(crate) planes: Vec<[f32; 4]>,
+    pub(crate) nodes: Vec<Node>,
+    pub(crate) leaves: Vec<Leaf>,
+    pub(crate) marks: Vec<usize>,
     pub vis: Vec<u8>,
-    row_bytes: usize,
+    pub(crate) row_bytes: usize,
     pub lighting: crate::lighting::MapLights,
-    grid: Option<LightGrid>,
+    pub(crate) grid: Option<LightGrid>,
 }
 fn int(b: &[u8], i: usize) -> i32 {
     i32::from_le_bytes(b[i..i + 4].try_into().unwrap())
@@ -151,13 +155,14 @@ fn span(b: &[u8], i: usize, limit: usize) -> Result<Range<usize>, &'static str> 
         .ok_or("range outside lump")?;
     Ok(start..end)
 }
-struct LightGrid {
-    first: V3,
-    step: V3,
-    dimensions: [usize; 3],
-    palette: Vec<u8>,
-    offsets: Vec<u16>,
-    data: Vec<u8>,
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LightGrid {
+    pub(crate) first: V3,
+    pub(crate) step: V3,
+    pub(crate) dimensions: [usize; 3],
+    pub(crate) palette: Vec<u8>,
+    pub(crate) offsets: Vec<u16>,
+    pub(crate) data: Vec<u8>,
 }
 impl LightGrid {
     fn new(
@@ -279,8 +284,8 @@ impl World {
             .map(|r| array::from_fn(|i| float(r, 4 * i)))
             .collect();
         let maps = lump(2, MAP_BYTES)?;
-        let mut vertices = Vec::new();
-        for r in lump(4, 44)?.as_chunks::<44>().0 {
+        let vert_lump = lump(4, 44)?;
+        let parse_vert = |r: &[u8]| -> Result<Vertex, &'static str> {
             let v = Vertex {
                 xyz: array::from_fn(|i| float(r, i * 4)),
                 uv: [float(r, 12), float(r, 16)],
@@ -297,20 +302,51 @@ impl World {
             {
                 return Err("nonfinite BSP vertex");
             }
-            vertices.push(v);
-        }
+            Ok(v)
+        };
+        let mut vertices: Vec<Vertex> = if vert_lump.len() >= 2048 * 44 {
+            vert_lump
+                .par_chunks_exact(44)
+                .map(parse_vert)
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            vert_lump
+                .as_chunks::<44>()
+                .0
+                .iter()
+                .map(|raw| parse_vert(raw))
+                .collect::<Result<Vec<_>, _>>()?
+        };
         let disk_verts = vertices.len();
         let draw = lump(5, 4)?;
-        let mut indices = Vec::new();
-        let mut faces = Vec::new();
-        for r in lump(3, 108)?.as_chunks::<108>().0 {
+        let face_lump = lump(3, 108)?;
+        let face_records = face_lump.as_chunks::<108>().0;
+
+        enum FaceWork {
+            Planar {
+                vr_start: usize,
+                vr_len: usize,
+                ir: Range<usize>,
+                idx_start: usize,
+            },
+            Patch {
+                idx_start: usize,
+            },
+        }
+        let mut work = Vec::new();
+        let mut patch_jobs: Vec<(Range<usize>, usize, usize, u32)> = Vec::new();
+        let mut faces = Vec::with_capacity(face_records.len());
+        let mut total_verts = disk_verts;
+        let mut total_indices = 0usize;
+
+        for r in face_records {
             let shader = int(r, 0) as usize;
             if shader >= shaders.len() {
                 return Err("invalid surface shader");
             }
             let vr = span(r, 12, disk_verts)?;
             let bounds = Bounds::of(&vertices[vr.clone()]);
-            let start = indices.len() as u32;
+            let start = total_indices as u32;
             let kind = int(r, 8);
             let lightmap = usize::try_from(int(r, 28))
                 .ok()
@@ -322,28 +358,91 @@ impl World {
                 match kind {
                     1 | 3 => {
                         let ir = span(r, 20, draw.len() / 4)?;
-                        if ir.len() % 3 != 0 || indices.len() + ir.len() > 32 * 1024 * 1024 {
+                        if ir.len() % 3 != 0 || total_indices + ir.len() > 32 * 1024 * 1024 {
                             return Err("invalid surface index count");
                         }
-                        for j in ir {
-                            let k = int(draw, j * 4) as usize;
-                            if k >= vr.len() {
-                                return Err("invalid surface vertex index");
-                            }
-                            indices.push((vr.start + k) as u32);
-                        }
+                        work.push(FaceWork::Planar {
+                            vr_start: vr.start,
+                            vr_len: vr.len(),
+                            ir: ir.clone(),
+                            idx_start: total_indices,
+                        });
+                        total_indices += ir.len();
                     }
-                    2 => patch(&mut vertices, &mut indices, vr, int(r, 96), int(r, 100))?,
+                    2 => {
+                        let width = int(r, 96);
+                        let height = int(r, 100);
+                        let (cols, rows) = validate_patch_dims(width, height, vr.len())?;
+                        let nv = cols * rows;
+                        let ni = 6 * (cols - 1) * (rows - 1);
+                        if total_verts + nv > 8 * 1024 * 1024
+                            || total_indices + ni > 32 * 1024 * 1024
+                        {
+                            return Err("patch geometry exceeds limit");
+                        }
+                        let vert_start = total_verts as u32;
+                        let idx_start = total_indices;
+                        patch_jobs.push((vr, width as usize, height as usize, vert_start));
+                        work.push(FaceWork::Patch { idx_start });
+                        total_verts += nv;
+                        total_indices += ni;
+                    }
                     4 => {}
                     _ => return Err("unknown surface type"),
                 }
             }
             faces.push(Face {
-                indices: start..indices.len() as u32,
+                indices: start..total_indices as u32,
                 shader,
                 lightmap,
                 bounds,
             });
+        }
+
+        // Tessellate all Bezier patches in parallel reading only immutable disk vertices.
+        let disk_slice = &vertices[..disk_verts];
+        let patch_outputs: Vec<(Vec<Vertex>, Vec<u32>)> = if patch_jobs.len() >= 4 {
+            patch_jobs
+                .par_iter()
+                .map(|(vr, w, h, vert_start)| {
+                    tessellate_patch(&disk_slice[vr.clone()], *w, *h, *vert_start)
+                })
+                .collect()
+        } else {
+            patch_jobs
+                .iter()
+                .map(|(vr, w, h, vert_start)| {
+                    tessellate_patch(&disk_slice[vr.clone()], *w, *h, *vert_start)
+                })
+                .collect()
+        };
+
+        vertices.reserve(total_verts - disk_verts);
+        let mut indices = vec![0u32; total_indices];
+        let mut patch_iter = patch_outputs.into_iter();
+        for item in work {
+            match item {
+                FaceWork::Planar {
+                    vr_start,
+                    vr_len,
+                    ir,
+                    idx_start,
+                } => {
+                    let dst = &mut indices[idx_start..idx_start + ir.len()];
+                    for (slot, j) in dst.iter_mut().zip(ir) {
+                        let k = int(draw, j * 4) as usize;
+                        if k >= vr_len {
+                            return Err("invalid surface vertex index");
+                        }
+                        *slot = (vr_start + k) as u32;
+                    }
+                }
+                FaceWork::Patch { idx_start } => {
+                    let (p_verts, p_indices) = patch_iter.next().unwrap();
+                    vertices.extend_from_slice(&p_verts);
+                    indices[idx_start..idx_start + p_indices.len()].copy_from_slice(&p_indices);
+                }
+            }
         }
         let marks: Vec<_> = lump(7, 4)?
             .as_chunks::<4>()
@@ -590,36 +689,40 @@ impl World {
             .collect()
     }
 }
-// Sample each quadratic Bezier span on a shared grid within the patch.
-fn patch(
-    vertices: &mut Vec<Vertex>,
-    indices: &mut Vec<u32>,
-    controls: Range<usize>,
+const PATCH_STEPS: usize = 4;
+
+fn validate_patch_dims(
     width: i32,
     height: i32,
-) -> Result<(), &'static str> {
+    control_len: usize,
+) -> Result<(usize, usize), &'static str> {
     if !(3..=129).contains(&width)
         || !(3..=129).contains(&height)
         || width % 2 == 0
         || height % 2 == 0
-        || (width * height) as usize != controls.len()
+        || (width * height) as usize != control_len
     {
         return Err("invalid patch dimensions");
     }
-    const STEPS: usize = 4;
-    let w = width as usize;
-    let h = height as usize;
-    let cols = (w / 2) * STEPS + 1;
-    let rows = (h / 2) * STEPS + 1;
-    if vertices.len() + cols * rows > 8 * 1024 * 1024
-        || indices.len() + 6 * (cols - 1) * (rows - 1) > 32 * 1024 * 1024
-    {
-        return Err("patch geometry exceeds limit");
-    }
-    let start = vertices.len() as u32;
+    let cols = (width as usize / 2) * PATCH_STEPS + 1;
+    let rows = (height as usize / 2) * PATCH_STEPS + 1;
+    Ok((cols, rows))
+}
+
+// Sample each quadratic Bezier span on a shared grid within the patch.
+fn tessellate_patch(
+    controls: &[Vertex],
+    w: usize,
+    h: usize,
+    start: u32,
+) -> (Vec<Vertex>, Vec<u32>) {
+    let cols = (w / 2) * PATCH_STEPS + 1;
+    let rows = (h / 2) * PATCH_STEPS + 1;
+    let mut vertices = Vec::with_capacity(cols * rows);
+    let mut indices = Vec::with_capacity(6 * (cols - 1) * (rows - 1));
     let basis = |k: usize, dim: usize| {
-        let span = (k / STEPS).min(dim / 2 - 1);
-        let t = (k - span * STEPS) as f32 / STEPS as f32;
+        let span = (k / PATCH_STEPS).min(dim / 2 - 1);
+        let t = (k - span * PATCH_STEPS) as f32 / PATCH_STEPS as f32;
         (span * 2, [(1. - t) * (1. - t), 2. * t * (1. - t), t * t])
     };
     for y in 0..rows {
@@ -630,7 +733,7 @@ fn patch(
             let mut rgba = [0.; 4];
             for (j, &a) in wy.iter().enumerate() {
                 for (i, &b) in wx.iter().enumerate() {
-                    let c = vertices[controls.start + (cy + j) * w + cx + i];
+                    let c = controls[(cy + j) * w + cx + i];
                     let t = a * b;
                     for k in 0..3 {
                         v.xyz[k] += t * c.xyz[k];
@@ -653,6 +756,28 @@ fn patch(
             }
         }
     }
+    (vertices, indices)
+}
+
+#[cfg(test)]
+fn patch(
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+    controls: Range<usize>,
+    width: i32,
+    height: i32,
+) -> Result<(), &'static str> {
+    let (cols, rows) = validate_patch_dims(width, height, controls.len())?;
+    if vertices.len() + cols * rows > 8 * 1024 * 1024
+        || indices.len() + 6 * (cols - 1) * (rows - 1) > 32 * 1024 * 1024
+    {
+        return Err("patch geometry exceeds limit");
+    }
+    let start = vertices.len() as u32;
+    let (p_verts, p_indices) =
+        tessellate_patch(&vertices[controls], width as usize, height as usize, start);
+    vertices.extend_from_slice(&p_verts);
+    indices.extend_from_slice(&p_indices);
     Ok(())
 }
 
